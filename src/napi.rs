@@ -587,8 +587,8 @@ impl JsStore {
 
         let store = self.shared.write().take();
         if let Some(store) = store {
-            // Sync before closing
-            store.sync().map_err(to_napi_error)?;
+            // Sync before closing, state files included
+            store.checkpoint().map_err(to_napi_error)?;
             // Drop the Arc. The slot was the only long-lived reference (views
             // hold the slot, not the store), so the store is dropped here.
             drop(store);
