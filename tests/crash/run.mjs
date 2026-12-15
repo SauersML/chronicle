@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { lines, replay } from './acks.mjs';
 import { CALLS, MODES, checkAgainst, follow, parse, snapshot, writeImage } from './images.mjs';
-import { apply, canonical, difference, expected, fillerFaults, hash, kinds, load, observed, rng, views } from './model.mjs';
+import { apply, canonical, difference, empty, expected, fillerFaults, hash, kinds, load, observed, rng, views } from './model.mjs';
 
 const { values: options } = parseArgs({ options: {
   new: { type: 'string' }, old: { type: 'string', multiple: true, default: [] }, only: { type: 'string' },
@@ -21,6 +21,7 @@ const OLD = options.old.map(path => realpathSync(path));
 const OPS = Number(options.ops);
 const [first, last = first] = options.seeds.split('-').map(Number);
 const WRITER = fileURLToPath(new URL('./writer.mjs', import.meta.url));
+const CHECK = fileURLToPath(new URL('./check.mjs', import.meta.url));
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'chronicle-crash-')));
 process.on('exit', () => rmSync(base, { recursive: true, force: true }));
 
@@ -39,16 +40,34 @@ function outcome(scenario, name, detail) {
 const HEAVY = Number(options.heavy);
 const FILLER = Number(options.filler);
 const ready = new Map();
-function prepared(module) {
-  if (!ready.has(module)) {
+// #100 indexes the log in parts of 8,192 records, so the run starts a few records short of one.
+const PART = 8192;
+function prepared(module, seed) {
+  const short = 20 + (seed * 13) % 50;
+  const key = `${module} ${short}`;
+  if (!ready.has(key)) {
     const dir = join(base, `prepared-${ready.size}`);
     mkdirSync(dir);
-    ready.set(module, join(dir, 'store'));
-    write(dir, { module, seed: 0, store: join(dir, 'store'), acks: join(dir, 'acks'), until: 0, create: true, heavy: HEAVY, filler: FILLER, kinds: ['sync'], views: false });
-    console.log(`prepared by ${label(module)}: ${readdirSync(join(dir, 'store')).map(name => `${name} ${statSync(join(dir, 'store', name)).size}`).join(', ')}`);
+    ready.set(key, join(dir, 'store'));
+    const config = { module, seed: 0, store: join(dir, 'store'), acks: join(dir, 'acks'), until: 0, heavy: HEAVY, filler: FILLER, tail: PART - short, kinds: ['sync'], views: false };
+    for (const stage of ['first', 'tail']) {
+      write(dir, { ...config, stage, create: stage === 'first' });
+      console.log(`prepared by ${label(module)}, ${stage}: ${readdirSync(config.store).map(name => `${name} ${statSync(join(config.store, name)).size}`).join(', ')}`);
+    }
   }
-  return ready.get(module);
+  return ready.get(key);
 }
+/** The operations during which records.idx changed on the disk. */
+const indexed = config => {
+  let last;
+  return lines(config).flatMap(line => {
+    const idx = line.opened ? line.idx : line.ok?.idx;
+    if (idx === undefined) return [];
+    const grew = !line.opened && idx !== last ? [{ i: line.i, by: idx - (last ?? 0) }] : [];
+    last = idx;
+    return grew;
+  });
+};
 
 let count = 0;
 function setup(seed, more = {}) {
@@ -57,7 +76,7 @@ function setup(seed, more = {}) {
   const made = [NEW, ...(more.shared ?? [])].map(load);
   const config = { module: NEW, seed, store: join(more.on ?? dir, `store-${count}`), acks: join(dir, 'acks'), until: OPS, create: !HEAVY, heavy: HEAVY, filler: FILLER,
     kinds: kinds(made[0]).filter(kind => made.every(one => kinds(one).includes(kind))), views: made.every(views), ...more };
-  if (HEAVY) cpSync(prepared(config.module), config.store, { recursive: true });
+  if (HEAVY) cpSync(prepared(config.madeBy ?? config.module, seed), config.store, { recursive: true });
   return { dir, config, done: () => { rmSync(config.store, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); } };
 }
 
@@ -73,7 +92,7 @@ function write(dir, config, { wrap = [], kill } = {}) {
   };
   const stderr = openSync(`${file}.err`, 'w');
   if (kill === undefined) {
-    const { status, signal } = spawnSync(command, args, { stdio: ['ignore', 'ignore', stderr], timeout: 30_000, killSignal: 'SIGKILL' });
+    const { status, signal } = spawnSync(command, args, { stdio: ['ignore', 'ignore', stderr], timeout: 240_000, killSignal: 'SIGKILL' });
     closeSync(stderr);
     const at = lines(config).at(-1);
     if (signal && !('closed' in (at ?? {})) && !wrap.join().includes('inject') && !config.full?.dieAtFailure) outcome('writer', 'BAD stopped by force', { seed: config.seed, signal, at, args: at?.begin && JSON.stringify(replay(config).inflight?.op.args)?.slice(0, 200) });
@@ -91,6 +110,14 @@ function write(dir, config, { wrap = [], kill } = {}) {
     }, 1);
     child.on('exit', () => clearInterval(wait));
   });
+}
+
+/** What a damaged copy shows, from a process of its own; `{ aborted }` when the damage ends that process. */
+function examine(config, dir, copy) {
+  const file = join(dir, 'check.json');
+  writeFileSync(file, JSON.stringify({ ...config, copy }));
+  const { status, signal, stdout, stderr } = spawnSync(process.execPath, [CHECK, file], { encoding: 'utf8', timeout: 120_000 });
+  return status === 0 ? JSON.parse(stdout) : { aborted: `${signal ?? status} ${stderr.trim().slice(0, 240)}` };
 }
 
 const sumOf = blob => (blob ? hash(blob) : 'missing');
@@ -152,35 +179,52 @@ const SCENARIOS = {
     const left = syncs.filter((line, i) => i && line.ok.state === syncs[i - 1].ok.state).length;
     const bytes = ['state.bin', 'state-indexes.bin'].reduce((sum, name) => sum + (existsSync(join(config.store, name)) ? statSync(join(config.store, name)).size : 0), 0);
     outcomes['kill: largest state files, KiB'] = Math.max(outcomes['kill: largest state files, KiB'] ?? 0, Math.round(bytes / 1024));
+    outcomes['kill: records.idx written in the middle of a session'] = (outcomes['kill: records.idx written in the middle of a session'] ?? 0) + indexed(config).length;
     outcomes['kill: syncs in all'] = (outcomes['kill: syncs in all'] ?? 0) + syncs.length;
     outcomes['kill: syncs that left state.bin as it was'] = (outcomes['kill: syncs that left state.bin as it was'] ?? 0) + left;
     done();
   },
 
   // Kill the writer just before one chosen system call: each rename, sync, cut and delete, and some writes.
-  boundary(seed) {
+  // `first` does it to a large store that the last old version made, while this one opens it for the first time.
+  boundary(seed, first = false) {
     if (process.platform !== 'linux') return outcome('boundary', 'skipped: needs strace');
-    const r = rng(`boundary/${seed}`, 0);
-    const probe = setup(seed);
+    const name = first ? 'boundary, first open of an old store' : 'boundary';
+    const r = rng(`${name}/${seed}`, 0);
+    const more = first ? { madeBy: OLD.at(-1), until: 15 } : {};
+    const probe = setup(seed, more);
     const record = join(probe.dir, 'record');
-    write(probe.dir, probe.config, { wrap: ['strace', '-f', '-o', record, '-e', `trace=${CALLS}`] });
+    write(probe.dir, probe.config, { wrap: ['strace', '-f', '-y', '-o', record, '-e', `trace=${CALLS}`] });
     const counts = {};
+    // Calls on records.idx are counted by themselves, so that a kill lands on the one meant.
+    const onIndex = [];
+    const files = new Set();
+    const seen = {};
     const main = readFileSync(record, 'utf8').split('\n', 1)[0].split(' ', 1)[0];
     for (const line of readFileSync(record, 'utf8').split('\n')) {
       const [, thread, name] = /^(\d+)\s+(\w+)\(/.exec(line) ?? [];
-      if (thread === main) counts[name] = (counts[name] ?? 0) + 1;
+      if (thread !== main) continue;
+      counts[name] = (counts[name] ?? 0) + 1;
+      const [file] = /records\.idx[^<>"/]*/.exec(line) ?? [];
+      if (!file || ['lseek', 'mmap'].includes(name)) continue;
+      files.add(file);
+      seen[name] = (seen[name] ?? 0) + 1;
+      onIndex.push([name, seen[name], true]);
     }
     probe.done();
-    const points = Object.entries(counts).flatMap(([name, n]) => {
+    while (onIndex.length > 40) onIndex.splice(r.int(onIndex.length), 1);
+    outcomes[`${name}: calls on records.idx to stop before`] = (outcomes[`${name}: calls on records.idx to stop before`] ?? 0) + onIndex.length;
+    const points = first ? onIndex : Object.entries(counts).flatMap(([name, n]) => {
       const some = { write: 12, openat: 6, lseek: 0, mmap: 0 }[name] ?? 12;
       return Array.from({ length: Math.min(some, n) }, () => [name, 1 + r.int(n)]);
     });
-    for (const [name, n] of points) {
-      const { dir, config, done } = setup(seed);
-      write(dir, config, { wrap: ['strace', '-f', '-o', '/dev/null', '-e', `trace=${name}`, '-e', `inject=${name}:signal=SIGKILL:when=${n}`] });
-      if (lines(config).some(line => line.opened)) checkKilled('boundary', config, NEW, `before ${name} ${n}`);
+    for (const [call, n, index] of first ? points : [...points, ...onIndex]) {
+      const { dir, config, done } = setup(seed, more);
+      write(dir, config, { wrap: ['strace', '-f', '-o', '/dev/null', ...(index ? [...files].flatMap(file => ['-P', join(config.store, file)]) : []), '-e', `trace=${call}`, '-e', `inject=${call}:signal=SIGKILL:when=${n}`] });
+      if (HEAVY || lines(config).some(line => line.opened)) checkKilled(name, config, NEW, `before ${call} ${n}${index ? ' on records.idx' : ''}`);
       done();
     }
+    if (HEAVY && !first && OLD.length) SCENARIOS.boundary(seed, true);
   },
 
   // Kill the writer inside create. openOrCreate, which a host calls at its next start, must then work.
@@ -203,38 +247,43 @@ const SCENARIOS = {
   },
 
   // Cut the power at random points of a recorded run: synced data stays, the rest comes back in part.
-  power(seed) {
+  power(seed, first = false) {
     if (process.platform !== 'linux') return outcome('power', 'skipped: needs strace');
-    const r = rng(`power/${seed}`, 0);
-    const { dir, config, done } = setup(seed);
+    const power = first ? 'power, first open of an old store' : 'power';
+    const r = rng(`${power}/${seed}`, 0);
+    const { dir, config, done } = setup(seed, first ? { madeBy: OLD.at(-1), until: 15 } : {});
     const record = join(dir, 'record');
     const start = HEAVY ? snapshot(config.store) : undefined;
     const ran = write(dir, config, { wrap: ['strace', '-f', '-y', '-xx', '-s', '8388608', '-o', record, '-e', `trace=${CALLS}`] });
     if (ran.status !== 0) return done();
     const calls = parse(readFileSync(record, 'utf8'));
-    const { models } = replay(config, { steps: true });
+    // Place 0 is the store before the run, and operation i is at i + 1. A large store was closed, so its start is synced.
+    const models = [empty(config), ...replay(config, { steps: true }).models];
     const shown = models.map(model => hash(canonical(expected(model))));
-    let begun = -1;
-    let floor = -1;
-    let synced = false;
+    let begun = 0;
+    let floor = 0;
+    let synced = HEAVY > 0;
     const steps = [];
     const root = config.store;
     const line = text => {
       const said = JSON.parse(text);
-      if (said.begin) begun = said.i;
-      if (said.ok && steps[said.i] !== undefined && (steps[said.i] === 'sync' || synced)) { floor = said.i; synced = true; }
+      if (said.begin) begun = said.i + 1;
+      if (said.ok && steps[said.i] !== undefined && (steps[said.i] === 'sync' || synced)) { floor = said.i + 1; synced = true; }
     };
     for (const one of lines(config)) if (one.begin && CHECKPOINTS.has(one.begin)) steps[one.i] = one.begin;
     const total = follow(calls, { root, acks: config.acks, start, line: () => {}, at: () => {} });
     checkAgainst(total, root);
     let points = 0;
-    follow(calls, { root, acks: config.acks, start, line, at: (disk, n, name) => {
-      if (!synced || r.next() > (name === 'write' ? 0.06 : 0.25)) return;
+    let onIndex = 0;
+    follow(calls, { root, acks: config.acks, start, line, at: (disk, n, name, touched) => {
+      const index = touched.includes('records.idx') && name !== 'lseek';
+      if (!synced || (!index && r.next() > (first ? 0 : name === 'write' ? 0.06 : 0.25))) return;
       points++;
+      if (index) onIndex++;
       for (const mode of Object.keys(MODES)) {
         const image = join(dir, 'image');
         writeImage(disk, root, image, mode, r);
-        const about = { seed, call: n, after: name, from: floor, to: begun };
+        const about = { seed, call: n, after: `${name}${index ? ' on records.idx' : ''}`, from: floor - 1, to: begun - 1 };
         const result = opened(NEW, image, store => {
           const { shows } = observed(store, config);
           // Two moments can look the same (a switch and a switch back), so the allowed ones are tried first.
@@ -243,34 +292,49 @@ const SCENARIOS = {
           const at = allowed === -1 ? shown.indexOf(seen) : allowed;
           const near = models[floor];
           if (at === -1) return { wrong: `matches no moment of the run; against the last sync: ${difference(expected(near), shows)}` };
-          if (allowed === -1) return { wrong: `shows operation ${at}` };
+          if (allowed === -1) return { wrong: `shows operation ${at - 1}` };
           const blobs = lostBlobs(store, near);
           const filler = fillerFaults(store, config);
           return blobs ? { wrong: `${blobs} synced blobs are missing` } : filler ? { wrong: filler } : {};
         });
-        if (result.refused) outcome(`power, ${mode}`, 'BAD refused to open', { ...about, error: result.refused });
-        else if (result.wrong) outcome(`power, ${mode}`, 'BAD lost or changed synced data', { ...about, wrong: result.wrong });
-        else outcome(`power, ${mode}`, 'ok');
+        if (result.refused) outcome(`${power}, ${mode}`, 'BAD refused to open', { ...about, error: result.refused });
+        else if (result.wrong) outcome(`${power}, ${mode}`, 'BAD lost or changed synced data', { ...about, wrong: result.wrong });
+        else outcome(`${power}, ${mode}`, 'ok');
         rmSync(image, { recursive: true, force: true });
       }
     } });
-    if (!points) outcome('power', 'BAD no point was tested', { seed });
+    if (!points && !first) outcome(power, 'BAD no point was tested', { seed });
+    outcomes[`${power}: points after a call on records.idx`] = (outcomes[`${power}: points after a call on records.idx`] ?? 0) + onIndex;
     done();
+    if (HEAVY && !first && OLD.length) SCENARIOS.power(seed, true);
   },
 
   // Fill the disk in the middle of a run. Failed calls must change nothing, and writes must work again once there is room.
   full(seed) {
     if (!options.small) return outcome('full', 'skipped: needs --small, a directory on a small filesystem');
     const r = rng(`full/${seed}`, 0);
-    for (const ending of ['room again', 'killed at the first failure', 'killed, reopened while full']) {
-      const from = 5 + r.int(OPS - 60);
+    let part;
+    if (HEAVY) {
+      const probe = setup(seed);
+      write(probe.dir, probe.config);
+      part = indexed(probe.config)[0];
+      probe.done();
+    }
+    // The last one leaves room for the records but not for the next part of records.idx, which starts to go in at `part.i`.
+    for (const ending of ['room again', 'killed at the first failure', 'killed, reopened while full', ...(part?.by > 65536 ? ['records.idx does not fit'] : [])]) {
+      const index = ending.startsWith('records.idx');
+      const from = index ? part.i : 5 + r.int(OPS - 60);
       const { dir, config, done } = setup(seed, { on: realpathSync(options.small) });
-      const full = { dir: realpathSync(options.small), from, to: from + 10 + r.int(40), leave: r.int(12) * 4096, dieAtFailure: ending !== 'room again' };
+      const full = { dir: realpathSync(options.small), from, to: from + 10 + r.int(40), leave: index ? part.by - 16384 : r.int(12) * 4096, dieAtFailure: ending.startsWith('killed') };
       write(dir, { ...config, full });
       const failures = lines(config).filter(one => one.failed);
       const scenario = `full disk, ${ending}`;
       for (const one of lines(config).filter(said => said.live)) outcome(scenario, 'BAD a failed call changed the open store', { seed, op: one.i, wrong: one.live });
-      if (!failures.length) outcome(scenario, 'no call failed');
+      if (index) {
+        const wrote = indexed(config).some(one => one.i >= full.from && one.i < full.to && one.by === part.by);
+        outcome(scenario, wrote ? 'it did fit, so nothing was tested' : `it was not written, and ${failures.length ? 'some calls' : 'no call'} failed`, failures.length ? { seed, at: part, failed: failures[0].failed } : undefined);
+        checkKilled(scenario, config);
+      } else if (!failures.length) outcome(scenario, 'no call failed');
       else {
         if (full.dieAtFailure) {
           // The call that failed may be on the disk in part, so it counts as in flight.
@@ -337,8 +401,6 @@ const SCENARIOS = {
     const r = rng(`cut/${seed}`, 0);
     const { dir, config, done } = setup(seed);
     write(dir, config);
-    const { models, model } = replay(config, { steps: true });
-    const shown = models.map(one => hash(canonical(expected(one))));
     const bounds = lines(config).flatMap(line => line.ok?.log ?? []);
     for (const file of readdirSync(config.store).filter(name => name !== 'LOCK' && statSync(join(config.store, name)).isFile())) {
       const size = statSync(join(config.store, file)).size;
@@ -350,15 +412,10 @@ const SCENARIOS = {
         cpSync(config.store, copy, { recursive: true });
         if (to === null) rmSync(join(copy, file)); else truncateSync(join(copy, file), to);
         const about = { seed, file, how, to, size };
-        const result = opened(NEW, copy, store => {
-          const { shows } = observed(store, config);
-          const at = shown.indexOf(hash(canonical(shows)));
-          const filler = fillerFaults(store, config);
-          if (shown[at] === shown.at(-1) && !filler) return { name: 'ok, whole' };
-          const reported = store.recovery?.() ? 'reported by recovery()' : 'BAD with no report';
-          return { name: `${reported}: opened with ${at === -1 ? 'data missing' : 'an earlier moment'}`, wrong: difference(expected(model), shows) ?? filler };
-        });
-        outcome(`${file} ${how}`, result.refused ? 'ok, refused' : result.name, result.refused ? undefined : result.wrong && { ...about, wrong: result.wrong });
+        const got = examine(config, dir, copy);
+        const name = got.aborted ? 'BAD the process that opens it aborts' : got.refused ? 'ok, refused' : got.readError ? 'ok, a read throws' : !got.wrong ? 'ok, whole'
+          : `${got.reported ? 'reported by recovery()' : 'BAD with no report'}: opened with ${got.moment ? 'an earlier moment' : 'data missing'}`;
+        outcome(`${file} ${how}`, name, (got.aborted || got.wrong) && { ...about, ...got });
         rmSync(copy, { recursive: true, force: true });
       }
     }
@@ -371,8 +428,6 @@ const SCENARIOS = {
     const r = rng(`flip/${seed}`, 0);
     const { dir, config, done } = setup(seed);
     write(dir, { ...config, create: !HEAVY });
-    const { model } = replay(config);
-    const want = expected(model);
     for (const file of readdirSync(config.store).filter(name => name !== 'LOCK' && statSync(join(config.store, name)).isFile())) for (let n = 0; n < (file === 'records.log' ? 40 : 15); n++) {
       const copy = join(dir, 'copy');
       cpSync(config.store, copy, { recursive: true });
@@ -380,18 +435,12 @@ const SCENARIOS = {
       const at = r.int(bytes.length);
       bytes[at] ^= 1 << r.int(8);
       writeFileSync(join(copy, file), bytes);
-      const result = opened(NEW, copy, store => {
-        let wrong;
-        try { wrong = difference(want, observed(store, config).shows) ?? fillerFaults(store, config); } catch (error) { wrong = null; readError = `a read throws ${error.code ?? ''}`; }
-        let verified = 'no verify()';
-        if (store.verify) { try { store.verify(); verified = 'verify() passes'; } catch { verified = 'verify() throws'; } }
-        if (readError) return { name: verified === 'verify() passes' ? `BAD ${readError}, but verify() passes` : `ok, ${readError}, ${verified}` };
-        if (wrong) return { name: verified === 'verify() throws' ? 'BAD wrong data from a read, though verify() throws' : `BAD wrong data and no error, ${verified}`, wrong };
-        return { name: `ok, reads right, ${verified}` };
-      });
-      readError = null;
-      const error = result.refused?.startsWith('read failed') ? 'ok, a read throws' : 'ok, refused';
-      outcome(`${file} one bit flipped`, result.refused ? error : result.name, result.wrong && { seed, at, size: bytes.length, wrong: result.wrong });
+      const got = examine(config, dir, copy);
+      const verified = got.verified === undefined ? 'no verify()' : got.verified ? 'verify() passes' : 'verify() throws';
+      const name = got.aborted ? 'BAD the process that opens it aborts' : got.refused ? 'ok, refused'
+        : got.readError ? `${got.verified ? 'BAD' : 'ok,'} a read throws, ${verified}`
+          : !got.wrong ? `ok, reads right, ${verified}` : got.reported ? `reported by recovery(), ${verified}` : `BAD wrong data and no error, ${verified}`;
+      outcome(`${file} one bit flipped`, name, (got.aborted || got.wrong || got.readError) && { seed, at, size: bytes.length, ...got });
       rmSync(copy, { recursive: true, force: true });
     }
     done();
@@ -400,20 +449,27 @@ const SCENARIOS = {
   // A derived file from an earlier or a later moment of the same store, as a restore or a copy can leave it, changes nothing.
   stale(seed) {
     const { dir, config, done } = setup(seed);
-    const half = Math.floor(OPS / 2);
-    write(dir, { ...config, create: !HEAVY, until: half });
+    // The two moments are on either side of the first part of records.idx that the run writes, if it writes one.
+    const probe = setup(seed);
+    write(probe.dir, probe.config);
+    const half = indexed(probe.config)[0]?.i || Math.floor(OPS / 2);
+    probe.done();
+    write(dir, { ...config, until: half });
     const early = join(dir, 'early');
+    const acks = join(dir, 'early-acks');
     cpSync(config.store, early, { recursive: true });
-    const { model: before } = replay(config);
+    copyFileSync(config.acks, acks);
     write(dir, { ...config, create: false });
-    const { model: after } = replay(config);
-    for (const file of ['records.idx', 'state-indexes.bin']) for (const [how, from, to, model] of [['older', early, config.store, after], ['newer', config.store, early, before]]) {
+    for (const file of ['records.idx', 'state-indexes.bin']) for (const [how, from, to, said] of [['earlier', early, config.store, config.acks], ['later', config.store, early, acks]]) {
+      const name = `${file} from ${how === 'earlier' ? 'an earlier' : 'a later'} moment`;
+      if (!existsSync(join(from, file)) || !existsSync(join(to, file))) continue;
+      if (readFileSync(join(from, file)).equals(readFileSync(join(to, file)))) { outcome(name, 'the same at both moments, so nothing was tested'); continue; }
       const copy = join(dir, 'copy');
       cpSync(to, copy, { recursive: true });
-      if (!existsSync(join(from, file))) continue;
       copyFileSync(join(from, file), join(copy, file));
-      const result = opened(NEW, copy, store => ({ wrong: difference(expected(model), observed(store, config).shows) ?? fillerFaults(store, config) }));
-      outcome(`${file} from an ${how === 'older' ? 'earlier' : 'later'} moment`, result.refused ? 'BAD refused to open' : result.wrong ? 'BAD wrong data' : 'ok, whole', (result.refused || result.wrong) && { seed, ...result });
+      const got = examine({ ...config, acks: said }, dir, copy);
+      const bad = got.aborted || got.refused || got.readError || got.wrong;
+      outcome(name, !bad ? 'ok, whole' : got.wrong ? 'BAD wrong data' : 'BAD does not open or read', bad && { seed, ...got });
       rmSync(copy, { recursive: true, force: true });
     }
     done();
@@ -446,7 +502,6 @@ const SCENARIOS = {
   },
 };
 
-let readError = null;
 const CHECKPOINTS = new Set(['sync', 'register', 'retune', 'fork', 'forkSome', 'forkAt', 'forkEmpty', 'switch', 'drop']);
 const label = module => (module === NEW ? 'new' : JSON.parse(readFileSync(join(module, 'package.json'), 'utf8')).version);
 const fingerprint = dir => hash(readdirSync(dir, { recursive: true }).map(String).sort().filter(name => name !== 'LOCK' && statSync(join(dir, name)).isFile())

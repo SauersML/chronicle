@@ -94,7 +94,7 @@ export function follow(calls, { root, acks, line, at, start = new Map() }) {
         change(file, { at: start, bytes: Buffer.concat(strings(args).map(bytesOf)).subarray(0, ret) });
       } else throw new Error(`the store called ${name}, which the images don't model`);
     }
-    at(disk, n++, name);
+    at(disk, n++, name, path ?? on ?? strings(args).map(nameOf).join(' '));
   }
   return disk;
 }

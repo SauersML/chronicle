@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = resolve(process.argv[2]);
-const { AutobiographicalStrategy, ContextManager } = await import(pathToFileURL(join(root, 'dist/src/index.js')));
+const { AutobiographicalStrategy, ContextManager, PassthroughStrategy } = await import(pathToFileURL(join(root, 'dist/src/index.js')));
 const { JsStore } = createRequire(join(root, 'package.json'))('@animalabs/chronicle');
 const FOLDING = { compressionModel: 'mock', targetChunkTokens: 200, recentWindowTokens: 300, headWindowTokens: 0, mergeThreshold: 3 };
 const text = value => ({ type: 'text', text: value });
@@ -117,6 +117,38 @@ for (const [mode, { presented, lets = false, single = false }] of Object.entries
   const deep = under && (under.parentId ?? under.mergedInto);
   cm.close();
   if (!deep) throw new Error(`premise: row 4 is under a merged summary (${mode})`);
+
+  if (mode === 'presented, retractRows') try {
+    // A strategy that folds nothing takes the row out and presents it again at the end, so the next open that folds
+    // finds a summary whose rows no longer stand together, and lets go of it. That open is killed before each write.
+    const split = join(base, 'split');
+    cpSync(folded, split, { recursive: true });
+    const plain = await ContextManager.open({ path: split, namespace: 'agent', strategy: new PassthroughStrategy() });
+    plain.retractRows([ids[4]], { undone: true });
+    plain.presentRows([ids[4]]);
+    const stale = memories(plain);
+    plain.close();
+    const fresh = () => { const copy = join(base, 'opening'); rmSync(copy, { recursive: true, force: true }); cpSync(split, copy, { recursive: true }); return copy; };
+    const path = fresh();
+    const { made } = child(path, { mode, rows: [], at: -1, during: 'repair' });
+    const whole = await look(path, []);
+    if (same(whole.memories, stale)) throw new Error('premise: the open lets go of the split summary');
+    if (whole.faults.length) note('BAD an uninterrupted open leaves faults', String(whole.faults.slice(0, 3)));
+    note(`an open that lets go of a split summary: ${made} store writes`, '');
+    for (let at = 0; at < made; at++) for (const again of [null, 0, 1, 3]) {
+      const copy = fresh();
+      if (!child(copy, { mode, rows: [], at, during: 'repair' }).killed) { note('BAD the kill never came', `split ${at}`); continue; }
+      if (again !== null && !child(copy, { mode, rows: [], at: again, during: 'repair' }).killed && again > 0) continue;
+      const where = `an open that lets go, killed before write ${at} of ${made}${again === null ? '' : ` and again before write ${again} of the next`}`;
+      let after;
+      try { after = await look(copy, []); } catch (error) { note('BAD the store does not open', `${where}: ${error.message.slice(0, 300)}`); continue; }
+      if (after.faults.length) note('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
+      else if (after.rows !== whole.rows) note('BAD rows are missing', `${where}: ${after.rows} of ${whole.rows}`);
+      else note(same(after.memories, whole.memories) ? 'ok, an open that lets go ends as if never stopped' : 'BAD an open that lets go leaves other memories', where);
+      const done = await look(copy, [], { settle: true });
+      if (done.faults.length) note('BAD folding on from there leaves faults', `${where}: ${done.faults.slice(0, 3).join('; ')}`);
+    }
+  } catch (error) { note('BAD the split case itself failed', error.stack.slice(0, 500)); }
 
   for (const [how, rows] of [['one row', [ids[4]]], ['four rows, two chunks apart', [ids[4], ids[5], ids[12], ids[30]]], ['a run of rows', ids.slice(3, 15)]]) {
     const label = `${mode}, ${how}`;

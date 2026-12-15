@@ -23,17 +23,21 @@ function fill() {
 
 let { model, next } = replay(config);
 const store = config.create ? JsStore.create({ path: config.store }) : JsStore.open({ path: config.store });
-if (config.create && config.heavy) {
-  // State files and a log past the sizes at which a build may save them differently; nothing writes to these again.
-  for (let f = 0; f < config.filler; f++) store.appendJson('filler', { f });
+// A large store has state files and a log past the sizes at which a build may save them differently. It is made in two
+// sessions: the second adds `tail` records, so few that a build that indexes the log in parts leaves them for the run.
+if (config.stage === 'tail') {
+  for (let f = config.filler - config.tail; f < config.filler; f++) store.appendJson('filler', { f });
+  store.sync();
+} else if (config.create && config.heavy) {
+  for (let f = 0; f < config.filler - config.tail; f++) store.appendJson('filler', { f });
   store.registerState({ id: 'heavy', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
   store.setStateJson('heavy', Array.from({ length: config.heavy }, (_, n) => ({ n: -1, at: n * 7919 % config.heavy })));
   store.registerStateFieldIndex('heavy', '/at', 'number');
   store.sync();
 }
-say({ opened: true });
 const saved = () => { try { const { ino, mtimeMs } = statSync(join(config.store, 'state.bin')); return `${ino}/${mtimeMs}`; } catch { return null; } };
-const logSize = () => { try { return statSync(join(config.store, 'records.log')).size; } catch { return null; } };
+const size = name => { try { return statSync(join(config.store, name)).size; } catch { return null; } };
+say({ opened: true, idx: size('records.idx') });
 for (; next < config.until; next++) {
   if (config.full?.from === next) fill();
   if (config.full?.to === next) rmSync(ballast);
@@ -41,7 +45,7 @@ for (; next < config.until; next++) {
   say({ i: next, begin: op.kind });
   try {
     const result = run(store, model, op);
-    say({ i: next, ok: { ...result, log: logSize(), ...(op.kind === 'sync' && { state: saved() }) } });
+    say({ i: next, ok: { ...result, log: size('records.log'), idx: size('records.idx'), ...(op.kind === 'sync' && { state: saved() }) } });
     model = apply(model, op, result);
   } catch (error) {
     if (!config.full) throw error;

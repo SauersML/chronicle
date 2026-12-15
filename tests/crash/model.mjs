@@ -176,13 +176,15 @@ export function observed(store, config, masked) {
   };
   const current = store.currentBranch().name;
   const branches = {};
-  for (const { name } of store.listBranches()) {
+  for (const { name, head } of store.listBranches()) {
     if (!config.views) store.switchBranch(name);
     const at = config.views ? store.view(name) : store;
     const get = slot => at.getStateJson(slot) ?? null;
     const slots = { log: get('log'), ids: get('ids')?.map(mask) ?? null, cfg: get('cfg'),
       files: Object.fromEntries((at.getStateLen('files') === null ? [] : at.treeList('files')).map(({ path: file, ...rest }) => [file, rest])) };
-    const records = at.query({ types: ['journal'], limit: 5000 }).map(one => {
+    // A query by type gives up after reading four times its limit, so one on a large store starts past the filler.
+    const past = config.heavy && head > config.filler ? { fromSequence: config.filler } : {};
+    const records = at.query({ types: ['journal'], limit: 5000, ...past }).map(one => {
       const body = JSON.parse(one.payload.toString());
       return mask({ n: body.n, id: one.id, seq: one.sequence, sum: hash(canonical(body)) });
     });
