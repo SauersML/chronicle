@@ -897,17 +897,16 @@ impl Store {
     }
 
     /// The record the index gave for a lookup, or `Corruption` where the log
-    /// holds another one there, so that damage to `records.idx` while the
-    /// store is open never answers with a wrong record.
-    fn expect_record(record: Record, is_expected: bool) -> Result<Record> {
+    /// and the index disagree about it, so that damage to either never
+    /// answers with a wrong record.
+    fn expect_record(record: Record, offset: u64, is_expected: bool) -> Result<Record> {
         if is_expected {
             return Ok(record);
         }
         Err(StoreError::Corruption(format!(
-            "records.idx names record {} of records.log for a lookup it doesn't answer; the \
-             index is derived from the log, so remove records.idx while the store is closed and \
-             the next open builds it again",
-            record.id.0
+            "the record at offset {offset} of records.log, which says it is record {} at sequence \
+             {} of branch {}, isn't the one records.idx has there: one of the two files is damaged",
+            record.id.0, record.sequence.0, record.branch.0
         )))
     }
 
@@ -917,8 +916,8 @@ impl Store {
             return Ok(None);
         };
         let record = self.log.read_at(offset)?;
-        let is_expected = record.id == id;
-        Self::expect_record(record, is_expected).map(Some)
+        let is_expected = record.id == id && self.index.describes(&record, offset)?;
+        Self::expect_record(record, offset, is_expected).map(Some)
     }
 
     /// Get several records by ID in one call: for each ID, in the order
@@ -936,13 +935,11 @@ impl Store {
         ids.iter()
             .zip(offsets)
             .map(|(id, offset)| {
-                let record = offset.and_then(|_| records.next());
-                record
-                    .map(|record| {
-                        let is_expected = record.id == *id;
-                        Self::expect_record(record, is_expected)
-                    })
-                    .transpose()
+                let Some((offset, record)) = offset.zip(offset.and_then(|_| records.next())) else {
+                    return Ok(None);
+                };
+                let is_expected = record.id == *id && self.index.describes(&record, offset)?;
+                Self::expect_record(record, offset, is_expected).map(Some)
             })
             .collect()
     }
@@ -1033,7 +1030,7 @@ impl Store {
 
             let record = self.log.read_at(offset)?;
             let is_expected = record.branch == branch.id && record.sequence == seq;
-            let record = Self::expect_record(record, is_expected)?;
+            let record = Self::expect_record(record, offset, is_expected)?;
 
             // Apply type filter if specified
             if let Some(types) = types {
@@ -3619,7 +3616,8 @@ impl Store {
     }
 
     /// Read the whole log and check every record: its framing, its checksum,
-    /// and that the record index finds it. Returns the number of records.
+    /// and that the record index has it there with the same ID, branch,
+    /// sequence and type. Returns the number of records.
     ///
     /// An open checks only the records after those `records.idx` covers,
     /// which were checked when it took them in. Damage to an older record
@@ -3639,12 +3637,8 @@ impl Store {
                 }
                 other => other,
             })?;
-            if self.index.get_offset_by_id(record.id)? != Some(offset) {
-                return Err(StoreError::Corruption(format!(
-                    "records.idx doesn't find record {} at offset {offset} of records.log",
-                    record.id.0
-                )));
-            }
+            let is_expected = self.index.describes(&record, offset)?;
+            Self::expect_record(record, offset, is_expected)?;
             at = offset;
             records += 1;
         }

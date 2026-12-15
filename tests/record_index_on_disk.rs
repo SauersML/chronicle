@@ -145,6 +145,26 @@ fn damage_to_an_indexed_record_is_an_error_where_it_is_read() {
     assert!(error.to_string().contains("records.log is damaged"), "{error}");
     drop(store);
 
+    // A record's checksum covers its payload only. Where one of the fields
+    // before it changed, the index tells: bytes 14, 22 and 40 of a record are
+    // in its sequence, its branch and its type.
+    let damaged = fs::read(&log).unwrap();
+    for field in [14, 22, 40] {
+        let mut bytes = damaged.clone();
+        bytes[at + 50] ^= 1;
+        bytes[at - 52 + field] ^= 1;
+        fs::write(&log, bytes).unwrap();
+        let store = open(&path);
+        for error in [
+            store.get_record(ids[5]).map(drop).unwrap_err(),
+            store.get_records(&ids).map(drop).unwrap_err(),
+            store.verify().map(drop).unwrap_err(),
+        ] {
+            assert!(matches!(error, StoreError::Corruption(_)), "byte {field}: {error:?}");
+        }
+    }
+    fs::write(&log, damaged).unwrap();
+
     // Without the index an open reads that record, and refuses the store.
     fs::remove_file(path.join("records.idx")).unwrap();
     assert!(matches!(Store::open(config(&path)), Err(StoreError::Corruption(_))));

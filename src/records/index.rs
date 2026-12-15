@@ -321,6 +321,21 @@ impl RecordIndex {
         ids.iter().map(|id| inner.offset_of(id.0)).collect()
     }
 
+    /// Whether the index has this record at `offset`, on the branch, at the
+    /// sequence and of the type it now shows. A record's checksum covers its
+    /// payload only, so this is what finds damage to those fields.
+    pub(crate) fn describes(&self, record: &Record, offset: u64) -> Result<bool> {
+        let inner = self.inner.lock();
+        let Some((n, row)) = inner.find(record.id.0)? else {
+            return Ok(false);
+        };
+        let segment = inner.segments.get(n).unwrap_or(&inner.tail);
+        Ok(row.offset == offset
+            && row.sequence == record.sequence.0
+            && segment.branches.get(row.branch as usize).is_some_and(|run| run.branch == record.branch)
+            && segment.types.get(row.kind as usize).is_some_and(|kind| *kind == record.record_type))
+    }
+
     /// Get all record IDs of a given type, in log order, which is ascending
     /// ID order. After a torn tail the log issues the dropped records' IDs
     /// again, so an ID taken before the crash can name a different record
@@ -531,6 +546,11 @@ impl Inner {
     }
 
     fn offset_of(&self, id: u64) -> Result<Option<u64>> {
+        Ok(self.find(id)?.map(|(_, row)| row.offset))
+    }
+
+    /// The row of a record ID, and which of `summaries` holds it.
+    fn find(&self, id: u64) -> Result<Option<(usize, Row)>> {
         // Newest first: where a log holds an ID twice, the later record
         // answers.
         for n in (0..=self.segments.len()).rev() {
@@ -547,11 +567,11 @@ impl Inner {
                     None => self.tail_rows[guess as usize],
                 };
                 if row.id == id {
-                    return Ok(Some(row.offset));
+                    return Ok(Some((n, row)));
                 }
             }
             if let Some(row) = self.rows(n)?.iter().rev().find(|row| row.id == id) {
-                return Ok(Some(row.offset));
+                return Ok(Some((n, *row)));
             }
         }
         Ok(None)
