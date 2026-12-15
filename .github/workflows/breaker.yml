@@ -56,7 +56,7 @@ jobs:
           (while sleep 5; do free -m | awk 'NR==2{printf "memory used %s MB; ", $3}'; ps -eo rss,etimes,args --sort=-rss | awk 'NR==2' | cut -c1-120; done) &
           sudo systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=continue --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" \
             node harness/tests/crash/run.mjs --new "${new:-$(at ${{ matrix.target.npm }})}" --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" \
-            --only ${{ matrix.target.only }} --seeds ${{ matrix.target.seeds }} --ops ${{ matrix.target.ops }} --small /mnt/small --heavy ${{ matrix.target.heavy || 0 }}
+            --only ${{ matrix.target.only }} --seeds ${{ matrix.target.seeds }} --ops ${{ matrix.target.ops }} --small /mnt/small --heavy ${{ matrix.target.heavy || 0 }} --filler ${{ matrix.target.filler || 0 }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: matrix.target.cm
         with: { repository: anima-research/context-manager, ref: '${{ matrix.target.cm }}', path: cm, persist-credentials: false }

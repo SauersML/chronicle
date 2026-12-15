@@ -33,9 +33,9 @@ const SLOTS = {
 };
 const INDEXED = { slot: 'log', field: '/k' };
 
-/** `heavy` is the length of a list that the writer makes before its first operation; it takes sequence 1. */
-export const empty = heavy => {
-  const start = heavy ? { head: 1, states: { heavy } } : { head: 0, states: {} };
+/** A large store starts with `filler` records and a list of `heavy` items, which the writer makes before its first operation. */
+export const empty = ({ heavy, filler }) => {
+  const start = heavy ? { head: filler + 1, states: { heavy } } : { head: 0, states: {} };
   return { current: 'main', strategies: heavy ? { heavy: 'append_log' } : {}, blobs: [], branches: { main: { ...start, records: [], history: [start] } } };
 };
 
@@ -153,6 +153,17 @@ export function expected(m, masked) {
       index: Object.fromEntries([0, 1, 2, 3, 4].map(k => [`k${k}`, (b.states.log ?? []).flatMap((one, at) => one.k === `k${k}` ? [at] : [])])) }];
   }));
   return { current: m.current, strategies: m.strategies, branches };
+}
+
+/** What is wrong with the filler records, reading a sample of them by ID, by type and by sequence. */
+export function fillerFaults(store, { heavy, filler }) {
+  if (!heavy) return null;
+  const ids = store.getRecordIdsByType('filler');
+  if (ids.length !== filler) return `${ids.length} of ${filler} filler records are listed`;
+  const some = [0, filler - 1, ...Array.from({ length: 60 }, (_, i) => (i * 7919) % filler)];
+  const read = store.getRecords(some.map(at => ids[at]));
+  const wrong = some.find((at, i) => JSON.parse(read[i]?.payload.toString() ?? 'null')?.f !== at);
+  return wrong === undefined ? null : `filler record ${wrong} reads as another or as nothing`;
 }
 
 /** What a store shows. It reads every branch, list, tree, record and count through the public API. */

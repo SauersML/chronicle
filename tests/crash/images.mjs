@@ -38,9 +38,11 @@ const replayed = (data, change) => change.cut === undefined ? write(data, change
   : change.cut <= data.length ? data.subarray(0, change.cut) : write(data, change.cut, Buffer.alloc(0));
 
 /** Follows the calls that touch `root`, and calls `at(disk, n)` after each one. `line(text)` gets what is written to `acks`. */
-export function follow(calls, { root, acks, line, at }) {
+export function follow(calls, { root, acks, line, at, start = new Map() }) {
   const under = path => path === root || path?.startsWith(`${root}/`);
-  const disk = { live: new Map([[root, 'dir']]), kept: new Map([[root, 'dir']]), names: [] };
+  // `start` is what a cleanly closed store left there before the recording, so it was synced.
+  const first = [[root, 'dir'], ...[...start].map(([path, data]) => [path, data === 'dir' ? 'dir' : { data, kept: data, changes: [] }])];
+  const disk = { live: new Map(first), kept: new Map(first), names: [] };
   const files = new Map();
   const rename = change => {
     disk.names.push(change);
@@ -101,6 +103,9 @@ function move(names, { from, path, file }) {
   if (from) names.delete(from);
   if (path) names.set(path, file);
 }
+
+/** Every file and directory under `root`, for `follow`'s `start`. */
+export const snapshot = root => new Map(readdirSync(root, { recursive: true }).map(name => join(root, name)).map(path => [path, statSync(path).isFile() ? readFileSync(path) : 'dir']));
 
 /** The recording must end at what is really on the disk, or it missed something and proves nothing. */
 export function checkAgainst(disk, root) {

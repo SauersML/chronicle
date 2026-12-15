@@ -24,7 +24,8 @@ function fill() {
 let { model, next } = replay(config);
 const store = config.create ? JsStore.create({ path: config.store }) : JsStore.open({ path: config.store });
 if (config.create && config.heavy) {
-  // State files past 1 MiB, which nothing writes to again: a change that treats large ones differently is then in play.
+  // State files and a log past the sizes at which a build may save them differently; nothing writes to these again.
+  for (let f = 0; f < config.filler; f++) store.appendJson('filler', { f });
   store.registerState({ id: 'heavy', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
   store.setStateJson('heavy', Array.from({ length: config.heavy }, (_, n) => ({ n: -1, at: n * 7919 % config.heavy })));
   store.registerStateFieldIndex('heavy', '/at', 'number');
