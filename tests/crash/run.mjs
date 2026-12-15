@@ -158,6 +158,25 @@ const SCENARIOS = {
     }
   },
 
+  // Kill the writer inside create. openOrCreate, which a host calls at its next start, must then work.
+  create(seed) {
+    if (process.platform !== 'linux') return outcome('create', 'skipped: needs strace');
+    for (const name of ['mkdir', 'openat', 'write', 'fsync', 'rename', 'unlink', 'ftruncate']) for (let n = 1; n < 400; n++) {
+      const { dir, config, done } = setup(seed, { until: 0, close: false });
+      write(dir, config, { wrap: ['strace', '-f', '-o', '/dev/null', '-e', `trace=${name}`, '-P', config.store, '-P', join(config.store, 'blobs'),
+        ...['LOCK', 'MANIFEST', 'records.log', 'state.bin', 'branches.bin', 'records.idx', 'state-indexes.bin'].flatMap(file => ['-P', join(config.store, file)]),
+        '-e', `inject=${name}:signal=SIGKILL:when=${n}`] });
+      const past = lines(config).some(line => line.opened);
+      if (!past) {
+        try { load(NEW).openOrCreate({ path: config.store }).close(); outcome('killed in create', 'ok, openOrCreate works'); } catch (error) {
+          outcome('killed in create', 'BAD the store can no longer be opened', { before: `${name} ${n}`, error: `${error.code} ${error.message}`.slice(0, 240) });
+        }
+      }
+      done();
+      if (past) break;
+    }
+  },
+
   // Cut the power at random points of a recorded run: synced data stays, the rest comes back in part.
   power(seed) {
     if (process.platform !== 'linux') return outcome('power', 'skipped: needs strace');
