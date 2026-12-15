@@ -60,7 +60,7 @@ function write(dir, config, { wrap = [], kill } = {}) {
     const { status, signal } = spawnSync(command, args, { stdio: ['ignore', 'ignore', stderr], timeout: 30_000, killSignal: 'SIGKILL' });
     closeSync(stderr);
     const at = lines(config).at(-1);
-    if (signal && !at?.closed && !wrap.join().includes('inject') && !config.full?.dieAtFailure) outcome('writer', 'BAD stopped by force', { seed: config.seed, signal, at, args: at?.begin && canonical(replay(config).inflight?.op).slice(0, 300) });
+    if (signal && !at?.closed && !wrap.join().includes('inject') && !config.full?.dieAtFailure) outcome('writer', 'BAD stopped by force', { seed: config.seed, signal, at, args: at?.begin && JSON.stringify(replay(config).inflight?.op.args)?.slice(0, 200) });
     return ended({ status, signal });
   }
   return new Promise(resolve => {

@@ -58,11 +58,11 @@ const child = (m, name, states, head) => ({
 const OPS = {
   record: { weight: 10, args: (r, i) => ({ n: i, t: text(r, i) }), run: (s, a) => s.appendJson('journal', a),
     branch: (b, a, { id, seq }) => ({ ...b, records: [...b.records, { n: a.n, id, seq, sum: hash(canonical(a)) }] }) },
-  append: { weight: 14, args: item, run: (s, a) => s.appendToStateJson('log', a),
+  append: { weight: 14, args: (r, i) => item(r, i), run: (s, a) => s.appendToStateJson('log', a),
     branch: (b, a) => edited(b, 'log', [...list(b, 'log'), a]) },
   many: { weight: 5, needs: 'appendManyToStateJson', args: (r, i) => Array.from({ length: 1 + r.int(5) }, (_, part) => item(r, i, part)),
     run: (s, a) => s.appendManyToStateJson('log', a), branch: (b, a) => edited(b, 'log', [...list(b, 'log'), ...a]) },
-  ident: { weight: 6, needs: 'appendToStateJsonWithIdentity', args: item, run: (s, a) => s.appendToStateJsonWithIdentity('ids', a, 'id', 'seq'),
+  ident: { weight: 6, needs: 'appendToStateJsonWithIdentity', args: (r, i) => item(r, i), run: (s, a) => s.appendToStateJsonWithIdentity('ids', a, 'id', 'seq'),
     branch: (b, a, { id, seq }) => edited(b, 'ids', [...list(b, 'ids'), { ...a, id, seq }]) },
   manyIdent: { weight: 4, needs: 'appendManyToStateJsonWithIdentity', args: (r, i) => Array.from({ length: 1 + r.int(4) }, (_, part) => item(r, i, part)),
     run: (s, a) => s.appendManyToStateJsonWithIdentity('ids', a, 'id', 'seq'),
@@ -110,7 +110,9 @@ const FIRST = Object.entries(SLOTS);
 
 /** The operation `i` of a run: a function of the seed, the number and the model alone. */
 export function choose(config, i, m) {
-  if (i < FIRST.length) return { kind: 'register', checkpoint: true, on: m.current, args: { id: FIRST[i][0], ...FIRST[i][1] } };
+  // A registration that a kill cut off is made again, as a host does at its next start.
+  const missing = FIRST.find(([id]) => !(id in m.strategies));
+  if (missing) return { kind: 'register', checkpoint: true, on: m.current, args: { id: missing[0], ...missing[1] } };
   const r = rng(config.seed, i);
   const other = config.views && r.int(4) === 0 ? r.pick(Object.keys(m.branches)) : m.current;
   const deck = config.kinds.flatMap(kind => Array(OPS[kind].weight).fill(kind));
