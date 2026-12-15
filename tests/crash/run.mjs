@@ -3,7 +3,7 @@
 //     [--seeds 1-20] [--ops 300] [--small <directory on a small filesystem>] [--out results.json]
 // Each scenario ends in outcomes by name. A name that starts with BAD is a loss, and the run then exits 1.
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,7 +29,10 @@ const examples = {};
 function outcome(scenario, name, detail) {
   const key = `${scenario}: ${name}`;
   outcomes[key] = (outcomes[key] ?? 0) + 1;
-  if (detail && (examples[key] ??= []).length < 5) examples[key].push(detail);
+  if (detail && (examples[key] ??= []).length < 5) {
+    examples[key].push(detail);
+    if (name.includes('BAD')) console.log(`${key} ${JSON.stringify(detail)}`);
+  }
 }
 
 let count = 0;
@@ -47,10 +50,22 @@ function write(dir, config, { wrap = [], kill } = {}) {
   const file = join(dir, `config-${++started}.json`);
   writeFileSync(file, JSON.stringify(config));
   const [command, ...args] = [...wrap, process.execPath, WRITER, file];
-  if (kill === undefined) return spawnSync(command, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
+  // On a healthy disk no call may throw, so a writer that ends by itself must end with status 0.
+  const ended = ({ status, signal }) => {
+    if (status) outcome('writer', 'BAD a call threw', { seed: config.seed, op: lines(config).at(-1), error: readFileSync(`${file}.err`, 'utf8').slice(0, 500) });
+    return { status, signal };
+  };
+  const stderr = openSync(`${file}.err`, 'w');
+  if (kill === undefined) {
+    const { status, signal } = spawnSync(command, args, { stdio: ['ignore', 'ignore', stderr], timeout: 120_000, killSignal: 'SIGKILL' });
+    closeSync(stderr);
+    if (signal && config.close !== false && !wrap.length && !config.full) outcome('writer', 'BAD hung for 120 s', { seed: config.seed, op: lines(config).at(-1) });
+    return ended({ status, signal });
+  }
   return new Promise(resolve => {
-    const child = spawn(command, args, { stdio: 'ignore' });
-    child.on('exit', (status, signal) => resolve({ status, signal }));
+    const child = spawn(command, args, { stdio: ['ignore', 'ignore', stderr] });
+    closeSync(stderr);
+    child.on('exit', (status, signal) => resolve(ended({ status, signal })));
     const seen = lines(config).length;
     const wait = setInterval(() => {
       if (lines(config).length <= seen) return;
@@ -149,7 +164,7 @@ const SCENARIOS = {
     const { dir, config, done } = setup(seed);
     const record = join(dir, 'record');
     const ran = write(dir, config, { wrap: ['strace', '-f', '-y', '-xx', '-s', '8388608', '-o', record, '-e', `trace=${CALLS}`] });
-    if (ran.status !== 0) throw new Error(`the recorded writer failed: ${ran.stderr.slice(-400)}`);
+    if (ran.status !== 0) return done();
     const calls = parse(readFileSync(record, 'utf8'));
     const { models } = replay(config, { steps: true });
     const shown = models.map(model => hash(canonical(expected(model))));
@@ -201,13 +216,12 @@ const SCENARIOS = {
       const from = 5 + r.int(OPS - 60);
       const { dir, config, done } = setup(seed, { on: realpathSync(options.small) });
       const full = { dir: realpathSync(options.small), from, to: from + 10 + r.int(40), leave: r.int(12) * 4096, dieAtFailure: ending !== 'room again' };
-      const ran = write(dir, { ...config, full });
+      write(dir, { ...config, full });
       const failures = lines(config).filter(one => one.failed);
       const scenario = `full disk, ${ending}`;
       for (const one of lines(config).filter(said => said.live)) outcome(scenario, 'BAD a failed call changed the open store', { seed, op: one.i, wrong: one.live });
       if (!failures.length) outcome(scenario, 'no call failed');
       else {
-        if (!full.dieAtFailure && ran.status !== 0) outcome(scenario, 'BAD the writer stopped', { seed, error: ran.stderr.slice(-300) });
         if (full.dieAtFailure) {
           // The call that failed may be on the disk in part, so it counts as in flight.
           writeFileSync(config.acks, readFileSync(config.acks, 'utf8').split('\n').filter(text => !text.includes('"failed"')).join('\n'));
@@ -307,8 +321,7 @@ const SCENARIOS = {
       const how = kill ? 'killed' : 'closed';
       write(dir, { ...config, close: !kill });
       if (checkKilled(`${label(old)} store, ${how}, opened by new`, config, NEW)) {
-        const ran = write(dir, { ...config, module: NEW, create: false, until: Math.floor((OPS * 2) / 3), close: !kill });
-        if (!kill && ran.status !== 0) outcome(`${label(old)} store, ${how}, written by new`, 'BAD the writer stopped', { seed, error: ran.stderr.slice(-300) });
+        write(dir, { ...config, module: NEW, create: false, until: Math.floor((OPS * 2) / 3), close: !kill });
         const back = `new store, ${how}, opened by ${label(old)}`;
         const before = fingerprint(config.store);
         const probe = opened(old, config.store, () => ({}));
