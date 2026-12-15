@@ -1,8 +1,10 @@
 [
-  { "name": "main", "npm": "0.8.1", "only": "kill", "seeds": "1-10", "ops": 300 },
-  { "name": "main", "npm": "0.8.1", "only": "boundary", "seeds": "1-3", "ops": 200 },
-  { "name": "main", "npm": "0.8.1", "only": "power", "seeds": "1-3", "ops": 200 },
-  { "name": "main", "npm": "0.8.1", "only": "full", "seeds": "1-10", "ops": 200 },
-  { "name": "main", "npm": "0.8.1", "only": "two,cut", "seeds": "1-3", "ops": 200 },
-  { "name": "main", "npm": "0.8.1", "only": "versions", "seeds": "1-3", "ops": 150 }
+  {"name": "main", "npm": "0.8.1", "only": "kill", "seeds": "1-10", "ops": 300},
+  {"name": "main", "npm": "0.8.1", "only": "boundary", "seeds": "1-3", "ops": 200},
+  {"name": "main", "npm": "0.8.1", "only": "power", "seeds": "1-3", "ops": 200},
+  {"name": "main", "npm": "0.8.1", "only": "full", "seeds": "1-10", "ops": 200},
+  {"name": "main", "npm": "0.8.1", "only": "two,cut", "seeds": "1-3", "ops": 200},
+  {"name": "main", "npm": "0.8.1", "only": "versions", "seeds": "1-3", "ops": 150},
+  {"name": "context-manager main", "cm": "main"},
+  {"name": "context-manager #532", "cm": "35eeb0f6715334487559fad9516cbbd3fe308d15"}
 ]

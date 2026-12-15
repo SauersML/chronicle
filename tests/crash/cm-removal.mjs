@@ -18,7 +18,13 @@ const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [te
 const open = path => ContextManager.open({ path, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane });
 const list = (cm, name) => cm.getStore().getStateJson(`agent/autobio:${name}`) ?? [];
 const drain = async cm => { for (let i = 0; i < 3000 && !cm.isReady(); i++) await cm.tick(); if (!cm.isReady()) throw new Error('the folding never finished'); };
-const remove = (cm, mode, rows) => { if (mode === 'presented') cm.retractRows(rows); else for (const row of rows) cm.removeMessage(row); };
+// A legacy window keeps what was folded of a message removed from it; every other way out lets go of it.
+const MODES = {
+  'presented, retractRows': { presented: true, lets: true, out: (cm, rows) => cm.retractRows(rows) },
+  'presented, removeMessage': { presented: true, lets: true, single: true, out: (cm, rows) => { for (const row of rows) cm.removeMessage(row); } },
+  'legacy, retractRows': { lets: true, out: (cm, rows) => cm.retractRows(rows) },
+  'legacy, removeMessage': { single: true, out: (cm, rows) => { for (const row of rows) cm.removeMessage(row); } },
+};
 
 /** From here on, every call that changes the store counts, and the one numbered `at` never happens: the process dies first. */
 function dieBefore(at, countFile) {
@@ -38,7 +44,7 @@ if (process.argv[3] === '--child') {
   const { path, mode, rows, at, during, count } = JSON.parse(process.argv[4]);
   if (during === 'repair') dieBefore(at, count);
   const cm = await open(path);
-  if (during === 'removal') { dieBefore(at, count); remove(cm, mode, rows); }
+  if (during === 'removal') { dieBefore(at, count); MODES[mode].out(cm, rows); }
   cm.close();
   process.exit(0);
 }
@@ -83,25 +89,25 @@ function faults(cm, gone) {
   return found;
 }
 
-async function look(path, gone, { settle = false } = {}) {
+async function look(path, gone, { settle = false, lets = true } = {}) {
   const cm = await open(path);
   try {
     if (settle) await drain(cm);
-    const has = new Set(cm.getAllMessages().map(one => one.id));
+    const has = new Set((cm.windowMode() === 'presented' ? cm.getPresentedMessages() : cm.getAllMessages()).map(one => one.id));
     const removed = gone.filter(id => !has.has(id));
-    return { memories: memories(cm), removed: removed.length, faults: faults(cm, removed), rows: has.size, covered: list(cm, 'chunks').filter(one => one.compressed).flatMap(one => one.sourceIds).length };
+    return { memories: memories(cm), removed: removed.length, faults: faults(cm, lets ? removed : []), rows: has.size, covered: list(cm, 'chunks').filter(one => one.compressed).flatMap(one => one.sourceIds).length };
   } finally { cm.close(); }
 }
 
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
-for (const mode of ['presented', 'legacy']) {
-  const folded = join(base, mode);
+for (const [mode, { presented, lets = false, single = false }] of Object.entries(MODES)) {
+  const folded = join(base, mode.replaceAll(/\W+/g, '-'));
   const cm = await open(folded);
-  if (mode === 'presented') cm.presentRows([]);
+  if (presented) cm.presentRows([]);
   const ids = [];
   for (let i = 0; i < 60; i++) {
     ids.push(cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ${'word '.repeat(60)}`)]));
-    if (mode === 'presented') cm.presentRows([ids[i]]);
+    if (presented) cm.presentRows([ids[i]]);
   }
   await drain(cm);
   const under = list(cm, 'summaries').find(one => one.level === 1 && one.sourceIds.includes(ids[4]));
@@ -114,8 +120,8 @@ for (const mode of ['presented', 'legacy']) {
     const fresh = name => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(folded, copy, { recursive: true }); return copy; };
     const path = fresh('whole');
     const { made } = child(path, { mode, rows, at: -1, during: 'removal' });
-    const before = await look(fresh('before'), rows);
-    const whole = await look(path, rows);
+    const before = await look(fresh('before'), rows, { lets });
+    const whole = await look(path, rows, { lets });
     if (whole.removed !== rows.length) throw new Error(`premise: ${label} removes its rows`);
     if (whole.faults.length) note('BAD an uninterrupted removal leaves faults', `${label}: ${whole.faults.slice(0, 3)}`);
     note(`${label}: ${made} store writes`, '');
@@ -126,15 +132,15 @@ for (const mode of ['presented', 'legacy']) {
       if (again !== null && !child(copy, { mode, rows, at: again, during: 'repair' }).killed && again > 0) continue;
       const where = `${label}, killed before write ${at} of ${made}${again === null ? '' : ` and again before write ${again} of the next open`}`;
       let after;
-      try { after = await look(copy, rows); } catch (error) { note('BAD the store does not open', `${where}: ${error.message.slice(0, 300)}`); continue; }
+      try { after = await look(copy, rows, { lets }); } catch (error) { note('BAD the store does not open', `${where}: ${error.message.slice(0, 300)}`); continue; }
       if (after.faults.length) note('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
       else if (same(after.memories, whole.memories) && after.removed === rows.length) note('ok, as if never stopped', '');
       else if (same(after.memories, before.memories) && after.removed === 0) note('ok, as before the removal', '');
-      else if (mode === 'legacy' && after.removed > 0 && after.removed < rows.length) note('ok, some of the separate removals were made', '');
+      else if (single && after.removed > 0 && after.removed < rows.length) note('ok, some of the separate removals were made', '');
       else note('BAD other memories than either', `${where}: ${after.removed} of ${rows.length} rows removed, ${after.memories.summaries.length} summaries (whole ${whole.memories.summaries.length}, before ${before.memories.summaries.length}), ${after.memories.chunks.length} chunks (whole ${whole.memories.chunks.length}, before ${before.memories.chunks.length})`);
-      const settled = await look(copy, rows);
+      const settled = await look(copy, rows, { lets });
       if (!same(settled.memories, after.memories)) note('BAD a second open changes the memories again', where);
-      const done = await look(copy, rows, { settle: true });
+      const done = await look(copy, rows, { settle: true, lets });
       if (done.faults.length) note('BAD folding on from there leaves faults', `${where}: ${done.faults.slice(0, 3).join('; ')}`);
     }
   }
