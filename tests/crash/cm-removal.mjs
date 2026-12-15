@@ -1,0 +1,144 @@
+// Kills a process while context-manager lets go of rows, before each of its store writes in turn, and again during
+// the repair at the next open. Afterwards the memories must be those of a removal that never stopped, or, where the
+// removal itself was not yet recorded, those from before it: node cm-removal.mjs <built context-manager>
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = resolve(process.argv[2]);
+const { AutobiographicalStrategy, ContextManager } = await import(pathToFileURL(join(root, 'dist/src/index.js')));
+const { JsStore } = createRequire(join(root, 'package.json'))('@animalabs/chronicle');
+const FOLDING = { compressionModel: 'mock', targetChunkTokens: 200, recentWindowTokens: 300, headWindowTokens: 0, mergeThreshold: 3 };
+const text = value => ({ type: 'text', text: value });
+let calls = 0;
+const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [text(`[summary ${++calls}] ${'mem '.repeat(400)}`)], usage: { input_tokens: 10, output_tokens: 10 } }) };
+const open = path => ContextManager.open({ path, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane });
+const list = (cm, name) => cm.getStore().getStateJson(`agent/autobio:${name}`) ?? [];
+const drain = async cm => { for (let i = 0; i < 3000 && !cm.isReady(); i++) await cm.tick(); if (!cm.isReady()) throw new Error('the folding never finished'); };
+const remove = (cm, mode, rows) => { if (mode === 'presented') cm.retractRows(rows); else for (const row of rows) cm.removeMessage(row); };
+
+/** From here on, every call that changes the store counts, and the one numbered `at` never happens: the process dies first. */
+function dieBefore(at, countFile) {
+  let made = 0;
+  for (const name of Object.getOwnPropertyNames(JsStore.prototype).filter(one => /^(set|append|edit|redact|tree(Set|Remove|Batch)|register|updateState|create(Branch|Empty)|switch|delete|compact|storeBlob)/.test(one) && one !== 'setAutoSnapshot')) {
+    const real = JsStore.prototype[name];
+    JsStore.prototype[name] = function (...args) {
+      if (made++ === at) process.kill(process.pid, 'SIGKILL');
+      return real.apply(this, args);
+    };
+  }
+  process.on('exit', () => writeFileSync(countFile, String(made)));
+}
+
+console.error = console.warn = () => {};
+if (process.argv[3] === '--child') {
+  const { path, mode, rows, at, during, count } = JSON.parse(process.argv[4]);
+  if (during === 'repair') dieBefore(at, count);
+  const cm = await open(path);
+  if (during === 'removal') { dieBefore(at, count); remove(cm, mode, rows); }
+  cm.close();
+  process.exit(0);
+}
+
+const base = mkdtempSync(join(tmpdir(), 'cm-crash-'));
+process.on('exit', () => rmSync(base, { recursive: true, force: true }));
+const problems = [];
+const tally = {};
+const note = (name, detail) => { tally[name] = (tally[name] ?? 0) + 1; if (name.startsWith('BAD') && problems.length < 40) problems.push(`${name}: ${detail}`); };
+
+function child(path, options) {
+  const count = join(base, 'count');
+  rmSync(count, { force: true });
+  const { signal, status, stderr } = spawnSync(process.execPath, [fileURLToPath(import.meta.url), root, '--child', JSON.stringify({ path, count, ...options })], { encoding: 'utf8', timeout: 60_000 });
+  if (signal !== 'SIGKILL' && status !== 0) throw new Error(`the child failed (${signal ?? status}): ${stderr.slice(-400)}`);
+  return { killed: signal === 'SIGKILL', made: existsSync(count) ? Number(readFileSync(count, 'utf8')) : null };
+}
+
+const memories = cm => ({
+  summaries: list(cm, 'summaries').map(one => [one.id, one.level, one.sourceIds, one.parentId ?? one.mergedInto ?? null]),
+  chunks: list(cm, 'chunks').map(one => [one.id, one.sourceIds, one.compressed, one.summaryId ?? null]),
+});
+
+/** What is wrong inside one set of memories: a link to nothing, a row covered twice, two lists that disagree. */
+function faults(cm, gone) {
+  const found = [];
+  const summaries = list(cm, 'summaries');
+  const byId = new Map(summaries.map(one => [one.id, one]));
+  if (byId.size !== summaries.length) found.push('a summary is stored twice');
+  for (const one of summaries) {
+    if (one.sourceIds.some(id => gone.includes(id))) found.push(`${one.id} still covers a removed row`);
+    if (one.level > 1) for (const id of one.sourceIds) if (!byId.has(id)) found.push(`${one.id} is made of ${id}, which is gone`);
+    const parent = one.parentId ?? one.mergedInto;
+    if (parent && !byId.get(parent)?.sourceIds.includes(one.id)) found.push(`${one.id} names parent ${parent}, which doesn't hold it`);
+  }
+  const covered = new Set();
+  for (const one of list(cm, 'chunks')) {
+    if (one.sourceIds.some(id => gone.includes(id))) found.push(`${one.id} still holds a removed row`);
+    if (one.summaryId && String(byId.get(one.summaryId)?.sourceIds) !== String(one.sourceIds)) found.push(`${one.id} and ${one.summaryId} cover different rows`);
+    for (const id of one.sourceIds) { if (covered.has(id)) found.push(`row ${id} is in two chunks`); covered.add(id); }
+  }
+  return found;
+}
+
+async function look(path, gone, { settle = false } = {}) {
+  const cm = await open(path);
+  try {
+    if (settle) await drain(cm);
+    const has = new Set(cm.getAllMessages().map(one => one.id));
+    const removed = gone.filter(id => !has.has(id));
+    return { memories: memories(cm), removed: removed.length, faults: faults(cm, removed), rows: has.size, covered: list(cm, 'chunks').filter(one => one.compressed).flatMap(one => one.sourceIds).length };
+  } finally { cm.close(); }
+}
+
+const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+for (const mode of ['presented', 'legacy']) {
+  const folded = join(base, mode);
+  const cm = await open(folded);
+  if (mode === 'presented') cm.presentRows([]);
+  const ids = [];
+  for (let i = 0; i < 60; i++) {
+    ids.push(cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ${'word '.repeat(60)}`)]));
+    if (mode === 'presented') cm.presentRows([ids[i]]);
+  }
+  await drain(cm);
+  const under = list(cm, 'summaries').find(one => one.level === 1 && one.sourceIds.includes(ids[4]));
+  const deep = under && (under.parentId ?? under.mergedInto);
+  cm.close();
+  if (!deep) throw new Error(`premise: row 4 is under a merged summary (${mode})`);
+
+  for (const [how, rows] of [['one row', [ids[4]]], ['four rows, two chunks apart', [ids[4], ids[5], ids[12], ids[30]]], ['a run of rows', ids.slice(3, 15)]]) {
+    const label = `${mode}, ${how}`;
+    const fresh = name => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(folded, copy, { recursive: true }); return copy; };
+    const path = fresh('whole');
+    const { made } = child(path, { mode, rows, at: -1, during: 'removal' });
+    const before = await look(fresh('before'), rows);
+    const whole = await look(path, rows);
+    if (whole.removed !== rows.length) throw new Error(`premise: ${label} removes its rows`);
+    if (whole.faults.length) note('BAD an uninterrupted removal leaves faults', `${label}: ${whole.faults.slice(0, 3)}`);
+    note(`${label}: ${made} store writes`, '');
+    for (let at = 0; at < made; at++) for (const again of [null, 0, 1, 3]) {
+      const copy = fresh('stopped');
+      if (!child(copy, { mode, rows, at, during: 'removal' }).killed) { note('BAD the kill never came', `${label} ${at}`); continue; }
+      if (again === null && at % 2) { const log = join(copy, 'records.log'); const extra = readFileSync(log).subarray(0, 40); writeFileSync(log, extra, { flag: 'a' }); }
+      if (again !== null && !child(copy, { mode, rows, at: again, during: 'repair' }).killed && again > 0) continue;
+      const where = `${label}, killed before write ${at} of ${made}${again === null ? '' : ` and again before write ${again} of the next open`}`;
+      let after;
+      try { after = await look(copy, rows); } catch (error) { note('BAD the store does not open', `${where}: ${error.message.slice(0, 300)}`); continue; }
+      if (after.faults.length) note('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
+      else if (same(after.memories, whole.memories) && after.removed === rows.length) note('ok, as if never stopped', '');
+      else if (same(after.memories, before.memories) && after.removed === 0) note('ok, as before the removal', '');
+      else if (mode === 'legacy' && after.removed > 0 && after.removed < rows.length) note('ok, some of the separate removals were made', '');
+      else note('BAD other memories than either', `${where}: ${after.removed} of ${rows.length} rows removed, ${after.memories.summaries.length} summaries (whole ${whole.memories.summaries.length}, before ${before.memories.summaries.length}), ${after.memories.chunks.length} chunks (whole ${whole.memories.chunks.length}, before ${before.memories.chunks.length})`);
+      const settled = await look(copy, rows);
+      if (!same(settled.memories, after.memories)) note('BAD a second open changes the memories again', where);
+      const done = await look(copy, rows, { settle: true });
+      if (done.faults.length) note('BAD folding on from there leaves faults', `${where}: ${done.faults.slice(0, 3).join('; ')}`);
+    }
+  }
+}
+for (const [name, n] of Object.entries(tally)) console.log(`${String(n).padStart(6)}  ${name}`);
+for (const one of problems) console.log(one);
+process.exit(problems.length ? 1 : 0);

@@ -1,6 +1,6 @@
 // Breaks synthetic stores on purpose and checks that nothing acknowledged is lost.
 //   node tests/crash/run.mjs --new <package dir> [--old <package dir>]... [--only kill,power,...]
-//     [--seeds 1-20] [--ops 300] [--small <directory on a small filesystem>] [--out results.json]
+//     [--seeds 1-20] [--ops 300] [--small <directory on a small filesystem>] [--heavy 40000] [--out results.json]
 // Each scenario ends in outcomes by name. A name that starts with BAD is a loss, and the run then exits 1.
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
@@ -14,7 +14,7 @@ import { apply, canonical, difference, expected, hash, kinds, load, observed, rn
 
 const { values: options } = parseArgs({ options: {
   new: { type: 'string' }, old: { type: 'string', multiple: true, default: [] }, only: { type: 'string' },
-  seeds: { type: 'string', default: '1-5' }, ops: { type: 'string', default: '300' }, small: { type: 'string' }, out: { type: 'string' },
+  seeds: { type: 'string', default: '1-5' }, ops: { type: 'string', default: '300' }, small: { type: 'string' }, heavy: { type: 'string', default: '0' }, out: { type: 'string' },
 } });
 const NEW = realpathSync(options.new);
 const OLD = options.old.map(path => realpathSync(path));
@@ -40,7 +40,7 @@ function setup(seed, more = {}) {
   const dir = join(base, `${++count}`);
   mkdirSync(dir);
   const made = [NEW, ...(more.shared ?? [])].map(load);
-  const config = { module: NEW, seed, store: join(more.on ?? dir, `store-${count}`), acks: join(dir, 'acks'), until: OPS, create: true,
+  const config = { module: NEW, seed, store: join(more.on ?? dir, `store-${count}`), acks: join(dir, 'acks'), until: OPS, create: true, heavy: Number(options.heavy),
     kinds: kinds(made[0]).filter(kind => made.every(one => kinds(one).includes(kind))), views: made.every(views), ...more };
   return { dir, config, done: () => { rmSync(config.store, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); } };
 }

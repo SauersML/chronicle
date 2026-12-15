@@ -7,7 +7,7 @@ export const lines = config => existsSync(config.acks)
 
 /** The model after every acknowledged operation, the one in flight if any, and each step's model when `steps` asks. */
 export function replay(config, { steps = false } = {}) {
-  let model = empty();
+  let model = empty(config.heavy);
   let next = 0;
   let begun = null;
   const models = [];

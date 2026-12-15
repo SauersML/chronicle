@@ -33,10 +33,11 @@ const SLOTS = {
 };
 const INDEXED = { slot: 'log', field: '/k' };
 
-export const empty = () => ({
-  current: 'main', strategies: {}, blobs: [], durable: 0,
-  branches: { main: { head: 0, states: {}, records: [], history: [{ head: 0, states: {} }] } },
-});
+/** `heavy` is the length of a list that the writer makes before its first operation; it takes sequence 1. */
+export const empty = heavy => {
+  const start = heavy ? { head: 1, states: { heavy } } : { head: 0, states: {} };
+  return { current: 'main', strategies: heavy ? { heavy: 'append_log' } : {}, blobs: [], branches: { main: { ...start, records: [], history: [start] } } };
+};
 
 const text = (r, i) => {
   const size = r.int(40) === 0 ? 100_000 + r.int(200_000) : r.int(10) === 0 ? 4000 + r.int(9000) : r.int(300);
@@ -146,7 +147,7 @@ export function expected(m, masked) {
   const branches = Object.fromEntries(Object.entries(m.branches).map(([name, b]) => {
     const slots = Object.fromEntries(Object.keys(SLOTS).map(slot => [slot,
       slot === 'files' ? b.states.files ?? {} : Array.isArray(b.states[slot]) ? b.states[slot].map(mask) : b.states[slot] ?? null]));
-    return [name, { slots, lens: [b.states.log?.length ?? null, b.states.ids?.length ?? null], records: b.records.map(mask),
+    return [name, { slots, lens: [b.states.log?.length ?? null, b.states.ids?.length ?? null, b.states.heavy ?? null], records: b.records.map(mask),
       index: Object.fromEntries([0, 1, 2, 3, 4].map(k => [`k${k}`, (b.states.log ?? []).flatMap((one, at) => one.k === `k${k}` ? [at] : [])])) }];
   }));
   return { current: m.current, strategies: m.strategies, branches };
@@ -179,7 +180,7 @@ export function observed(store, config, masked) {
         ? at.queryStateIndexEq(INDEXED.slot, INDEXED.field, `k${k}`, {}).toSorted((a, b) => a - b)
         : (slots.log ?? []).flatMap((one, i) => one.k === `k${k}` ? [i] : []);
     }
-    branches[name] = { slots, lens: [at.getStateLen('log') ?? null, at.getStateLen('ids') ?? null], records, index };
+    branches[name] = { slots, lens: [at.getStateLen('log') ?? null, at.getStateLen('ids') ?? null, config.heavy ? at.getStateLen('heavy') ?? null : null], records, index };
   }
   if (!config.views) store.switchBranch(current);
   const strategies = Object.fromEntries(store.listStates().filter(({ strategy }) => strategy !== 'unknown').map(({ id, strategy }) => [id, strategy]));
