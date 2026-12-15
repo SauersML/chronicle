@@ -255,13 +255,13 @@ fn a_delta_snapshot_keeps_every_item_of_a_batch() {
         store
             .update_state("log", batch(&[json!("b"), json!("c"), json!("d")]))
             .unwrap();
-        let before = store.get_records_by_type("state_update").len();
+        let before = store.get_records_by_type("state_update").unwrap().len();
         // The third operation since the start: the store takes a delta
         // snapshot right after it.
         store
             .update_state("log", StateOperation::Append(serde_json::to_vec(&json!("e")).unwrap()))
             .unwrap();
-        let ids = store.get_records_by_type("state_update");
+        let ids = store.get_records_by_type("state_update").unwrap();
         assert_eq!(ids.len(), before + 2, "the append and the delta snapshot after it");
         let snapshot = StateUpdateRecord::decode(&store.get_record(*ids.last().unwrap()).unwrap().unwrap()).unwrap();
         match snapshot.operation {

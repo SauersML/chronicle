@@ -1,229 +1,363 @@
-//! Record indices for efficient lookups.
+//! Record index: finds a record in the log by ID, by branch and sequence, by
+//! type, and by the records it names.
 //!
-//! Indices are rebuilt from the record log on startup rather than persisted.
-//! This gives O(1) sync time at the cost of O(N) startup time, which is
-//! acceptable for stores up to millions of records (rebuilds in seconds).
+//! `records.idx` holds one 32-byte row per record, in segments that are only
+//! ever appended. Rows are read from the file when a lookup needs them, so
+//! memory holds a short summary of each segment and the rows of the log's
+//! tail: the records since the last segment.
+//!
+//! The file is derived from `records.log`. An open takes the segments whose
+//! checksums hold and that describe the log beside them, and scans only the
+//! log after them. A missing, torn or foreign file costs a scan of the whole
+//! log, which writes it again. Builds that don't know the file ignore it.
 
-use crate::error::Result;
-use crate::records::RecordLog;
+use crate::error::{Result, StoreError};
 use crate::types::{BranchId, Record, RecordId, Sequence};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
-/// Index mapping sequence numbers to file offsets.
+/// Starts every segment. The last byte is the format's version.
+const SEGMENT_MAGIC: &[u8; 4] = b"RIX\x01";
+
+/// Magic, summary length, body length, checksum of summary and body.
+const HEADER_LEN: usize = 16;
+const ROW_LEN: usize = 32;
+const LINK_LEN: usize = 17;
+
+/// The tail becomes a segment at this many rows or this much log, whichever
+/// comes first. That bounds the rows in memory and the log an open scans.
+const SEGMENT_ROWS: usize = 64 * 1024;
+const SEGMENT_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A closing store leaves less log than this to the next open's scan, so
+/// that frequent reopens don't each add a tiny segment.
+const CLOSE_LOG_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Row {
+    id: u64,
+    offset: u64,
+    sequence: u64,
+    /// Position in the segment's `branches`.
+    branch: u32,
+    /// Position in the segment's `types`.
+    kind: u32,
+}
+
+/// `by` names `named` in its `caused_by`, or in its `linked_to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Link {
+    linked: bool,
+    named: u64,
+    by: u64,
+}
+
+/// What memory keeps of a segment: enough to skip the ones a lookup can't
+/// match.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Segment {
+    /// The bytes of the log the rows cover.
+    start: u64,
+    end: u64,
+    rows: u32,
+    links: u32,
+    first_id: u64,
+    last_id: u64,
+    /// Whether IDs ascend, as every log's should. A segment where they don't
+    /// is searched row by row.
+    ascending: bool,
+    /// The last record's place and time, to tell this log from another one.
+    last_offset: u64,
+    last_timestamp: i64,
+    branches: Vec<BranchRun>,
+    types: Vec<String>,
+    /// Where the rows start in `records.idx`.
+    #[serde(skip)]
+    at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BranchRun {
+    branch: BranchId,
+    min: u64,
+    max: u64,
+    /// False where the log holds a sequence of the branch out of order or
+    /// twice, as a crash under an early release could leave it.
+    ascending: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// `None` until the first segment is written.
+    file: Option<File>,
+    /// The end of the last whole segment in the file.
+    file_len: u64,
+    segments: Vec<Segment>,
+    /// The rows after the last segment, and their summary.
+    tail: Segment,
+    tail_rows: Vec<Row>,
+    tail_links: Vec<Link>,
+    /// Every ID of each type that was asked for, kept current from then on:
+    /// a caller that lists a type tends to list it again after each append.
+    listed: HashMap<String, Vec<RecordId>>,
+    /// After a failed save, the tail size that tries again.
+    retry: Option<(usize, u64)>,
+}
+
+/// Index of every record in the log.
 pub struct RecordIndex {
-    /// In-memory index: (branch, sequence) -> offset.
-    /// Uses BTreeMap for O(log n) range queries and ordered iteration.
-    entries: RwLock<BTreeMap<(BranchId, Sequence), u64>>,
-
-    /// Record ID to offset.
-    id_to_offset: RwLock<HashMap<RecordId, u64>>,
-
-    /// Record type to record IDs, in log order, which is ascending ID order:
-    /// an append takes the next ID and adds it here under the store's write
-    /// lock, and a rebuild at open reads the log in order. After a torn tail
-    /// the log issues IDs again from just above the last surviving record, so
-    /// the order holds. The records the tail dropped are gone, though, and
-    /// their IDs are issued again to new records: a last ID taken before the
-    /// crash can name a different record afterwards, possibly of another type,
-    /// and a count taken then can skip new ones.
-    type_index: RwLock<HashMap<String, Vec<RecordId>>>,
-
-    /// caused_by index: record_id -> records that have it in caused_by.
-    caused_by_index: RwLock<HashMap<RecordId, Vec<RecordId>>>,
-
-    /// linked_to index: record_id -> records that have it in linked_to.
-    linked_to_index: RwLock<HashMap<RecordId, Vec<RecordId>>>,
+    /// `None` for an index kept in memory only.
+    path: Option<PathBuf>,
+    inner: Mutex<Inner>,
 }
 
 impl RecordIndex {
-    /// Create a new empty index.
-    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+    /// An empty index that is never written.
+    pub(crate) fn in_memory() -> Self {
+        Self { path: None, inner: Mutex::default() }
+    }
+
+    /// Whether this index is written to a file.
+    pub(crate) fn is_saved(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// The index at `path`, with every leading segment whose checksum holds.
+    /// The caller still has to check it against the log (`keep_matching`).
+    pub(crate) fn load(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-
-        let _path = path;
-        Ok(Self {
-            entries: RwLock::new(BTreeMap::new()),
-            id_to_offset: RwLock::new(HashMap::new()),
-            type_index: RwLock::new(HashMap::new()),
-            caused_by_index: RwLock::new(HashMap::new()),
-            linked_to_index: RwLock::new(HashMap::new()),
-        })
-    }
-
-    /// Create index by rebuilding from the record log.
-    ///
-    /// This scans the entire log sequentially and builds all indexes.
-    /// For a store with 1M records, this typically takes 1-3 seconds on SSD.
-    pub fn rebuild_from_log(path: impl AsRef<Path>, log: &RecordLog) -> Result<Self> {
-        Self::rebuild_from_log_with(path, log, |_, _| Ok(()))
-    }
-
-    /// Visit records during the existing startup scan, so state recovery does
-    /// not need another full pass over the log.
-    pub(crate) fn rebuild_from_log_with(
-        path: impl AsRef<Path>,
-        log: &RecordLog,
-        mut visit: impl FnMut(u64, &Record) -> Result<()>,
-    ) -> Result<Self> {
-        let index = Self::new(path)?;
-
-        // Iterate through all records in the log
-        for result in log.iter() {
-            let (offset, record) = result?;
-            visit(offset, &record)?;
-
-            // Add to all indexes
-            index.add(
-                record.id,
-                record.branch,
-                record.sequence,
-                offset,
-                &record.record_type,
-                &record.caused_by,
-                &record.linked_to,
-            );
+        let mut inner = Inner::default();
+        // Any failure here only costs a longer scan of the log.
+        match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => {
+                (inner.segments, inner.file_len) = read_segments(&file);
+                inner.file = Some(file);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                %error,
+                path = %path.display(),
+                "cannot read the record index; indexing the whole log again"
+            ),
         }
-
-        Ok(index)
+        inner.start_tail();
+        Self { path: Some(path), inner: Mutex::new(inner) }
     }
 
-    /// Load index - for backwards compatibility, just creates empty index.
-    /// Use `rebuild_from_log` after opening the log to populate it.
-    #[deprecated(note = "Use rebuild_from_log instead")]
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::new(path)
-    }
-
-    /// Add an entry to the index.
+    /// Drop the segments that don't describe this log. `record_at` reads the
+    /// record at an offset and says where it ends.
     ///
-    /// Within a record type, IDs must be added in ascending order, as every
-    /// store path does (see `type_index`), since `get_by_type` returns them in
-    /// the order added. A debug build asserts it.
-    pub fn add(
+    /// A log only grows, and anything that rewrites one moves the records
+    /// after its first change. So where the last row's record is in its
+    /// place, with its ID, branch, sequence and time, the rows before it are
+    /// right too.
+    pub(crate) fn keep_matching(
         &self,
-        id: RecordId,
-        branch: BranchId,
-        sequence: Sequence,
-        offset: u64,
-        record_type: &str,
-        caused_by: &[RecordId],
-        linked_to: &[RecordId],
+        log_len: u64,
+        record_at: impl FnOnce(u64) -> Result<(Record, u64)>,
     ) {
-        self.entries.write().insert((branch, sequence), offset);
-        self.id_to_offset.write().insert(id, offset);
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        while inner.segments.last().is_some_and(|segment| segment.end > log_len) {
+            inner.pop_segment();
+        }
+        let Some(last) = inner.segments.last() else {
+            inner.start_tail();
+            return;
+        };
+        let matches = match (inner.last_row(), record_at(last.last_offset)) {
+            (Ok(row), Ok((record, end))) => {
+                record.id.0 == row.id
+                    && record.sequence.0 == row.sequence
+                    && last.branches.get(row.branch as usize).is_some_and(|run| run.branch == record.branch)
+                    && record.timestamp.0 == last.last_timestamp
+                    && end == last.end
+            }
+            _ => false,
+        };
+        if !matches {
+            tracing::warn!("records.idx doesn't describe this records.log; indexing the whole log again");
+            inner.segments.clear();
+            inner.file_len = 0;
+        }
+        inner.start_tail();
+    }
 
+    /// Add the log's next record, which lies at `offset..end`.
+    pub fn add(&self, record: &Record, offset: u64, end: u64) {
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        let tail = &mut inner.tail;
+        let (id, sequence) = (record.id.0, record.sequence.0);
+
+        let branch = match tail.branches.iter().position(|run| run.branch == record.branch) {
+            Some(at) => {
+                let run = &mut tail.branches[at];
+                run.ascending &= sequence > run.max;
+                run.min = run.min.min(sequence);
+                run.max = run.max.max(sequence);
+                at
+            }
+            None => {
+                tail.branches.push(BranchRun {
+                    branch: record.branch,
+                    min: sequence,
+                    max: sequence,
+                    ascending: true,
+                });
+                tail.branches.len() - 1
+            }
+        };
+        let kind = match tail.types.iter().position(|kind| *kind == record.record_type) {
+            Some(at) => at,
+            None => {
+                tail.types.push(record.record_type.clone());
+                tail.types.len() - 1
+            }
+        };
+
+        if tail.rows == 0 {
+            (tail.first_id, tail.last_id, tail.ascending) = (id, id, true);
+        } else {
+            tail.ascending &= id > tail.last_id;
+            tail.first_id = tail.first_id.min(id);
+            tail.last_id = tail.last_id.max(id);
+        }
+        let named = record.caused_by.iter().map(|named| (false, named));
+        for (linked, named) in named.chain(record.linked_to.iter().map(|named| (true, named))) {
+            inner.tail_links.push(Link { linked, named: named.0, by: id });
+        }
+        inner.tail_rows.push(Row { id, offset, sequence, branch: branch as u32, kind: kind as u32 });
+        tail.rows += 1;
+        tail.links = inner.tail_links.len() as u32;
+        tail.end = end;
+        tail.last_offset = offset;
+        tail.last_timestamp = record.timestamp.0;
+
+        if let Some(ids) = inner.listed.get_mut(&record.record_type) {
+            ids.push(record.id);
+        }
+    }
+
+    /// Write the tail as a segment if it has grown enough. `synced` is how
+    /// much of the log is known to be on disk: a segment never describes
+    /// more, so a power loss can't leave rows for records that are gone.
+    pub(crate) fn save_if_due(&self, synced: u64) {
+        self.save_past(synced, SEGMENT_ROWS, SEGMENT_LOG_BYTES);
+    }
+
+    /// `save_if_due` for a store that is closing.
+    pub(crate) fn save_at_close(&self, synced: u64) {
+        self.save_past(synced, SEGMENT_ROWS, CLOSE_LOG_BYTES);
+    }
+
+    fn save_past(&self, synced: u64, rows: usize, log_bytes: u64) {
+        let Some(path) = &self.path else { return };
+        let mut inner = self.inner.lock();
+        let (rows, log_bytes) = inner.retry.unwrap_or((rows, log_bytes));
+        let tail_bytes = inner.tail.end - inner.tail.start;
+        if inner.tail.end > synced
+            || inner.tail_rows.is_empty()
+            || (inner.tail_rows.len() < rows && tail_bytes < log_bytes)
         {
-            let mut type_index = self.type_index.write();
-            let ids = type_index.entry(record_type.to_string()).or_default();
-            debug_assert!(
-                ids.last().is_none_or(|last| last.0 < id.0),
-                "type {record_type:?}: record {} added after {}, out of ascending order",
-                id.0,
-                ids.last().map_or(0, |last| last.0),
-            );
-            ids.push(id);
+            return;
         }
+        // The rows stay in memory if they can't be saved, and a later record
+        // tries again.
+        inner.retry = match inner.write_tail(path) {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "cannot save the record index; its newest part stays in memory, and the \
+                     next open reads that part of the log again"
+                );
+                Some((inner.tail_rows.len() + SEGMENT_ROWS, tail_bytes + SEGMENT_LOG_BYTES))
+            }
+        };
+    }
 
-        for &cause in caused_by {
-            self.caused_by_index
-                .write()
-                .entry(cause)
-                .or_default()
-                .push(id);
-        }
+    /// Where the indexed part of the log ends.
+    pub(crate) fn end(&self) -> u64 {
+        self.inner.lock().tail.end
+    }
 
-        for &link in linked_to {
-            self.linked_to_index
-                .write()
-                .entry(link)
-                .or_default()
-                .push(id);
+    /// Highest record ID in the log, 0 for an empty one.
+    pub(crate) fn max_id(&self) -> u64 {
+        self.inner.lock().summaries().map(|segment| segment.last_id).max().unwrap_or(0)
+    }
+
+    /// Highest sequence the log holds for each branch.
+    pub(crate) fn max_sequences(&self) -> HashMap<BranchId, Sequence> {
+        let mut highest = HashMap::new();
+        for run in self.inner.lock().summaries().flat_map(|segment| &segment.branches) {
+            let max: &mut Sequence = highest.entry(run.branch).or_default();
+            *max = (*max).max(Sequence(run.max));
         }
+        highest
     }
 
     /// Get offset for a sequence on a branch.
-    pub fn get_offset(&self, branch: BranchId, sequence: Sequence) -> Option<u64> {
-        self.entries.read().get(&(branch, sequence)).copied()
+    pub fn get_offset(&self, branch: BranchId, sequence: Sequence) -> Result<Option<u64>> {
+        let found = self.query_range(branch, Some(sequence), Some(sequence), 1, true)?;
+        Ok(found.first().map(|(_, offset)| *offset))
     }
 
     /// Get offset for a record ID.
-    pub fn get_offset_by_id(&self, id: RecordId) -> Option<u64> {
-        self.id_to_offset.read().get(&id).copied()
+    pub fn get_offset_by_id(&self, id: RecordId) -> Result<Option<u64>> {
+        self.inner.lock().offset_of(id.0)
     }
 
     /// The offsets of several record IDs, in the order given, `None` for an
-    /// ID with no record. One lookup of the ID map for them all.
-    pub fn get_offsets_by_id(&self, ids: &[RecordId]) -> Vec<Option<u64>> {
-        let id_to_offset = self.id_to_offset.read();
-        ids.iter().map(|id| id_to_offset.get(id).copied()).collect()
+    /// ID with no record.
+    pub fn get_offsets_by_id(&self, ids: &[RecordId]) -> Result<Vec<Option<u64>>> {
+        let inner = self.inner.lock();
+        ids.iter().map(|id| inner.offset_of(id.0)).collect()
     }
 
-    /// Get all record IDs of a given type, in ascending ID order (see
-    /// `type_index`).
-    pub fn get_by_type(&self, record_type: &str) -> Vec<RecordId> {
-        self.type_index
-            .read()
-            .get(record_type)
-            .cloned()
-            .unwrap_or_default()
+    /// Get all record IDs of a given type, in log order, which is ascending
+    /// ID order. After a torn tail the log issues the dropped records' IDs
+    /// again, so an ID taken before the crash can name a different record
+    /// afterwards, possibly of another type.
+    pub fn get_by_type(&self, record_type: &str) -> Result<Vec<RecordId>> {
+        let mut inner = self.inner.lock();
+        if let Some(ids) = inner.listed.get(record_type) {
+            return Ok(ids.clone());
+        }
+        let ids: Vec<_> = inner.rows_of_type(record_type, 0)?.iter().map(|row| RecordId(row.id)).collect();
+        if !ids.is_empty() {
+            inner.listed.insert(record_type.to_string(), ids.clone());
+        }
+        Ok(ids)
+    }
+
+    /// Offsets of the records of a type that lie after `offset`, or of all of
+    /// them for `None`.
+    pub(crate) fn offsets_of_type_after(&self, record_type: &str, offset: Option<u64>) -> Result<Vec<u64>> {
+        let from = offset.map_or(0, |offset| offset + 1);
+        let rows = self.inner.lock().rows_of_type(record_type, from)?;
+        Ok(rows.iter().map(|row| row.offset).collect())
     }
 
     /// Get records that have `id` in their caused_by.
-    pub fn get_caused_by(&self, id: RecordId) -> Vec<RecordId> {
-        self.caused_by_index
-            .read()
-            .get(&id)
-            .cloned()
-            .unwrap_or_default()
+    pub fn get_caused_by(&self, id: RecordId) -> Result<Vec<RecordId>> {
+        self.inner.lock().naming(id.0, false)
     }
 
     /// Get records that have `id` in their linked_to.
-    pub fn get_linked_to(&self, id: RecordId) -> Vec<RecordId> {
-        self.linked_to_index
-            .read()
-            .get(&id)
-            .cloned()
-            .unwrap_or_default()
+    pub fn get_linked_to(&self, id: RecordId) -> Result<Vec<RecordId>> {
+        self.inner.lock().naming(id.0, true)
     }
 
-    /// Rebuild causation indexes for a record (used when reopening store).
-    pub fn rebuild_causation_for(&self, id: RecordId, caused_by: &[RecordId], linked_to: &[RecordId]) {
-        for &cause in caused_by {
-            self.caused_by_index
-                .write()
-                .entry(cause)
-                .or_default()
-                .push(id);
-        }
-
-        for &link in linked_to {
-            self.linked_to_index
-                .write()
-                .entry(link)
-                .or_default()
-                .push(id);
-        }
-    }
-
-    /// Get the highest sequence for a branch.
-    pub fn max_sequence(&self, branch: BranchId) -> Option<Sequence> {
-        let entries = self.entries.read();
-        // With BTreeMap, we can efficiently find the max by ranging to the end
-        let end_key = (branch, Sequence(u64::MAX));
-        entries
-            .range(..=end_key)
-            .rev()
-            .find(|((b, _), _)| *b == branch)
-            .map(|((_, s), _)| *s)
-    }
-
-    /// Query records in a sequence range with efficient O(log n + k) lookup.
-    ///
-    /// Returns offsets for records on `branch` with sequences in [from, to].
-    /// If `reverse` is true, returns offsets in descending sequence order.
-    /// `limit` caps the number of results.
+    /// Offsets of the records on `branch` with sequences in [from, to], in
+    /// sequence order, or descending if `reverse`, `limit` at most. Reads
+    /// only the segments that hold them.
     pub fn query_range(
         &self,
         branch: BranchId,
@@ -231,262 +365,515 @@ impl RecordIndex {
         to: Option<Sequence>,
         limit: usize,
         reverse: bool,
-    ) -> Vec<(Sequence, u64)> {
-        let entries = self.entries.read();
+    ) -> Result<Vec<(Sequence, u64)>> {
+        let inner = self.inner.lock();
+        let (from, to) = (from.map_or(0, |s| s.0), to.map_or(u64::MAX, |s| s.0));
+        let mut runs: Vec<(usize, usize, &BranchRun)> = inner
+            .summaries()
+            .enumerate()
+            .filter_map(|(n, segment)| {
+                let at = segment.branches.iter().position(|run| run.branch == branch)?;
+                let run = &segment.branches[at];
+                (run.max >= from && run.min <= to).then_some((n, at, run))
+            })
+            .collect();
+        let in_order = runs.iter().all(|(_, _, run)| run.ascending)
+            && runs.windows(2).all(|pair| pair[0].2.max < pair[1].2.min);
+        let rows_in = |n: usize, at: usize| -> Result<Vec<(Sequence, u64)>> {
+            Ok(inner
+                .rows(n)?
+                .iter()
+                .filter(|row| row.branch as usize == at && (from..=to).contains(&row.sequence))
+                .map(|row| (Sequence(row.sequence), row.offset))
+                .collect())
+        };
 
-        let start = (branch, from.unwrap_or(Sequence(0)));
-        let end = (branch, to.unwrap_or(Sequence(u64::MAX)));
-
-        if reverse {
-            // Iterate backwards from `end` to `start`
-            entries
-                .range(start..=end)
-                .rev()
-                .filter(|((b, _), _)| *b == branch)
-                .take(limit)
-                .map(|((_, seq), offset)| (*seq, *offset))
-                .collect()
-        } else {
-            // Iterate forwards from `start` to `end`
-            entries
-                .range(start..=end)
-                .filter(|((b, _), _)| *b == branch)
-                .take(limit)
-                .map(|((_, seq), offset)| (*seq, *offset))
-                .collect()
+        if !in_order {
+            // The log holds a sequence twice: the later record answers.
+            let mut found = BTreeMap::new();
+            for (n, at, _) in &runs {
+                found.extend(rows_in(*n, *at)?);
+            }
+            return Ok(if reverse {
+                found.into_iter().rev().take(limit).collect()
+            } else {
+                found.into_iter().take(limit).collect()
+            });
         }
+        if reverse {
+            runs.reverse();
+        }
+        let mut found = Vec::new();
+        for (n, at, _) in runs {
+            if found.len() >= limit {
+                break;
+            }
+            let mut rows = rows_in(n, at)?;
+            if reverse {
+                rows.reverse();
+            }
+            rows.truncate(limit - found.len());
+            found.append(&mut rows);
+        }
+        Ok(found)
     }
 
     /// Get count of records.
     pub fn count(&self) -> usize {
-        self.id_to_offset.read().len()
+        self.inner.lock().summaries().map(|segment| segment.rows as usize).sum()
+    }
+}
+
+impl Inner {
+    /// Every segment's summary, the tail's last.
+    fn summaries(&self) -> impl Iterator<Item = &Segment> {
+        self.segments.iter().chain(std::iter::once(&self.tail))
     }
 
-    /// Save index to file - NO-OP.
-    ///
-    /// Index is no longer persisted; it's rebuilt from the log on startup.
-    /// This method exists for API compatibility but does nothing.
-    #[deprecated(note = "Index is no longer persisted, rebuilt from log on startup")]
-    pub fn save(&self) -> Result<()> {
-        // No-op: index is rebuilt from log on startup
+    fn start_tail(&mut self) {
+        let end = self.segments.last().map_or(0, |segment| segment.end);
+        self.tail = Segment { start: end, end, ..Segment::default() };
+        self.tail_rows = Vec::new();
+        self.tail_links = Vec::new();
+    }
+
+    fn pop_segment(&mut self) {
+        if let Some(segment) = self.segments.pop() {
+            self.file_len = self.segments.last().map_or(0, Segment::file_end);
+            tracing::warn!(
+                indexed_to = segment.end,
+                "records.idx describes more of the log than there is; dropping that part of it"
+            );
+        }
+    }
+
+    fn write_tail(&mut self, path: &Path) -> Result<()> {
+        let summary = rmp_serde::to_vec(&self.tail).map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let body_len = self.tail_rows.len() * ROW_LEN + self.tail_links.len() * LINK_LEN;
+        let mut bytes = Vec::with_capacity(HEADER_LEN + summary.len() + body_len);
+        bytes.extend_from_slice(SEGMENT_MAGIC);
+        bytes.extend_from_slice(&(summary.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(body_len as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&summary);
+        for row in &self.tail_rows {
+            bytes.extend_from_slice(&row.id.to_le_bytes());
+            bytes.extend_from_slice(&row.offset.to_le_bytes());
+            bytes.extend_from_slice(&row.sequence.to_le_bytes());
+            bytes.extend_from_slice(&row.branch.to_le_bytes());
+            bytes.extend_from_slice(&row.kind.to_le_bytes());
+        }
+        for link in &self.tail_links {
+            bytes.push(link.linked as u8);
+            bytes.extend_from_slice(&link.named.to_le_bytes());
+            bytes.extend_from_slice(&link.by.to_le_bytes());
+        }
+        let checksum = crc32fast::hash(&bytes[HEADER_LEN..]);
+        bytes[12..HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
+
+        if self.file.is_none() {
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+            self.file = Some(file);
+        }
+        let mut file = self.file.as_ref().expect("opened above");
+        // Cuts off what a save that stopped part way left.
+        file.set_len(self.file_len)?;
+        file.seek(SeekFrom::Start(self.file_len))?;
+        file.write_all(&bytes)?;
+
+        let mut segment = std::mem::take(&mut self.tail);
+        segment.at = self.file_len + (HEADER_LEN + summary.len()) as u64;
+        self.file_len += bytes.len() as u64;
+        self.segments.push(segment);
+        self.start_tail();
         Ok(())
     }
+
+    /// The rows of the `n`th of `summaries`.
+    fn rows(&self, n: usize) -> Result<Cow<'_, [Row]>> {
+        let Some(segment) = self.segments.get(n) else {
+            return Ok(Cow::Borrowed(&self.tail_rows));
+        };
+        let bytes = self.read(segment.at, segment.rows as usize * ROW_LEN)?;
+        Ok(Cow::Owned(bytes.chunks_exact(ROW_LEN).map(Row::decode).collect()))
+    }
+
+    fn links(&self, n: usize) -> Result<Cow<'_, [Link]>> {
+        let Some(segment) = self.segments.get(n) else {
+            return Ok(Cow::Borrowed(&self.tail_links));
+        };
+        let at = segment.at + segment.rows as u64 * ROW_LEN as u64;
+        let bytes = self.read(at, segment.links as usize * LINK_LEN)?;
+        Ok(Cow::Owned(
+            bytes
+                .chunks_exact(LINK_LEN)
+                .map(|link| Link { linked: link[0] != 0, named: u64_at(link, 1), by: u64_at(link, 9) })
+                .collect(),
+        ))
+    }
+
+    fn last_row(&self) -> Result<Row> {
+        let segment = self.segments.last().ok_or_else(|| StoreError::NotInitialized)?;
+        self.row(segment, segment.rows as u64 - 1)
+    }
+
+    fn row(&self, segment: &Segment, n: u64) -> Result<Row> {
+        Ok(Row::decode(&self.read(segment.at + n * ROW_LEN as u64, ROW_LEN)?))
+    }
+
+    fn read(&self, at: u64, len: usize) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        let mut file = self.file.as_ref().ok_or_else(|| StoreError::NotInitialized)?;
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .map_err(|error| io::Error::new(error.kind(), format!("reading records.idx: {error}")))?;
+        Ok(bytes)
+    }
+
+    fn offset_of(&self, id: u64) -> Result<Option<u64>> {
+        // Newest first: where a log holds an ID twice, the later record
+        // answers.
+        for n in (0..=self.segments.len()).rev() {
+            let segment = self.segments.get(n).unwrap_or(&self.tail);
+            if segment.rows == 0 || !(segment.first_id..=segment.last_id).contains(&id) {
+                continue;
+            }
+            // IDs without a gap, which only a failed append leaves, give the
+            // row's position.
+            let guess = id - segment.first_id;
+            if segment.ascending && segment.last_id - segment.first_id + 1 == segment.rows as u64 {
+                let row = match self.segments.get(n) {
+                    Some(segment) => self.row(segment, guess)?,
+                    None => self.tail_rows[guess as usize],
+                };
+                if row.id == id {
+                    return Ok(Some(row.offset));
+                }
+            }
+            if let Some(row) = self.rows(n)?.iter().rev().find(|row| row.id == id) {
+                return Ok(Some(row.offset));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The rows of a type at or after the log offset `from`.
+    fn rows_of_type(&self, record_type: &str, from: u64) -> Result<Vec<Row>> {
+        let mut found = Vec::new();
+        for (n, segment) in self.summaries().enumerate() {
+            let kind = segment.types.iter().position(|kind| kind == record_type);
+            if let Some(kind) = kind.filter(|_| segment.end > from) {
+                let rows = self.rows(n)?;
+                found.extend(rows.iter().filter(|row| row.kind as usize == kind && row.offset >= from));
+            }
+        }
+        Ok(found)
+    }
+
+    fn naming(&self, id: u64, linked: bool) -> Result<Vec<RecordId>> {
+        let mut found = Vec::new();
+        for (n, segment) in self.summaries().enumerate() {
+            if segment.links > 0 {
+                let links = self.links(n)?;
+                let naming = links.iter().filter(|link| link.named == id && link.linked == linked);
+                found.extend(naming.map(|link| RecordId(link.by)));
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl Segment {
+    fn body_len(&self) -> u64 {
+        self.rows as u64 * ROW_LEN as u64 + self.links as u64 * LINK_LEN as u64
+    }
+
+    fn file_end(&self) -> u64 {
+        self.at + self.body_len()
+    }
+}
+
+impl Row {
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            id: u64_at(bytes, 0),
+            offset: u64_at(bytes, 8),
+            sequence: u64_at(bytes, 16),
+            branch: u32_at(bytes, 24),
+            kind: u32_at(bytes, 28),
+        }
+    }
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
+/// The leading segments of the file that are whole and follow each other,
+/// and where they end.
+fn read_segments(file: &File) -> (Vec<Segment>, u64) {
+    let len = file.metadata().map_or(0, |metadata| metadata.len());
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let (mut segments, mut at) = (Vec::<Segment>::new(), 0);
+    while let Some(segment) = read_segment(&mut reader, at, len) {
+        if segment.start != segments.last().map_or(0, |last| last.end) {
+            break;
+        }
+        at = segment.file_end();
+        segments.push(segment);
+    }
+    (segments, at)
+}
+
+fn read_segment(reader: &mut impl Read, at: u64, file_len: u64) -> Option<Segment> {
+    let mut header = [0; HEADER_LEN];
+    reader.read_exact(&mut header).ok()?;
+    let (summary_len, body_len) = (u32_at(&header, 4) as u64, u32_at(&header, 8) as u64);
+    let len = summary_len + body_len;
+    // Bounds the allocation by the file's own size.
+    if &header[..4] != SEGMENT_MAGIC || at + HEADER_LEN as u64 + len > file_len {
+        return None;
+    }
+    let mut bytes = vec![0; len as usize];
+    reader.read_exact(&mut bytes).ok()?;
+    if crc32fast::hash(&bytes) != u32_at(&header, 12) {
+        return None;
+    }
+    let mut segment: Segment = rmp_serde::from_slice(&bytes[..summary_len as usize]).ok()?;
+    segment.at = at + HEADER_LEN as u64 + summary_len;
+    (segment.rows > 0 && segment.body_len() == body_len).then_some(segment)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::RecordInput;
+    use crate::types::{PayloadEncoding, Timestamp};
     use tempfile::TempDir;
 
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "out of ascending order")]
-    fn adding_a_type_out_of_ascending_order_panics_in_a_debug_build() {
-        let dir = TempDir::new().unwrap();
-        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
-        let branch = BranchId(1);
-        index.add(RecordId(2), branch, Sequence(1), 0, "message", &[], &[]);
-        index.add(RecordId(1), branch, Sequence(2), 100, "message", &[], &[]);
+    /// Every record is this long in these tests' logs.
+    const LEN: u64 = 100;
+
+    fn record(id: u64, branch: u64, sequence: u64, record_type: &str, caused_by: &[u64], linked_to: &[u64]) -> Record {
+        Record {
+            id: RecordId(id),
+            sequence: Sequence(sequence),
+            branch: BranchId(branch),
+            timestamp: Timestamp(id as i64 * 1000),
+            record_type: record_type.to_string(),
+            payload: Vec::new(),
+            encoding: PayloadEncoding::Raw,
+            caused_by: caused_by.iter().copied().map(RecordId).collect(),
+            linked_to: linked_to.iter().copied().map(RecordId).collect(),
+        }
+    }
+
+    /// 60 records on three branches, with a gap in the IDs, and branch 3
+    /// going back to sequences it already used.
+    fn log() -> Vec<Record> {
+        let mut next = [0; 4];
+        (0..60u64)
+            .map(|n| {
+                let id = if n < 25 { n + 1 } else { n + 4 };
+                let branch = 1 + n % 3;
+                if n == 40 {
+                    next[3] -= 4;
+                }
+                next[branch as usize] += 1;
+                let kind = ["message", "state_update", "note"][(n * n % 7 % 3) as usize];
+                let caused_by: &[u64] = if n % 5 == 4 { &[1, 7] } else { &[] };
+                let linked_to: &[u64] = if n % 11 == 3 { &[7] } else { &[] };
+                record(id, branch, next[branch as usize], kind, caused_by, linked_to)
+            })
+            .collect()
+    }
+
+    fn offset(n: usize) -> u64 {
+        n as u64 * LEN
+    }
+
+    fn add_all(index: &RecordIndex, log: &[Record], from: usize, save_every: usize) {
+        for (n, record) in log.iter().enumerate().skip(from) {
+            index.add(record, offset(n), offset(n + 1));
+            index.save_past(u64::MAX, save_every, u64::MAX);
+        }
+    }
+
+    fn matching(index: &RecordIndex, log: &[Record]) {
+        index.keep_matching(offset(log.len()), |at| {
+            let n = (at / LEN) as usize;
+            Ok((log[n].clone(), offset(n + 1)))
+        });
+    }
+
+    /// Every lookup gives what a walk of the whole log gives.
+    fn assert_answers(index: &RecordIndex, log: &[Record]) {
+        assert_eq!(index.count(), log.len());
+        assert_eq!(index.end(), offset(log.len()));
+        assert_eq!(index.max_id(), log.last().map_or(0, |record| record.id.0));
+        for id in 0..70 {
+            let id = RecordId(id);
+            let at = log.iter().position(|record| record.id == id).map(offset);
+            assert_eq!(index.get_offset_by_id(id).unwrap(), at, "{id:?}");
+            let naming = |names: fn(&Record) -> &Vec<RecordId>| -> Vec<RecordId> {
+                log.iter().filter(|record| names(record).contains(&id)).map(|record| record.id).collect()
+            };
+            assert_eq!(index.get_caused_by(id).unwrap(), naming(|record| &record.caused_by), "{id:?}");
+            assert_eq!(index.get_linked_to(id).unwrap(), naming(|record| &record.linked_to), "{id:?}");
+        }
+        for kind in ["message", "state_update", "note", "absent"] {
+            let of_type = || log.iter().enumerate().filter(move |(_, record)| record.record_type == kind);
+            let ids: Vec<_> = of_type().map(|(_, record)| record.id).collect();
+            assert_eq!(index.get_by_type(kind).unwrap(), ids, "{kind}");
+            for after in [None, Some(0), Some(offset(17)), Some(offset(59))] {
+                let offsets: Vec<_> =
+                    of_type().map(|(n, _)| offset(n)).filter(|at| after.is_none_or(|after| *at > after)).collect();
+                assert_eq!(index.offsets_of_type_after(kind, after).unwrap(), offsets, "{kind} {after:?}");
+            }
+        }
+        for branch in (1..=4).map(BranchId) {
+            let model: BTreeMap<Sequence, u64> = log
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| record.branch == branch)
+                .map(|(n, record)| (record.sequence, offset(n)))
+                .collect();
+            assert_eq!(index.max_sequences().get(&branch).copied(), model.keys().max().copied());
+            for (from, to) in [(None, None), (Some(3), Some(9)), (Some(12), None), (None, Some(1)), (Some(90), None)] {
+                let (from, to) = (from.map(Sequence), to.map(Sequence));
+                for limit in [0, 1, 4, 100] {
+                    let within = |(sequence, at): (&Sequence, &u64)| {
+                        (from.is_none_or(|from| *sequence >= from) && to.is_none_or(|to| *sequence <= to))
+                            .then_some((*sequence, *at))
+                    };
+                    let forward: Vec<_> = model.iter().filter_map(within).take(limit).collect();
+                    let backward: Vec<_> = model.iter().rev().filter_map(within).take(limit).collect();
+                    assert_eq!(index.query_range(branch, from, to, limit, false).unwrap(), forward);
+                    assert_eq!(index.query_range(branch, from, to, limit, true).unwrap(), backward);
+                }
+            }
+            for sequence in (0..25).map(Sequence) {
+                assert_eq!(index.get_offset(branch, sequence).unwrap(), model.get(&sequence).copied());
+            }
+        }
     }
 
     #[test]
-    fn test_add_and_lookup() {
-        let dir = TempDir::new().unwrap();
-        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
+    fn lookups_answer_as_a_walk_of_the_log_however_it_is_split() {
+        let log = log();
+        assert_answers(&RecordIndex::in_memory(), &[]);
+        for save_every in [1, 7, 59, 60, 1000] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("records.idx");
+            let index = RecordIndex::load(&path);
+            add_all(&index, &log, 0, save_every);
+            assert_answers(&index, &log);
+            // A type's list is kept from its first request on.
+            assert_answers(&index, &log);
+            drop(index);
 
-        let id = RecordId(1);
-        let branch = BranchId(1);
-        let seq = Sequence(1);
-
-        index.add(id, branch, seq, 0, "test", &[], &[]);
-
-        assert_eq!(index.get_offset(branch, seq), Some(0));
-        assert_eq!(index.get_offset_by_id(id), Some(0));
+            // Read again from the file, and grown again after it.
+            let index = RecordIndex::load(&path);
+            matching(&index, &log);
+            let covered = (index.end() / LEN) as usize;
+            assert_eq!(covered, if save_every > 60 { 0 } else { 60 / save_every * save_every });
+            assert_eq!(index.get_by_type("note").unwrap().len(), log[..covered].iter().filter(|r| r.record_type == "note").count());
+            add_all(&index, &log, covered, save_every);
+            assert_answers(&index, &log);
+        }
     }
 
     #[test]
-    fn test_type_index() {
+    fn a_damaged_or_cut_file_keeps_the_whole_segments_before_the_damage() {
+        let log = log();
         let dir = TempDir::new().unwrap();
-        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
+        let path = dir.path().join("records.idx");
+        let ends: Vec<u64> = {
+            let index = RecordIndex::load(&path);
+            log.iter()
+                .enumerate()
+                .filter_map(|(n, record)| {
+                    index.add(record, offset(n), offset(n + 1));
+                    index.save_past(u64::MAX, 20, u64::MAX);
+                    ((n + 1) % 20 == 0).then(|| index.inner.lock().file_len)
+                })
+                .collect()
+        };
+        let whole = std::fs::read(&path).unwrap();
+        assert_eq!(*ends.last().unwrap(), whole.len() as u64);
 
-        let branch = BranchId(1);
-
-        index.add(RecordId(1), branch, Sequence(1), 0, "message", &[], &[]);
-        index.add(RecordId(2), branch, Sequence(2), 100, "message", &[], &[]);
-        index.add(RecordId(3), branch, Sequence(3), 200, "code", &[], &[]);
-
-        let messages = index.get_by_type("message");
-        assert_eq!(messages.len(), 2);
-
-        let code = index.get_by_type("code");
-        assert_eq!(code.len(), 1);
-    }
-
-    #[test]
-    fn test_caused_by_index() {
-        let dir = TempDir::new().unwrap();
-        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
-
-        let branch = BranchId(1);
-        let cause = RecordId(1);
-
-        index.add(cause, branch, Sequence(1), 0, "cause", &[], &[]);
-        index.add(
-            RecordId(2),
-            branch,
-            Sequence(2),
-            100,
-            "effect",
-            &[cause],
-            &[],
-        );
-        index.add(
-            RecordId(3),
-            branch,
-            Sequence(3),
-            200,
-            "effect",
-            &[cause],
-            &[],
-        );
-
-        let effects = index.get_caused_by(cause);
-        assert_eq!(effects.len(), 2);
-    }
-
-    #[test]
-    fn test_rebuild_from_log() {
-        let dir = TempDir::new().unwrap();
-        let log_path = dir.path().join("records.log");
-        let index_path = dir.path().join("index.bin");
-
-        // Create log with some records
-        let log = RecordLog::open(&log_path).unwrap();
-        let branch = BranchId(1);
-
-        log.append(
-            RecordInput::raw("message", b"hello".to_vec()),
-            branch,
-            Sequence(1),
-        )
-        .unwrap();
-        log.append(
-            RecordInput::raw("message", b"world".to_vec()),
-            branch,
-            Sequence(2),
-        )
-        .unwrap();
-        log.append(
-            RecordInput::raw("code", b"fn main() {}".to_vec()),
-            branch,
-            Sequence(3),
-        )
-        .unwrap();
-
-        // Rebuild index from log
-        let index = RecordIndex::rebuild_from_log(&index_path, &log).unwrap();
-
-        // Verify all records are indexed
-        assert_eq!(index.count(), 3);
-        assert_eq!(index.get_by_type("message").len(), 2);
-        assert_eq!(index.get_by_type("code").len(), 1);
-
-        // Verify sequence lookups work
-        assert!(index.get_offset(branch, Sequence(1)).is_some());
-        assert!(index.get_offset(branch, Sequence(2)).is_some());
-        assert!(index.get_offset(branch, Sequence(3)).is_some());
-    }
-
-    #[test]
-    fn test_rebuild_from_empty_log() {
-        let dir = TempDir::new().unwrap();
-        let log_path = dir.path().join("records.log");
-        let index_path = dir.path().join("index.bin");
-
-        let log = RecordLog::open(&log_path).unwrap();
-        let index = RecordIndex::rebuild_from_log(&index_path, &log).unwrap();
-
-        assert_eq!(index.count(), 0);
-    }
-
-    #[test]
-    fn test_query_range_forward() {
-        let dir = TempDir::new().unwrap();
-        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
-        let branch = BranchId(1);
-
-        // Add records with sequences 1-10
-        for i in 1..=10u64 {
-            index.add(RecordId(i), branch, Sequence(i), i * 100, "test", &[], &[]);
+        for at in 0..whole.len() {
+            let good = ends.iter().filter(|end| **end <= at as u64).count();
+            let mut flipped = whole.clone();
+            flipped[at] ^= 0x10;
+            for bytes in [&flipped, &whole[..at].to_vec()] {
+                std::fs::write(&path, bytes).unwrap();
+                let index = RecordIndex::load(&path);
+                matching(&index, &log);
+                assert_eq!(index.count(), good * 20, "byte {at}");
+            }
         }
 
-        // Query range [3, 7] forward
-        let results = index.query_range(branch, Some(Sequence(3)), Some(Sequence(7)), 100, false);
-        assert_eq!(results.len(), 5);
-        assert_eq!(results[0].0, Sequence(3)); // First result is seq 3
-        assert_eq!(results[4].0, Sequence(7)); // Last result is seq 7
+        // The next save writes over what the damage left.
+        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+        let index = RecordIndex::load(&path);
+        matching(&index, &log);
+        add_all(&index, &log, 40, 20);
+        drop(index);
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
     }
 
     #[test]
-    fn test_query_range_reverse() {
+    fn an_index_of_another_log_is_not_used() {
+        let log = log();
         let dir = TempDir::new().unwrap();
-        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
-        let branch = BranchId(1);
+        let path = dir.path().join("records.idx");
+        add_all(&RecordIndex::load(&path), &log, 0, 20);
 
-        // Add records with sequences 1-10
-        for i in 1..=10u64 {
-            index.add(RecordId(i), branch, Sequence(i), i * 100, "test", &[], &[]);
-        }
+        // A shorter log, as an older copy of the store has: the segments it
+        // can't hold go.
+        let index = RecordIndex::load(&path);
+        matching(&index, &log[..45]);
+        assert_eq!(index.count(), 40);
 
-        // Query range [3, 7] reverse
-        let results = index.query_range(branch, Some(Sequence(3)), Some(Sequence(7)), 100, true);
-        assert_eq!(results.len(), 5);
-        assert_eq!(results[0].0, Sequence(7)); // First result is seq 7 (highest)
-        assert_eq!(results[4].0, Sequence(3)); // Last result is seq 3 (lowest)
+        // The same shape, written at another time.
+        let index = RecordIndex::load(&path);
+        let mut other = log.clone();
+        other[59].timestamp = Timestamp(5);
+        matching(&index, &other);
+        assert_eq!((index.count(), index.end()), (0, 0));
+
+        // A log whose record there can't be read.
+        let index = RecordIndex::load(&path);
+        index.keep_matching(offset(60), |_| Err(StoreError::InvalidFormat("no record".into())));
+        assert_eq!((index.count(), index.end()), (0, 0));
     }
 
     #[test]
-    fn test_query_range_with_limit() {
+    fn records_past_the_logs_last_fsync_are_not_saved() {
+        let log = log();
         let dir = TempDir::new().unwrap();
-        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
-        let branch = BranchId(1);
-
-        // Add records with sequences 1-100
-        for i in 1..=100u64 {
-            index.add(RecordId(i), branch, Sequence(i), i * 100, "test", &[], &[]);
-        }
-
-        // Query all with limit 10, forward
-        let results = index.query_range(branch, None, None, 10, false);
-        assert_eq!(results.len(), 10);
-        assert_eq!(results[0].0, Sequence(1)); // Starts at seq 1
-
-        // Query all with limit 10, reverse
-        let results = index.query_range(branch, None, None, 10, true);
-        assert_eq!(results.len(), 10);
-        assert_eq!(results[0].0, Sequence(100)); // Starts at seq 100 (newest)
+        let path = dir.path().join("records.idx");
+        let index = RecordIndex::load(&path);
+        index.add(&log[0], 0, LEN);
+        index.save_past(LEN - 1, 1, 0);
+        assert!(!path.exists());
+        index.save_past(LEN, 1, 0);
+        assert!(path.exists());
     }
 
     #[test]
-    fn test_query_range_open_ended() {
+    fn rows_that_cannot_be_saved_stay_in_memory() {
+        let log = log();
         let dir = TempDir::new().unwrap();
-        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
-        let branch = BranchId(1);
-
-        // Add records with sequences 1-10
-        for i in 1..=10u64 {
-            index.add(RecordId(i), branch, Sequence(i), i * 100, "test", &[], &[]);
-        }
-
-        // Query from seq 5 to end
-        let results = index.query_range(branch, Some(Sequence(5)), None, 100, false);
-        assert_eq!(results.len(), 6); // 5,6,7,8,9,10
-        assert_eq!(results[0].0, Sequence(5));
-
-        // Query from beginning to seq 5
-        let results = index.query_range(branch, None, Some(Sequence(5)), 100, false);
-        assert_eq!(results.len(), 5); // 1,2,3,4,5
-        assert_eq!(results[4].0, Sequence(5));
+        // A directory in the file's place fails every save.
+        let path = dir.path().join("records.idx");
+        std::fs::create_dir(&path).unwrap();
+        let index = RecordIndex::load(&path);
+        add_all(&index, &log, 0, 5);
+        assert_answers(&index, &log);
     }
 }

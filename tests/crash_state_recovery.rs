@@ -1279,7 +1279,7 @@ fn an_interrupted_adoption_recovers_the_tree_outcome_without_completion_evidence
                 let got = store.tree_get_on(workspace, "files", "tool").unwrap();
                 assert_eq!(
                     (
-                        store.get_records_by_type("agreement"),
+                        store.get_records_by_type("agreement").unwrap(),
                         got.as_ref().map(|e| &e.blob_hash),
                         store.tree_get_on(main, "files", "tool").unwrap()
                     ),
@@ -1338,7 +1338,7 @@ fn a_torn_shard_redaction_never_recovers_part_of_the_selected_group() {
         for row in &rows {
             append(&store, "messages", row.clone());
         }
-        let before = store.get_records_by_type("state_update").len();
+        let before = store.get_records_by_type("state_update").unwrap().len();
         drop(store);
         crash(
             dir.path(),
@@ -1364,7 +1364,7 @@ fn a_torn_shard_redaction_never_recovers_part_of_the_selected_group() {
         assert_eq!(
             (
                 value(&store, "messages"),
-                store.get_records_by_type("state_update").len()
+                store.get_records_by_type("state_update").unwrap().len()
             ),
             (expected, before + usize::from(point == "intact")),
             "{point}"
@@ -1411,20 +1411,20 @@ fn a_torn_layout_after_writer_death_leaves_the_one_before_it_and_its_id_is_issue
         .map(|record| record.id)
         .collect();
     layouts.push(intact);
-    assert_eq!(store.get_records_by_type("layout"), layouts);
+    assert_eq!(store.get_records_by_type("layout").unwrap(), layouts);
     assert_eq!(store.current_branch().head, kept.sequence);
     let next = store
         .append(RecordInput::raw("message", b"after the crash".to_vec()))
         .unwrap();
     assert_eq!((next.id, next.sequence), (torn, kept.sequence.next()));
-    assert_eq!(store.get_records_by_type("layout"), layouts);
+    assert_eq!(store.get_records_by_type("layout").unwrap(), layouts);
     let messages: Vec<_> = prefix
         .iter()
         .filter(|record| record.record_type == "message")
         .map(|record| record.id)
         .chain([next.id])
         .collect();
-    assert_eq!(store.get_records_by_type("message"), messages);
+    assert_eq!(store.get_records_by_type("message").unwrap(), messages);
 }
 
 #[test]
@@ -1463,7 +1463,7 @@ fn open_or_create_reindexes_a_complete_typed_tail_once_after_writer_death() {
                 .filter(|((ty, _), _)| *ty == kind)
                 .map(|(_, id)| *id)
                 .collect();
-            assert_eq!(store.get_records_by_type(kind), expected, "{kind}");
+            assert_eq!(store.get_records_by_type(kind).unwrap(), expected, "{kind}");
         }
         for (id, (kind, text)) in ids.iter().zip(TYPED_RECORDS) {
             let record = store.get_record(*id).unwrap().unwrap();

@@ -405,7 +405,8 @@ impl Store {
         Self::write_manifest(&config.path)?;
 
         // Initialize components
-        let log = Arc::new(RecordLog::open(config.path.join("records.log"))?);
+        let index = RecordIndex::load(config.path.join("records.idx"));
+        let log = Arc::new(RecordLog::open_indexed(config.path.join("records.log"), &index)?);
         let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
         // A blobs/ directory can outlive the rest of an earlier store (create
         // refuses only the store's data files), and hold staging files its
@@ -413,9 +414,6 @@ impl Store {
         blobs.remove_staging_files();
         let mut state = StateManager::new(config.path.join("state.bin"))?;
         let branches = BranchManager::new(config.path.join("branches.bin"))?;
-
-        // Build index from log (empty for new store, but consistent with open())
-        let index = RecordIndex::rebuild_from_log(config.path.join("records.idx"), &log)?;
 
         // Connect state manager to log for disk-based traversal
         state.set_log(Arc::clone(&log));
@@ -491,8 +489,10 @@ impl Store {
 
         Self::refuse_a_lost_log(&config.path)?;
 
-        // Open components
-        let log = Arc::new(RecordLog::open(config.path.join("records.log"))?);
+        // Open components. One scan checks the log past what records.idx
+        // covers and indexes it.
+        let index = RecordIndex::load(config.path.join("records.idx"));
+        let log = Arc::new(RecordLog::open_indexed(config.path.join("records.log"), &index)?);
         let mut state = StateManager::load(config.path.join("state.bin"))?;
         let branches = BranchManager::load(config.path.join("branches.bin"))?;
         Self::refuse_an_emptied_log(&config.path, &log, &state)?;
@@ -503,8 +503,8 @@ impl Store {
         // `branches.bin` is only flushed on sync/Drop, so after an unclean
         // shutdown it can be stale-low (log has newer records -> next append
         // would reuse a durable sequence) or point past a truncated torn tail.
-        // Both are corrected here from the sequences the log scan collected.
-        let reconciliation = branches.reconcile_heads(log.max_sequences());
+        // Both are corrected here from the sequences the record index holds.
+        let reconciliation = branches.reconcile_heads(&index.max_sequences());
         for fix in &reconciliation.head_fixes {
             tracing::warn!(
                 branch = %fix.name,
@@ -547,11 +547,10 @@ impl Store {
         // Connect the state manager for disk-based chain traversal.
         state.set_log(Arc::clone(&log));
 
-        // Recover the state-update tail while rebuilding the record index.
-        // The checkpoint covers all updates through its latest head, including
-        // updates on other branches. Keep this boundary fixed during replay.
+        // Recover the state-update tail. The checkpoint covers all updates
+        // through its latest head, including updates on other branches. Keep
+        // this boundary fixed during replay.
         let checkpoint = state.checkpoint_offset();
-        let mut records = 0u64;
         // Updates replayed per state that has no registration in state.bin.
         let mut unregistered = std::collections::BTreeMap::<String, u64>::new();
         let mut undecodable = 0u64;
@@ -559,56 +558,47 @@ impl Store {
         let mut on_missing_branches = 0u64;
         // Format features the replayed tail's operations need.
         let mut replayed_features = 0u64;
-        let index = RecordIndex::rebuild_from_log_with(
-            config.path.join("records.idx"),
-            &log,
-            |offset, record| {
-                records += 1;
-                if record.record_type != "state_update"
-                    || checkpoint.is_some_and(|saved| offset <= saved)
-                {
-                    return Ok(());
-                }
-                // Earlier releases let any append use this type, so a record
-                // may not be a state update at all, whatever branch it names.
-                // It stays in the log as an ordinary record.
-                let Ok(update) = StateUpdateRecord::decode(record) else {
-                    undecodable += 1;
-                    first_undecodable.get_or_insert(offset);
-                    return Ok(());
-                };
-                replayed_features |= Self::features_of(&update.operation);
+        for offset in index.offsets_of_type_after("state_update", checkpoint)? {
+            let record = &log.read_at(offset)?;
+            // Earlier releases let any append use this type, so a record
+            // may not be a state update at all, whatever branch it names.
+            // It stays in the log as an ordinary record.
+            let Ok(update) = StateUpdateRecord::decode(record) else {
+                undecodable += 1;
+                first_undecodable.get_or_insert(offset);
+                continue;
+            };
+            replayed_features |= Self::features_of(&update.operation);
 
-                // Earlier releases saved a branch only at sync, so a crash can
-                // leave updates on a branch that branches.bin doesn't hold.
-                // Nothing can read that branch, so they aren't replayed;
-                // recovery() counts them.
-                if branches.get_branch_by_id(record.branch).is_none() {
-                    on_missing_branches += 1;
-                    return Ok(());
-                }
-                // A state can have updates and no registration: a consumer
-                // may update a state it never registered, and an earlier
-                // release that crashed after registering a state and before
-                // its next sync left the registration out of state.bin.
-                // Replay doesn't need the strategy, so the chain is kept and
-                // checkpointed like any other, and register_state supplies a
-                // strategy whenever it's called.
-                if state.get_strategy(&update.state_id).is_none() {
-                    *unregistered.entry(update.state_id.clone()).or_default() += 1;
-                }
-                let previous = state.get_head(record.branch, &update.state_id)
-                    .map(|head| head.head_offset);
-                if update.prev_update_offset != previous {
-                    return Err(StoreError::Corruption(format!(
-                        "cannot replay state '{}' at log offset {}: previous offset {:?} \
-                         does not match checkpoint/replayed head {:?}",
-                        update.state_id, offset, update.prev_update_offset, previous
-                    )));
-                }
-                state.record_update(record.branch, &update.state_id, offset, &update.operation)
-            },
-        )?;
+            // Earlier releases saved a branch only at sync, so a crash can
+            // leave updates on a branch that branches.bin doesn't hold.
+            // Nothing can read that branch, so they aren't replayed;
+            // recovery() counts them.
+            if branches.get_branch_by_id(record.branch).is_none() {
+                on_missing_branches += 1;
+                continue;
+            }
+            // A state can have updates and no registration: a consumer
+            // may update a state it never registered, and an earlier
+            // release that crashed after registering a state and before
+            // its next sync left the registration out of state.bin.
+            // Replay doesn't need the strategy, so the chain is kept and
+            // checkpointed like any other, and register_state supplies a
+            // strategy whenever it's called.
+            if state.get_strategy(&update.state_id).is_none() {
+                *unregistered.entry(update.state_id.clone()).or_default() += 1;
+            }
+            let previous = state.get_head(record.branch, &update.state_id)
+                .map(|head| head.head_offset);
+            if update.prev_update_offset != previous {
+                return Err(StoreError::Corruption(format!(
+                    "cannot replay state '{}' at log offset {}: previous offset {:?} \
+                     does not match checkpoint/replayed head {:?}",
+                    update.state_id, offset, update.prev_update_offset, previous
+                )));
+            }
+            state.record_update(record.branch, &update.state_id, offset, &update.operation)?;
+        }
 
         for (state_id, updates) in &unregistered {
             tracing::warn!(
@@ -665,7 +655,7 @@ impl Store {
                 Some(RecoveryReport {
                     truncated_at: log.size(),
                     dropped_bytes: 0,
-                    valid_records: records,
+                    valid_records: index.count() as u64,
                     unregistered_states,
                     undecodable_state_updates: undecodable,
                     updates_on_missing_branches: on_missing_branches,
@@ -887,16 +877,7 @@ impl Store {
 
         let (record, offset) = self.log.append(input, branch.id, next_seq)?;
 
-        // Update indices
-        self.index.add(
-            record.id,
-            branch.id,
-            next_seq,
-            offset,
-            &record.record_type,
-            &record.caused_by,
-            &record.linked_to,
-        );
+        self.index_record(&record, offset);
 
         // Update branch head
         self.branches.update_head(branch.id, next_seq)?;
@@ -908,13 +889,36 @@ impl Store {
         Ok(record)
     }
 
+    /// Index the record just appended at `offset`. Call only while holding
+    /// write_lock, so the record is the log's last.
+    fn index_record(&self, record: &Record, offset: u64) {
+        self.index.add(record, offset, self.log.size());
+        self.index.save_if_due(self.log.synced_len());
+    }
+
+    /// The record the index gave for a lookup, or `Corruption` where the log
+    /// holds another one there, so that damage to `records.idx` while the
+    /// store is open never answers with a wrong record.
+    fn expect_record(record: Record, is_expected: bool) -> Result<Record> {
+        if is_expected {
+            return Ok(record);
+        }
+        Err(StoreError::Corruption(format!(
+            "records.idx names record {} of records.log for a lookup it doesn't answer; the \
+             index is derived from the log, so remove records.idx while the store is closed and \
+             the next open builds it again",
+            record.id.0
+        )))
+    }
+
     /// Get a record by ID.
     pub fn get_record(&self, id: RecordId) -> Result<Option<Record>> {
-        if let Some(offset) = self.index.get_offset_by_id(id) {
-            Ok(Some(self.log.read_at(offset)?))
-        } else {
-            Ok(None)
-        }
+        let Some(offset) = self.index.get_offset_by_id(id)? else {
+            return Ok(None);
+        };
+        let record = self.log.read_at(offset)?;
+        let is_expected = record.id == id;
+        Self::expect_record(record, is_expected).map(Some)
     }
 
     /// Get several records by ID in one call: for each ID, in the order
@@ -926,18 +930,26 @@ impl Store {
     /// record that fails to read returns its error, which doesn't name the
     /// ID; `get_record` on each ID finds which.
     pub fn get_records(&self, ids: &[RecordId]) -> Result<Vec<Option<Record>>> {
-        let offsets = self.index.get_offsets_by_id(ids);
+        let offsets = self.index.get_offsets_by_id(ids)?;
         let found: Vec<u64> = offsets.iter().flatten().copied().collect();
         let mut records = self.log.read_many_at(&found)?.into_iter();
-        Ok(offsets
-            .iter()
-            .map(|offset| offset.and_then(|_| records.next()))
-            .collect())
+        ids.iter()
+            .zip(offsets)
+            .map(|(id, offset)| {
+                let record = offset.and_then(|_| records.next());
+                record
+                    .map(|record| {
+                        let is_expected = record.id == *id;
+                        Self::expect_record(record, is_expected)
+                    })
+                    .transpose()
+            })
+            .collect()
     }
 
     /// Get the IDs of a type's records across all branches, in ascending ID
     /// order, which is log order.
-    pub fn get_records_by_type(&self, record_type: &str) -> Vec<RecordId> {
+    pub fn get_records_by_type(&self, record_type: &str) -> Result<Vec<RecordId>> {
         self.index.get_by_type(record_type)
     }
 
@@ -953,11 +965,11 @@ impl Store {
         branch_id: BranchId,
         seq: Sequence,
     ) -> impl Iterator<Item = Result<(u64, Record)>> + '_ {
-        let offset = self
-            .index
-            .get_offset(branch_id, seq)
-            .unwrap_or(0);
-        self.log.iter_from(offset)
+        let (offset, error) = match self.index.get_offset(branch_id, seq) {
+            Ok(offset) => (offset.unwrap_or(0), None),
+            Err(error) => (self.log.size(), Some(Err(error))),
+        };
+        error.into_iter().chain(self.log.iter_from(offset))
     }
 
     /// Query records in a sequence range with efficient O(log n + k) lookup.
@@ -1010,16 +1022,18 @@ impl Store {
             to,
             fetch_limit,
             reverse,
-        );
+        )?;
 
         // Read records and filter
         let mut records = Vec::with_capacity(limit);
-        for (_seq, offset) in offsets {
+        for (seq, offset) in offsets {
             if records.len() >= limit {
                 break;
             }
 
             let record = self.log.read_at(offset)?;
+            let is_expected = record.branch == branch.id && record.sequence == seq;
+            let record = Self::expect_record(record, is_expected)?;
 
             // Apply type filter if specified
             if let Some(types) = types {
@@ -1615,16 +1629,7 @@ impl Store {
             content_preserving,
         )?;
 
-        // Update indices
-        self.index.add(
-            record.id,
-            branch.id,
-            next_seq,
-            offset,
-            &record.record_type,
-            &record.caused_by,
-            &record.linked_to,
-        );
+        self.index_record(&record, offset);
 
         // Update branch head
         self.branches.update_head(branch.id, next_seq)?;
@@ -3218,7 +3223,7 @@ impl Store {
         // branch point); every state then takes the walk. Tree states always
         // take it: their live `item_count` is an upper-bound estimate, and a
         // historical branch has always been given the exact entry count.
-        let at_offset = self.index.get_offset(parent.id, at);
+        let at_offset = self.index.get_offset(parent.id, at)?;
 
         // Rebuild the heads before creating the branch, so a chain error
         // cannot leave a half-populated branch behind.
@@ -3444,9 +3449,9 @@ impl Store {
     /// checkpoint's newest save may not survive a power loss, and the store
     /// logs a warning the first time. On Windows it doesn't wait for the
     /// rename to reach the disk, so after an OS crash or power loss the store
-    /// may open from an earlier checkpoint. The record index is rebuilt on
-    /// startup; checkpoint cost depends on state heads, branch metadata, and
-    /// any registered field indexes.
+    /// may open from an earlier checkpoint. The record index is derived from
+    /// the log and isn't part of a sync; checkpoint cost depends on state
+    /// heads, branch metadata, and any registered field indexes.
     ///
     /// On Unix, the first time on each open handle, this also syncs the
     /// directories that hold the store's directory, up to the root of its
@@ -3613,6 +3618,39 @@ impl Store {
         self.state.clear_cache()
     }
 
+    /// Read the whole log and check every record: its framing, its checksum,
+    /// and that the record index finds it. Returns the number of records.
+    ///
+    /// An open checks only the records after those `records.idx` covers,
+    /// which were checked when it took them in. Damage to an older record
+    /// since then shows as an error from the read that meets it, or here.
+    /// This reads all of `records.log`, on the calling thread; writes go on
+    /// meanwhile, and records written after the call began aren't checked.
+    pub fn verify(&self) -> Result<u64> {
+        let mut records = 0;
+        let mut at = 0;
+        for next in self.log.iter_from(0) {
+            let (offset, record) = next.map_err(|error| match error {
+                StoreError::InvalidFormat(_) | StoreError::ChecksumMismatch { .. } => {
+                    StoreError::Corruption(format!(
+                        "records.log is damaged after the record at offset {at}, the last of \
+                         {records} good ones: {error}"
+                    ))
+                }
+                other => other,
+            })?;
+            if self.index.get_offset_by_id(record.id)? != Some(offset) {
+                return Err(StoreError::Corruption(format!(
+                    "records.idx doesn't find record {} at offset {offset} of records.log",
+                    record.id.0
+                )));
+            }
+            at = offset;
+            records += 1;
+        }
+        Ok(records)
+    }
+
     /// Get the store path.
     pub fn path(&self) -> &Path {
         &self.config.path
@@ -3621,14 +3659,14 @@ impl Store {
     /// Get records that were caused by a given record (reverse lookup).
     ///
     /// Returns record IDs that have `record_id` in their `caused_by` field.
-    pub fn get_effects(&self, record_id: RecordId) -> Vec<RecordId> {
+    pub fn get_effects(&self, record_id: RecordId) -> Result<Vec<RecordId>> {
         self.index.get_caused_by(record_id)
     }
 
     /// Get records that link to a given record (reverse lookup).
     ///
     /// Returns record IDs that have `record_id` in their `linked_to` field.
-    pub fn get_links_to(&self, record_id: RecordId) -> Vec<RecordId> {
+    pub fn get_links_to(&self, record_id: RecordId) -> Result<Vec<RecordId>> {
         self.index.get_linked_to(record_id)
     }
 
@@ -4203,6 +4241,7 @@ impl Drop for Store {
                  loss before the next sync can also take the store's name or a blob's"
             );
         }
+        self.index.save_at_close(self.log.synced_len());
     }
 }
 
@@ -4524,11 +4563,10 @@ mod tests {
         assert_eq!(retrieved.payload, record.payload);
     }
 
-    // Open reads each record twice: the log's validating scan, then the
-    // index rebuild. The rebuild's iterator used to read every record a
-    // second time to find where it ended, so open read each one three times.
+    // The log's validating scan also indexes each record. Open used to scan
+    // the log a second time to build the index.
     #[test]
-    fn open_reads_each_record_once_to_validate_and_once_to_index() {
+    fn open_reads_each_record_once() {
         use crate::records::RECORD_DECODES;
         let dir = TempDir::new().unwrap();
         {
@@ -4559,8 +4597,36 @@ mod tests {
 
         RECORD_DECODES.with(|decodes| decodes.set(0));
         let store = reopen(test_config(&dir));
-        assert_eq!(RECORD_DECODES.with(|decodes| decodes.get()), 2 * records);
+        assert_eq!(RECORD_DECODES.with(|decodes| decodes.get()), records);
         assert_eq!(store.get_state_len("log").unwrap(), Some(40));
+    }
+
+    // Once records.idx covers the log, an open reads the last record it
+    // covers, to see that the two belong together, and the records after it.
+    #[test]
+    fn open_reads_only_the_records_past_the_saved_index() {
+        use crate::records::RECORD_DECODES;
+        let dir = TempDir::new().unwrap();
+        let write = |store: &Store, n: usize, bytes: usize| {
+            for _ in 0..n {
+                store.append(RecordInput::raw("event", vec![7; bytes])).unwrap();
+            }
+        };
+        write(&Store::create(test_config(&dir)).unwrap(), 300, 10_000);
+        assert!(test_config(&dir).path.join("records.idx").exists());
+
+        RECORD_DECODES.with(|decodes| decodes.set(0));
+        let store = reopen(test_config(&dir));
+        assert_eq!(RECORD_DECODES.with(|decodes| decodes.get()), 1);
+        write(&store, 5, 10);
+        drop(store);
+
+        RECORD_DECODES.with(|decodes| decodes.set(0));
+        let store = reopen(test_config(&dir));
+        assert_eq!(RECORD_DECODES.with(|decodes| decodes.get()), 1 + 5);
+        assert_eq!(store.index.count(), 305);
+        assert_eq!(store.verify().unwrap(), 305);
+        assert_eq!(store.append(RecordInput::raw("event", vec![1])).unwrap().id, RecordId(306));
     }
 
     #[test]
@@ -6270,6 +6336,7 @@ mod tests {
             let store = Store::open(config).unwrap();
             let mut sequences: Vec<u64> = store
                 .get_records_by_type("message")
+                .unwrap()
                 .into_iter()
                 .map(|id| store.get_record(id).unwrap().unwrap().sequence.0)
                 .collect();
@@ -6338,7 +6405,7 @@ mod tests {
             serde_json::from_slice(&store.get_state("items").unwrap().unwrap()).unwrap();
         let expected: Vec<u64> = (0..100).chain([150]).collect();
         assert_eq!(items, expected);
-        assert!(store.get_records_by_type("event").is_empty());
+        assert!(store.get_records_by_type("event").unwrap().is_empty());
         store.register_state(registration("other")).unwrap();
     }
 
@@ -6510,6 +6577,7 @@ mod tests {
         let store = reopen(config);
         let payloads: Vec<Vec<u8>> = store
             .get_records_by_type("event")
+            .unwrap()
             .into_iter()
             .map(|id| store.get_record(id).unwrap().unwrap().payload)
             .collect();
