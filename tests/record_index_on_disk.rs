@@ -158,6 +158,7 @@ fn damage_to_an_indexed_record_is_an_error_where_it_is_read() {
         for error in [
             store.get_record(ids[5]).map(drop).unwrap_err(),
             store.get_records(&ids).map(drop).unwrap_err(),
+            store.query_range(None, None, 1000, false, None).map(drop).unwrap_err(),
             store.verify().map(drop).unwrap_err(),
         ] {
             assert!(matches!(error, StoreError::Corruption(_)), "byte {field}: {error:?}");

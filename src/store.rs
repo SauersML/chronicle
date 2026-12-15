@@ -892,15 +892,17 @@ impl Store {
     /// Index the record just appended at `offset`. Call only while holding
     /// write_lock, so the record is the log's last.
     fn index_record(&self, record: &Record, offset: u64) {
-        self.index.add(record, offset, self.log.size());
+        // Saved before the record joins them, the rows so far are on disk
+        // whenever a sync came before this append, however often a host syncs.
         self.index.save_if_due(self.log.synced_len());
+        self.index.add(record, offset, self.log.size());
     }
 
-    /// The record the index gave for a lookup, or `Corruption` where the log
-    /// and the index disagree about it, so that damage to either never
-    /// answers with a wrong record.
-    fn expect_record(record: Record, offset: u64, is_expected: bool) -> Result<Record> {
-        if is_expected {
+    /// A record read where the index has one, or `Corruption` where the two
+    /// disagree about it, so that damage to either never answers with a wrong
+    /// record.
+    fn check_indexed(&self, record: Record, offset: u64) -> Result<Record> {
+        if self.index.describes(&record, offset)? {
             return Ok(record);
         }
         Err(StoreError::Corruption(format!(
@@ -915,9 +917,7 @@ impl Store {
         let Some(offset) = self.index.get_offset_by_id(id)? else {
             return Ok(None);
         };
-        let record = self.log.read_at(offset)?;
-        let is_expected = record.id == id && self.index.describes(&record, offset)?;
-        Self::expect_record(record, offset, is_expected).map(Some)
+        self.check_indexed(self.log.read_at(offset)?, offset).map(Some)
     }
 
     /// Get several records by ID in one call: for each ID, in the order
@@ -932,14 +932,11 @@ impl Store {
         let offsets = self.index.get_offsets_by_id(ids)?;
         let found: Vec<u64> = offsets.iter().flatten().copied().collect();
         let mut records = self.log.read_many_at(&found)?.into_iter();
-        ids.iter()
-            .zip(offsets)
-            .map(|(id, offset)| {
-                let Some((offset, record)) = offset.zip(offset.and_then(|_| records.next())) else {
-                    return Ok(None);
-                };
-                let is_expected = record.id == *id && self.index.describes(&record, offset)?;
-                Self::expect_record(record, offset, is_expected).map(Some)
+        offsets
+            .into_iter()
+            .map(|offset| {
+                let found = offset.and_then(|offset| Some((records.next()?, offset)));
+                found.map(|(record, offset)| self.check_indexed(record, offset)).transpose()
             })
             .collect()
     }
@@ -1023,14 +1020,12 @@ impl Store {
 
         // Read records and filter
         let mut records = Vec::with_capacity(limit);
-        for (seq, offset) in offsets {
+        for (_seq, offset) in offsets {
             if records.len() >= limit {
                 break;
             }
 
-            let record = self.log.read_at(offset)?;
-            let is_expected = record.branch == branch.id && record.sequence == seq;
-            let record = Self::expect_record(record, offset, is_expected)?;
+            let record = self.check_indexed(self.log.read_at(offset)?, offset)?;
 
             // Apply type filter if specified
             if let Some(types) = types {
@@ -1607,6 +1602,8 @@ impl Store {
         input.encoding = encoding;
 
         let (record, offset) = self.log.append(input, branch.id, next_seq)?;
+        // First of all: whatever fails below, the log holds the record now.
+        self.index_record(&record, offset);
         // Tripwire: peek + append must agree because `write_lock` is held
         // across both. If this ever fires, the payload on disk would
         // claim id X while the record envelope says Y — silent corruption.
@@ -1625,8 +1622,6 @@ impl Store {
             &operation,
             content_preserving,
         )?;
-
-        self.index_record(&record, offset);
 
         // Update branch head
         self.branches.update_head(branch.id, next_seq)?;
@@ -3637,8 +3632,7 @@ impl Store {
                 }
                 other => other,
             })?;
-            let is_expected = self.index.describes(&record, offset)?;
-            Self::expect_record(record, offset, is_expected)?;
+            self.check_indexed(record, offset)?;
             at = offset;
             records += 1;
         }
@@ -4621,6 +4615,32 @@ mod tests {
         assert_eq!(store.index.count(), 305);
         assert_eq!(store.verify().unwrap(), 305);
         assert_eq!(store.append(RecordInput::raw("event", vec![1])).unwrap().id, RecordId(306));
+    }
+
+    // A sync leaves nothing unsynced, so an append after it isn't on disk by
+    // itself; the rows before it are, and are saved.
+    #[test]
+    fn a_store_that_syncs_often_saves_its_index_while_open() {
+        use crate::records::RECORD_DECODES;
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let store = Store::create(config.clone()).unwrap();
+        for n in 1..=10_000 {
+            store.append(RecordInput::raw("event", vec![7])).unwrap();
+            if n % 50 == 0 {
+                store.sync().unwrap();
+            }
+        }
+        let killed = StoreConfig { path: dir.path().join("killed"), ..config.clone() };
+        std::fs::create_dir(&killed.path).unwrap();
+        for file in ["MANIFEST", "records.log", "records.idx", "state.bin", "branches.bin"] {
+            std::fs::copy(config.path.join(file), killed.path.join(file)).unwrap();
+        }
+        RECORD_DECODES.with(|decodes| decodes.set(0));
+        let reopened = reopen(killed);
+        let decoded = RECORD_DECODES.with(|decodes| decodes.get());
+        assert!(decoded < 2_000, "the open read {decoded} of 10,000 records");
+        assert_eq!(reopened.verify().unwrap(), 10_000);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::types::{BranchId, Record, RecordId, Sequence};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -30,8 +31,9 @@ const ROW_LEN: usize = 32;
 const LINK_LEN: usize = 17;
 
 /// The tail becomes a segment at this many rows or this much log, whichever
-/// comes first. That bounds the rows in memory and the log an open scans.
-const SEGMENT_ROWS: usize = 64 * 1024;
+/// comes first. That bounds the rows in memory, the log an open scans, and
+/// what a range query reads for a few old records.
+const SEGMENT_ROWS: usize = 8 * 1024;
 const SEGMENT_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A closing store leaves less log than this to the next open's scan, so
@@ -107,6 +109,12 @@ struct Inner {
     listed: HashMap<String, Vec<RecordId>>,
     /// After a failed save, the tail size that tries again.
     retry: Option<(usize, u64)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many bytes of `records.idx` this thread's lookups have read.
+    static BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Index of every record in the log.
@@ -326,12 +334,11 @@ impl RecordIndex {
     /// payload only, so this is what finds damage to those fields.
     pub(crate) fn describes(&self, record: &Record, offset: u64) -> Result<bool> {
         let inner = self.inner.lock();
-        let Some((n, row)) = inner.find(record.id.0)? else {
+        let Some((n, row)) = inner.find(record.id.0, Some(offset))? else {
             return Ok(false);
         };
         let segment = inner.segments.get(n).unwrap_or(&inner.tail);
-        Ok(row.offset == offset
-            && row.sequence == record.sequence.0
+        Ok(row.sequence == record.sequence.0
             && segment.branches.get(row.branch as usize).is_some_and(|run| run.branch == record.branch)
             && segment.types.get(row.kind as usize).is_some_and(|kind| *kind == record.record_type))
     }
@@ -529,14 +536,20 @@ impl Inner {
 
     fn last_row(&self) -> Result<Row> {
         let segment = self.segments.last().ok_or_else(|| StoreError::NotInitialized)?;
-        self.row(segment, segment.rows as u64 - 1)
+        self.row(self.segments.len() - 1, segment.rows as u64 - 1)
     }
 
-    fn row(&self, segment: &Segment, n: u64) -> Result<Row> {
-        Ok(Row::decode(&self.read(segment.at + n * ROW_LEN as u64, ROW_LEN)?))
+    /// One row of the `n`th of `summaries`.
+    fn row(&self, n: usize, at: u64) -> Result<Row> {
+        match self.segments.get(n) {
+            Some(segment) => Ok(Row::decode(&self.read(segment.at + at * ROW_LEN as u64, ROW_LEN)?)),
+            None => Ok(self.tail_rows[at as usize]),
+        }
     }
 
     fn read(&self, at: u64, len: usize) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        BYTES_READ.with(|read| read.set(read.get() + len));
         let mut bytes = vec![0; len];
         let mut file = self.file.as_ref().ok_or_else(|| StoreError::NotInitialized)?;
         file.seek(SeekFrom::Start(at))
@@ -546,33 +559,56 @@ impl Inner {
     }
 
     fn offset_of(&self, id: u64) -> Result<Option<u64>> {
-        Ok(self.find(id)?.map(|(_, row)| row.offset))
+        Ok(self.find(id, None)?.map(|(_, row)| row.offset))
     }
 
-    /// The row of a record ID, and which of `summaries` holds it.
-    fn find(&self, id: u64) -> Result<Option<(usize, Row)>> {
-        // Newest first: where a log holds an ID twice, the later record
-        // answers.
+    /// The row of a record ID, and which of `summaries` holds it. Where a log
+    /// holds an ID twice, that is the later one, or the one at offset `at`.
+    fn find(&self, id: u64, at: Option<u64>) -> Result<Option<(usize, Row)>> {
         for n in (0..=self.segments.len()).rev() {
             let segment = self.segments.get(n).unwrap_or(&self.tail);
-            if segment.rows == 0 || !(segment.first_id..=segment.last_id).contains(&id) {
+            if segment.rows == 0
+                || !(segment.first_id..=segment.last_id).contains(&id)
+                || at.is_some_and(|at| !(segment.start..segment.end).contains(&at))
+            {
                 continue;
             }
-            // IDs without a gap, which only a failed append leaves, give the
-            // row's position.
-            let guess = id - segment.first_id;
-            if segment.ascending && segment.last_id - segment.first_id + 1 == segment.rows as u64 {
-                let row = match self.segments.get(n) {
-                    Some(segment) => self.row(segment, guess)?,
-                    None => self.tail_rows[guess as usize],
-                };
-                if row.id == id {
-                    return Ok(Some((n, row)));
-                }
+            let is_it = |row: &Row| row.id == id && at.is_none_or(|at| row.offset == at);
+            let row = if segment.ascending {
+                self.search(n, segment, id)?.filter(is_it)
+            } else {
+                self.rows(n)?.iter().rev().copied().find(is_it)
+            };
+            if let Some(row) = row {
+                return Ok(Some((n, row)));
             }
-            if let Some(row) = self.rows(n)?.iter().rev().find(|row| row.id == id) {
-                return Ok(Some((n, *row)));
+        }
+        Ok(None)
+    }
+
+    /// The row of an ID in a segment whose IDs ascend. They bound its place
+    /// from both ends: to one row where no ID is missing between them, and
+    /// otherwise to as many more as there are IDs missing.
+    fn search(&self, n: usize, segment: &Segment, id: u64) -> Result<Option<Row>> {
+        let last = segment.rows as u64 - 1;
+        let mut low = last.saturating_sub(segment.last_id - id);
+        let mut high = last.min(id - segment.first_id) + 1;
+        let must_be_there = high - low == 1;
+        while low < high {
+            let middle = (low + high) / 2;
+            let row = self.row(n, middle)?;
+            match row.id.cmp(&id) {
+                Ordering::Less => low = middle + 1,
+                Ordering::Greater => high = middle,
+                Ordering::Equal => return Ok(Some(row)),
             }
+        }
+        if must_be_there {
+            return Err(StoreError::Corruption(format!(
+                "records.idx changed since the store was opened: it doesn't have record {id} in \
+                 its place. It is derived from records.log, and the next open rebuilds what is \
+                 damaged"
+            )));
         }
         Ok(None)
     }
@@ -803,6 +839,23 @@ mod tests {
             assert_eq!(index.get_by_type("note").unwrap().len(), log[..covered].iter().filter(|r| r.record_type == "note").count());
             add_all(&index, &log, covered, save_every);
             assert_answers(&index, &log);
+        }
+    }
+
+    // A failed append leaves an ID without a record.
+    #[test]
+    fn a_missing_id_does_not_make_a_lookup_read_the_segment() {
+        let dir = TempDir::new().unwrap();
+        let index = RecordIndex::load(dir.path().join("records.idx"));
+        let ids: Vec<u64> = (1..4000).filter(|id| ![7, 1500, 1501].contains(id)).collect();
+        let log: Vec<_> = ids.iter().map(|id| record(*id, 1, *id, "message", &[], &[])).collect();
+        add_all(&index, &log, 0, log.len());
+        assert_eq!(index.inner.lock().segments.len(), 1);
+        for id in 0..4001 {
+            BYTES_READ.with(|read| read.set(0));
+            let at = ids.binary_search(&id).ok().map(offset);
+            assert_eq!(index.get_offset_by_id(RecordId(id)).unwrap(), at, "{id}");
+            assert!(BYTES_READ.with(|read| read.get()) <= 3 * ROW_LEN, "{id}");
         }
     }
 

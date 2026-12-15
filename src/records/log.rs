@@ -556,7 +556,7 @@ impl RecordLog {
                     .and_then(|start| unsynced.bytes.get(start..))
                     .unwrap_or_default();
                 let mut reader = std::io::Cursor::new(kept);
-                let record = Self::read_record_inner(&mut reader, None)?;
+                let record = Self::read_record_inner(&mut reader, None, true)?;
                 return Ok((record, offset + reader.position()));
             }
         }
@@ -672,7 +672,7 @@ impl RecordLog {
     /// Hot path: trusts the framed length fields. Only call this on offsets
     /// known to be valid record boundaries.
     fn read_record(file: &mut File) -> Result<Record> {
-        Self::read_record_inner(file, None)
+        Self::read_record_inner(file, None, true)
     }
 
     /// Like [`Self::read_record`] but rejects any framed length field that
@@ -683,13 +683,15 @@ impl RecordLog {
     /// would otherwise request a 4 GiB allocation and OOM-kill the process
     /// mid-recovery (fatal inside a memory-cgroup'd container).
     fn read_record_bounded(file: &mut File, remaining: u64) -> Result<Record> {
-        Self::read_record_inner(file, Some(remaining))
+        Self::read_record_inner(file, Some(remaining), true)
     }
 
     /// Shared record decoder. When `bound` is `Some(remaining)`, any length
     /// field larger than `remaining` is rejected as `InvalidFormat` before
-    /// allocation.
-    fn read_record_inner<R: Read>(file: &mut R, bound: Option<u64>) -> Result<Record> {
+    /// allocation. Without `keep_payload` the payload is checked but the
+    /// record returned has none: a scan that allocated each payload of a
+    /// large log would leave the allocator holding gigabytes.
+    fn read_record_inner<R: Read>(file: &mut R, bound: Option<u64>, keep_payload: bool) -> Result<Record> {
         #[cfg(test)]
         RECORD_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
 
@@ -772,8 +774,23 @@ impl RecordLog {
                 )));
             }
         }
-        let mut payload = vec![0u8; payload_len];
-        file.read_exact(&mut payload)?;
+        let mut payload = Vec::new();
+        let computed_checksum = if keep_payload {
+            payload.resize(payload_len, 0);
+            file.read_exact(&mut payload)?;
+            crc32fast::hash(&payload)
+        } else {
+            let mut hasher = crc32fast::Hasher::new();
+            let mut chunk = [0u8; 16 * 1024];
+            let mut left = payload_len;
+            while left > 0 {
+                let part = &mut chunk[..left.min(16 * 1024)];
+                file.read_exact(part)?;
+                hasher.update(part);
+                left -= part.len();
+            }
+            hasher.finalize()
+        };
 
         // Caused by
         let mut caused_by_count_bytes = [0u8; 2];
@@ -801,7 +818,6 @@ impl RecordLog {
         let mut checksum_bytes = [0u8; 4];
         file.read_exact(&mut checksum_bytes)?;
         let stored_checksum = u32::from_le_bytes(checksum_bytes);
-        let computed_checksum = crc32fast::hash(&payload);
 
         if stored_checksum != computed_checksum {
             return Err(StoreError::ChecksumMismatch {
@@ -847,7 +863,7 @@ impl RecordLog {
         };
 
         while valid_len < file_size {
-            match Self::read_record_inner(&mut reader, Some(file_size - valid_len)) {
+            match Self::read_record_inner(&mut reader, Some(file_size - valid_len), false) {
                 Ok(record) => {
                     index.add(&record, valid_len, reader.read);
                     index.save_if_due(file_size);
