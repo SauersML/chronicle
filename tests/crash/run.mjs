@@ -60,7 +60,7 @@ function write(dir, config, { wrap = [], kill } = {}) {
     const { status, signal } = spawnSync(command, args, { stdio: ['ignore', 'ignore', stderr], timeout: 30_000, killSignal: 'SIGKILL' });
     closeSync(stderr);
     const at = lines(config).at(-1);
-    if (signal && !at?.closed && !wrap.join().includes('inject') && !config.full?.dieAtFailure) outcome('writer', 'BAD stopped by force', { seed: config.seed, signal, at, args: at?.begin && JSON.stringify(replay(config).inflight?.op.args)?.slice(0, 200) });
+    if (signal && !('closed' in (at ?? {})) && !wrap.join().includes('inject') && !config.full?.dieAtFailure) outcome('writer', 'BAD stopped by force', { seed: config.seed, signal, at, args: at?.begin && JSON.stringify(replay(config).inflight?.op.args)?.slice(0, 200) });
     return ended({ status, signal });
   }
   return new Promise(resolve => {
@@ -129,6 +129,13 @@ const SCENARIOS = {
       if (!checkKilled('kill', config)) break;
       if (signal !== 'SIGKILL') break;
     }
+    // Shows whether this build leaves its state files alone at some syncs, so a pass says which path it passed on.
+    const syncs = lines(config).filter(line => line.ok?.state !== undefined);
+    const left = syncs.filter((line, i) => i && line.ok.state === syncs[i - 1].ok.state).length;
+    const bytes = ['state.bin', 'state-indexes.bin'].reduce((sum, name) => sum + (existsSync(join(config.store, name)) ? statSync(join(config.store, name)).size : 0), 0);
+    outcomes['kill: largest state files, KiB'] = Math.max(outcomes['kill: largest state files, KiB'] ?? 0, Math.round(bytes / 1024));
+    outcomes['kill: syncs in all'] = (outcomes['kill: syncs in all'] ?? 0) + syncs.length;
+    outcomes['kill: syncs that left state.bin as it was'] = (outcomes['kill: syncs that left state.bin as it was'] ?? 0) + left;
     done();
   },
 
@@ -339,8 +346,10 @@ const SCENARIOS = {
     for (const old of OLD) for (const kill of [false, true]) {
       const { dir, config, done } = setup(seed, { module: old, shared: [old], until: Math.floor(OPS / 3) });
       const how = kill ? 'killed' : 'closed';
-      write(dir, { ...config, close: !kill });
-      if (checkKilled(`${label(old)} store, ${how}, opened by new`, config, NEW)) {
+      // Before 0.5.0 a release saved branches and heads only at a sync, and replayed nothing: its own kills lose data.
+      const forgets = label(old).startsWith('0.4.');
+      write(dir, { ...config, close: !kill || forgets });
+      if (checkKilled(`${label(old)} store, ${forgets ? 'closed' : how}, opened by new`, config, NEW)) {
         write(dir, { ...config, module: NEW, create: false, until: Math.floor((OPS * 2) / 3), close: !kill });
         const back = `new store, ${how}, opened by ${label(old)}`;
         const before = fingerprint(config.store);

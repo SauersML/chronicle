@@ -31,6 +31,7 @@ if (config.create && config.heavy) {
   store.sync();
 }
 say({ opened: true });
+const saved = () => { try { const { ino, mtimeMs } = statSync(join(config.store, 'state.bin')); return `${ino}/${mtimeMs}`; } catch { return null; } };
 const logSize = () => { try { return statSync(join(config.store, 'records.log')).size; } catch { return null; } };
 for (; next < config.until; next++) {
   if (config.full?.from === next) fill();
@@ -39,7 +40,7 @@ for (; next < config.until; next++) {
   say({ i: next, begin: op.kind });
   try {
     const result = run(store, model, op);
-    say({ i: next, ok: { ...result, log: logSize() } });
+    say({ i: next, ok: { ...result, log: logSize(), ...(op.kind === 'sync' && { state: saved() }) } });
     model = apply(model, op, result);
   } catch (error) {
     if (!config.full) throw error;
