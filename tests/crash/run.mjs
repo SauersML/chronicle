@@ -57,9 +57,10 @@ function write(dir, config, { wrap = [], kill } = {}) {
   };
   const stderr = openSync(`${file}.err`, 'w');
   if (kill === undefined) {
-    const { status, signal } = spawnSync(command, args, { stdio: ['ignore', 'ignore', stderr], timeout: 120_000, killSignal: 'SIGKILL' });
+    const { status, signal } = spawnSync(command, args, { stdio: ['ignore', 'ignore', stderr], timeout: 30_000, killSignal: 'SIGKILL' });
     closeSync(stderr);
-    if (signal && config.close !== false && !wrap.length && !config.full) outcome('writer', 'BAD hung for 120 s', { seed: config.seed, op: lines(config).at(-1) });
+    const at = lines(config).at(-1);
+    if (signal && !at?.closed && !wrap.join().includes('inject') && !config.full?.dieAtFailure) outcome('writer', 'BAD stopped by force', { seed: config.seed, signal, at, args: at?.begin && canonical(replay(config).inflight?.op).slice(0, 300) });
     return ended({ status, signal });
   }
   return new Promise(resolve => {
@@ -110,7 +111,7 @@ function checkKilled(scenario, config, module = NEW, tag = '') {
   const about = { seed: config.seed, op: inflight?.i ?? 'none', kind: inflight?.op.kind, ...(tag && { tag }) };
   if (result.refused) outcome(scenario, 'BAD refused to open', { ...about, error: result.refused });
   else if (result.wrong) outcome(scenario, 'BAD lost or changed data', { ...about, wrong: result.wrong });
-  else outcome(scenario, `ok${inflight ? (result.landed ? ', operation in flight kept' : ', operation in flight absent') : ''}`);
+  else outcome(scenario, `ok${inflight ? `, ${inflight.op.kind} in flight ${result.landed ? 'kept' : 'absent or not visible'}` : ''}`);
   if (result.refused || result.wrong) return false;
   if (inflight) appendFileSync(config.acks, `\n${JSON.stringify(result.landed && inflight.op.kind !== 'blob' ? { i: inflight.i, ok: result.landed } : { i: inflight.i, lost: true })}\n`);
   return true;

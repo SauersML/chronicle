@@ -111,10 +111,11 @@ const FIRST = Object.entries(SLOTS);
 export function choose(config, i, m) {
   if (i < FIRST.length) return { kind: 'register', checkpoint: true, on: m.current, args: { id: FIRST[i][0], ...FIRST[i][1] } };
   const r = rng(config.seed, i);
-  const on = config.views && r.int(4) === 0 ? r.pick(Object.keys(m.branches)) : m.current;
+  const other = config.views && r.int(4) === 0 ? r.pick(Object.keys(m.branches)) : m.current;
   const deck = config.kinds.flatMap(kind => Array(OPS[kind].weight).fill(kind));
   for (;;) {
     const kind = r.pick(deck);
+    const on = OPS[kind].branch ? other : m.current;
     const args = OPS[kind].args(r, i, m, m.branches[on]);
     if (args) return { kind, checkpoint: OPS[kind].checkpoint === true, on, args };
   }

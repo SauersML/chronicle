@@ -53,5 +53,6 @@ jobs:
           at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
           new=${{ matrix.target.ref && 'target' || '' }}
           (while sleep 5; do free -m | awk 'NR==2{printf "memory used %s MB; ", $3}'; ps -eo rss,etimes,args --sort=-rss | awk 'NR==2' | cut -c1-120; done) &
-          node harness/tests/crash/run.mjs --new "${new:-$(at ${{ matrix.target.npm }})}" --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" \
+          sudo systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=continue --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" \
+            node harness/tests/crash/run.mjs --new "${new:-$(at ${{ matrix.target.npm }})}" --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" \
             --only ${{ matrix.part.only }} --seeds ${{ matrix.part.seeds }} --ops ${{ matrix.part.ops }} --small /mnt/small
