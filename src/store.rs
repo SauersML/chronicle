@@ -898,11 +898,11 @@ impl Store {
         self.index.add(record, offset, self.log.size());
     }
 
-    /// A record read where the index has one, or `Corruption` where the two
-    /// disagree about it, so that damage to either never answers with a wrong
-    /// record.
-    fn check_indexed(&self, record: Record, offset: u64) -> Result<Record> {
-        if self.index.describes(&record, offset)? {
+    /// The record read where the index has one, or `Corruption` where that
+    /// isn't the one asked for or the two disagree about it, so that damage
+    /// to either never answers with a wrong record.
+    fn check_indexed(&self, record: Record, offset: u64, is_asked_for: impl FnOnce(&Record) -> bool) -> Result<Record> {
+        if is_asked_for(&record) && self.index.describes(&record, offset)? {
             return Ok(record);
         }
         Err(StoreError::Corruption(format!(
@@ -917,7 +917,7 @@ impl Store {
         let Some(offset) = self.index.get_offset_by_id(id)? else {
             return Ok(None);
         };
-        self.check_indexed(self.log.read_at(offset)?, offset).map(Some)
+        self.check_indexed(self.log.read_at(offset)?, offset, |record| record.id == id).map(Some)
     }
 
     /// Get several records by ID in one call: for each ID, in the order
@@ -932,11 +932,13 @@ impl Store {
         let offsets = self.index.get_offsets_by_id(ids)?;
         let found: Vec<u64> = offsets.iter().flatten().copied().collect();
         let mut records = self.log.read_many_at(&found)?.into_iter();
-        offsets
-            .into_iter()
-            .map(|offset| {
+        ids.iter()
+            .zip(offsets)
+            .map(|(id, offset)| {
                 let found = offset.and_then(|offset| Some((records.next()?, offset)));
-                found.map(|(record, offset)| self.check_indexed(record, offset)).transpose()
+                found
+                    .map(|(record, offset)| self.check_indexed(record, offset, |record| record.id == *id))
+                    .transpose()
             })
             .collect()
     }
@@ -1020,12 +1022,14 @@ impl Store {
 
         // Read records and filter
         let mut records = Vec::with_capacity(limit);
-        for (_seq, offset) in offsets {
+        for (seq, offset) in offsets {
             if records.len() >= limit {
                 break;
             }
 
-            let record = self.check_indexed(self.log.read_at(offset)?, offset)?;
+            let record = self.check_indexed(self.log.read_at(offset)?, offset, |record| {
+                record.branch == branch.id && record.sequence == seq
+            })?;
 
             // Apply type filter if specified
             if let Some(types) = types {
@@ -3622,7 +3626,12 @@ impl Store {
     pub fn verify(&self) -> Result<u64> {
         let mut records = 0;
         let mut at = 0;
-        for next in self.log.iter_from(0) {
+        // Under the lock, every record in the log is in the index too.
+        let log = {
+            let _write = self.write_lock.lock();
+            self.log.iter_from(0)
+        };
+        for next in log {
             let (offset, record) = next.map_err(|error| match error {
                 StoreError::InvalidFormat(_) | StoreError::ChecksumMismatch { .. } => {
                     StoreError::Corruption(format!(
@@ -3632,7 +3641,7 @@ impl Store {
                 }
                 other => other,
             })?;
-            self.check_indexed(record, offset)?;
+            self.check_indexed(record, offset, |_| true)?;
             at = offset;
             records += 1;
         }

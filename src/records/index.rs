@@ -1,10 +1,11 @@
 //! Record index: finds a record in the log by ID, by branch and sequence, by
 //! type, and by the records it names.
 //!
-//! `records.idx` holds one 32-byte row per record, in segments that are only
+//! `records.idx` holds one 36-byte row per record, in segments that are only
 //! ever appended. Rows are read from the file when a lookup needs them, so
 //! memory holds a short summary of each segment and the rows of the log's
-//! tail: the records since the last segment.
+//! tail: the records since the last segment. An open checks every segment,
+//! and each row and link has its own checksum for the reads after that.
 //!
 //! The file is derived from `records.log`. An open takes the segments whose
 //! checksums hold and that describe the log beside them, and scans only the
@@ -27,8 +28,9 @@ const SEGMENT_MAGIC: &[u8; 4] = b"RIX\x01";
 
 /// Magic, summary length, body length, checksum of summary and body.
 const HEADER_LEN: usize = 16;
-const ROW_LEN: usize = 32;
-const LINK_LEN: usize = 17;
+/// With the checksum that ends each.
+const ROW_LEN: usize = 36;
+const LINK_LEN: usize = 21;
 
 /// The tail becomes a segment at this many rows or this much log, whichever
 /// comes first. That bounds the rows in memory, the log an open scans, and
@@ -479,16 +481,20 @@ impl Inner {
         bytes.extend_from_slice(&[0; 4]);
         bytes.extend_from_slice(&summary);
         for row in &self.tail_rows {
+            let start = bytes.len();
             bytes.extend_from_slice(&row.id.to_le_bytes());
             bytes.extend_from_slice(&row.offset.to_le_bytes());
             bytes.extend_from_slice(&row.sequence.to_le_bytes());
             bytes.extend_from_slice(&row.branch.to_le_bytes());
             bytes.extend_from_slice(&row.kind.to_le_bytes());
+            seal(&mut bytes, start);
         }
         for link in &self.tail_links {
+            let start = bytes.len();
             bytes.push(link.linked as u8);
             bytes.extend_from_slice(&link.named.to_le_bytes());
             bytes.extend_from_slice(&link.by.to_le_bytes());
+            seal(&mut bytes, start);
         }
         let checksum = crc32fast::hash(&bytes[HEADER_LEN..]);
         bytes[12..HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
@@ -517,7 +523,7 @@ impl Inner {
             return Ok(Cow::Borrowed(&self.tail_rows));
         };
         let bytes = self.read(segment.at, segment.rows as usize * ROW_LEN)?;
-        Ok(Cow::Owned(bytes.chunks_exact(ROW_LEN).map(Row::decode).collect()))
+        Ok(Cow::Owned(bytes.chunks_exact(ROW_LEN).map(Row::decode).collect::<Result<Vec<_>>>()?))
     }
 
     fn links(&self, n: usize) -> Result<Cow<'_, [Link]>> {
@@ -526,12 +532,7 @@ impl Inner {
         };
         let at = segment.at + segment.rows as u64 * ROW_LEN as u64;
         let bytes = self.read(at, segment.links as usize * LINK_LEN)?;
-        Ok(Cow::Owned(
-            bytes
-                .chunks_exact(LINK_LEN)
-                .map(|link| Link { linked: link[0] != 0, named: u64_at(link, 1), by: u64_at(link, 9) })
-                .collect(),
-        ))
+        Ok(Cow::Owned(bytes.chunks_exact(LINK_LEN).map(Link::decode).collect::<Result<Vec<_>>>()?))
     }
 
     fn last_row(&self) -> Result<Row> {
@@ -542,7 +543,7 @@ impl Inner {
     /// One row of the `n`th of `summaries`.
     fn row(&self, n: usize, at: u64) -> Result<Row> {
         match self.segments.get(n) {
-            Some(segment) => Ok(Row::decode(&self.read(segment.at + at * ROW_LEN as u64, ROW_LEN)?)),
+            Some(segment) => Row::decode(&self.read(segment.at + at * ROW_LEN as u64, ROW_LEN)?),
             None => Ok(self.tail_rows[at as usize]),
         }
     }
@@ -593,7 +594,6 @@ impl Inner {
         let last = segment.rows as u64 - 1;
         let mut low = last.saturating_sub(segment.last_id - id);
         let mut high = last.min(id - segment.first_id) + 1;
-        let must_be_there = high - low == 1;
         while low < high {
             let middle = (low + high) / 2;
             let row = self.row(n, middle)?;
@@ -602,13 +602,6 @@ impl Inner {
                 Ordering::Greater => high = middle,
                 Ordering::Equal => return Ok(Some(row)),
             }
-        }
-        if must_be_there {
-            return Err(StoreError::Corruption(format!(
-                "records.idx changed since the store was opened: it doesn't have record {id} in \
-                 its place. It is derived from records.log, and the next open rebuilds what is \
-                 damaged"
-            )));
         }
         Ok(None)
     }
@@ -650,15 +643,41 @@ impl Segment {
 }
 
 impl Row {
-    fn decode(bytes: &[u8]) -> Self {
-        Self {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        check_seal(bytes)?;
+        Ok(Self {
             id: u64_at(bytes, 0),
             offset: u64_at(bytes, 8),
             sequence: u64_at(bytes, 16),
             branch: u32_at(bytes, 24),
             kind: u32_at(bytes, 28),
-        }
+        })
     }
+}
+
+impl Link {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        check_seal(bytes)?;
+        Ok(Self { linked: bytes[0] != 0, named: u64_at(bytes, 1), by: u64_at(bytes, 9) })
+    }
+}
+
+/// End the row or link that starts at `start` with its checksum.
+fn seal(bytes: &mut Vec<u8>, start: usize) {
+    let checksum = crc32fast::hash(&bytes[start..]);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+}
+
+fn check_seal(bytes: &[u8]) -> Result<()> {
+    let (body, checksum) = bytes.split_at(bytes.len() - 4);
+    if crc32fast::hash(body) == u32_at(checksum, 0) {
+        return Ok(());
+    }
+    Err(StoreError::Corruption(
+        "records.idx was damaged after the store was opened. It is derived from records.log: \
+         open the store again to rebuild it"
+            .into(),
+    ))
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
@@ -897,6 +916,65 @@ mod tests {
         add_all(&index, &log, 40, 20);
         drop(index);
         assert_eq!(std::fs::read(&path).unwrap(), whole);
+    }
+
+    /// One result for every lookup, in a fixed order.
+    fn lookups(index: &RecordIndex) -> Vec<Result<String>> {
+        fn shown<T: std::fmt::Debug>(found: Result<T>) -> Result<String> {
+            found.map(|found| format!("{found:?}"))
+        }
+        let mut found = Vec::new();
+        for id in (0..70).map(RecordId) {
+            found.push(shown(index.get_offset_by_id(id)));
+            found.push(shown(index.get_caused_by(id)));
+            found.push(shown(index.get_linked_to(id)));
+        }
+        for kind in ["message", "state_update", "note"] {
+            found.push(shown(index.offsets_of_type_after(kind, None)));
+            found.push(shown(index.get_by_type(kind)));
+        }
+        for branch in (1..=3).map(BranchId) {
+            found.push(shown(index.query_range(branch, None, None, 100, false)));
+            found.extend((0..25).map(|sequence| shown(index.get_offset(branch, Sequence(sequence)))));
+        }
+        found
+    }
+
+    #[test]
+    fn damage_after_the_open_is_an_error_and_never_a_wrong_answer() {
+        let log = log();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("records.idx");
+        add_all(&RecordIndex::load(&path), &log, 0, 25);
+        let whole = std::fs::read(&path).unwrap();
+        let load = || {
+            std::fs::write(&path, &whole).unwrap();
+            let index = RecordIndex::load(&path);
+            matching(&index, &log);
+            assert_eq!(index.count(), 50);
+            index
+        };
+        let right: Vec<String> = lookups(&load()).into_iter().map(|found| found.unwrap()).collect();
+
+        // 5 has no factor in common with either length, so this meets every
+        // byte of a row and of a link.
+        for at in (0..whole.len()).step_by(5) {
+            let index = load();
+            let mut flipped = whole.clone();
+            flipped[at] ^= 0x10;
+            std::fs::write(&path, flipped).unwrap();
+            let mut refused = false;
+            for (found, right) in lookups(&index).into_iter().zip(&right) {
+                match found {
+                    Ok(found) => assert_eq!(&found, right, "byte {at}"),
+                    Err(StoreError::Corruption(_)) => refused = true,
+                    Err(error) => panic!("byte {at}: {error:?}"),
+                }
+            }
+            // The rest of a segment is in memory since the open.
+            let is_read = index.inner.lock().segments.iter().any(|segment| (segment.at..segment.file_end()).contains(&(at as u64)));
+            assert_eq!(refused, is_read, "byte {at}");
+        }
     }
 
     #[test]

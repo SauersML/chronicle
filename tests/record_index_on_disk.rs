@@ -170,3 +170,43 @@ fn damage_to_an_indexed_record_is_an_error_where_it_is_read() {
     fs::remove_file(path.join("records.idx")).unwrap();
     assert!(matches!(Store::open(config(&path)), Err(StoreError::Corruption(_))));
 }
+
+#[test]
+fn an_index_damaged_under_an_open_store_never_answers_with_another_record() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    fill(&open(&path), 100);
+    let store = open(&path);
+    let expected = answers(&store);
+    let ids = &expected.1;
+    let index = path.join("records.idx");
+    let saved = fs::read(&index).unwrap();
+
+    // A row is an ID, an offset and 16 more bytes, then their checksum. Give
+    // one record's row the offset of another whole record.
+    let rows = 16 + u32::from_le_bytes(saved[4..8].try_into().unwrap()) as usize;
+    let row_of = |id: RecordId| {
+        (rows..saved.len()).step_by(36).find(|at| saved[*at..*at + 8] == id.0.to_le_bytes()).unwrap()
+    };
+    let (row, other) = (row_of(ids[5]), row_of(ids[7]));
+    let mut damaged = saved.clone();
+    damaged.copy_within(other + 8..other + 16, row + 8);
+    let mut resealed = damaged.clone();
+    let checksum = crc32fast::hash(&resealed[row..row + 32]);
+    resealed[row + 32..row + 36].copy_from_slice(&checksum.to_le_bytes());
+
+    for bytes in [&damaged, &resealed] {
+        fs::write(&index, bytes).unwrap();
+        for error in [
+            store.get_record(ids[5]).map(drop).unwrap_err(),
+            store.get_records(ids).map(drop).unwrap_err(),
+            store.query_range(None, None, 1000, false, None).map(drop).unwrap_err(),
+            store.verify().map(drop).unwrap_err(),
+        ] {
+            assert!(matches!(error, StoreError::Corruption(_)), "{error:?}");
+        }
+        assert_eq!(store.get_record(ids[6]).unwrap().unwrap().id, ids[6]);
+    }
+    drop(store);
+    assert_eq!(answers(&open(&path)), expected);
+}
