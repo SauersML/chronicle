@@ -1,0 +1,11 @@
+{
+  "targets": [{ "name": "main 0.8.1", "npm": "0.8.1" }],
+  "parts": [
+    { "only": "kill", "seeds": "1-10", "ops": "300" },
+    { "only": "boundary", "seeds": "1-3", "ops": "200" },
+    { "only": "power", "seeds": "1-3", "ops": "200" },
+    { "only": "full", "seeds": "1-10", "ops": "200" },
+    { "only": "two,cut", "seeds": "1-3", "ops": "200" },
+    { "only": "versions", "seeds": "1-3", "ops": "150" }
+  ]
+}

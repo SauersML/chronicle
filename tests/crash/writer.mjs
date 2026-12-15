@@ -1,0 +1,53 @@
+// Applies a run's operations to one store and writes a line before and after each: node writer.mjs <config.json>.
+// It picks up where the acknowledgement file stops, so a killed run goes on after a reopen.
+import { closeSync, openSync, readFileSync, rmSync, statSync, truncateSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
+import { apply, canonical, choose, difference, expected, load, observed, run } from './model.mjs';
+import { replay } from './acks.mjs';
+
+const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const JsStore = load(config.module);
+const acks = openSync(config.acks, 'a');
+const say = line => writeSync(acks, `${JSON.stringify(line)}\n`);
+const ballast = config.full && join(config.full.dir, 'ballast');
+
+function fill() {
+  const file = openSync(ballast, 'w');
+  for (const size of [1 << 20, 1 << 16, 4096, 1]) {
+    try { for (;;) writeSync(file, Buffer.alloc(size, 1)); } catch (error) { if (error.code !== 'ENOSPC') throw error; }
+  }
+  closeSync(file);
+  // Room for a few pages makes a write stop part way instead of at its start.
+  truncateSync(ballast, Math.max(0, statSync(ballast).size - config.full.leave));
+}
+
+let { model, next } = replay(config);
+const store = config.create ? JsStore.create({ path: config.store }) : JsStore.open({ path: config.store });
+say({ opened: true });
+const logSize = () => { try { return statSync(join(config.store, 'records.log')).size; } catch { return null; } };
+for (; next < config.until; next++) {
+  if (config.full?.from === next) fill();
+  if (config.full?.to === next) rmSync(ballast);
+  const op = choose(config, next, model);
+  say({ i: next, begin: op.kind });
+  try {
+    const result = run(store, model, op);
+    say({ i: next, ok: { ...result, log: logSize() } });
+    model = apply(model, op, result);
+  } catch (error) {
+    if (!config.full) throw error;
+    say({ i: next, failed: `${op.kind}: ${error.code ?? ''} ${error.message}`.slice(0, 200) });
+    if (config.full.dieAtFailure) process.kill(process.pid, 'SIGKILL');
+    // A call that failed must have changed nothing that the open store shows.
+    const wrong = difference(expected(model), observed(store, { ...config, kinds: config.kinds.filter(kind => kind !== 'index') }).shows);
+    if (wrong) say({ i: next, live: `after a failed ${op.kind}, ${wrong}` });
+  }
+}
+if (config.hold) {
+  say({ holding: true });
+  await new Promise(resolve => process.stdin.once('data', resolve));
+}
+if (config.close !== false) store.close();
+say({ closed: config.close !== false });
+if (config.close === false) process.kill(process.pid, 'SIGKILL');
+process.exit(0);

@@ -1,0 +1,343 @@
+// Breaks synthetic stores on purpose and checks that nothing acknowledged is lost.
+//   node tests/crash/run.mjs --new <package dir> [--old <package dir>]... [--only kill,power,...]
+//     [--seeds 1-20] [--ops 300] [--small <directory on a small filesystem>] [--out results.json]
+// Each scenario ends in outcomes by name. A name that starts with BAD is a loss, and the run then exits 1.
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { lines, replay } from './acks.mjs';
+import { CALLS, MODES, checkAgainst, follow, parse, writeImage } from './images.mjs';
+import { apply, canonical, difference, expected, hash, kinds, load, observed, rng, views } from './model.mjs';
+
+const { values: options } = parseArgs({ options: {
+  new: { type: 'string' }, old: { type: 'string', multiple: true, default: [] }, only: { type: 'string' },
+  seeds: { type: 'string', default: '1-5' }, ops: { type: 'string', default: '300' }, small: { type: 'string' }, out: { type: 'string' },
+} });
+const NEW = realpathSync(options.new);
+const OLD = options.old.map(path => realpathSync(path));
+const OPS = Number(options.ops);
+const [first, last = first] = options.seeds.split('-').map(Number);
+const WRITER = fileURLToPath(new URL('./writer.mjs', import.meta.url));
+const base = realpathSync(mkdtempSync(join(tmpdir(), 'chronicle-crash-')));
+process.on('exit', () => rmSync(base, { recursive: true, force: true }));
+
+const outcomes = {};
+const examples = {};
+function outcome(scenario, name, detail) {
+  const key = `${scenario}: ${name}`;
+  outcomes[key] = (outcomes[key] ?? 0) + 1;
+  if (detail && (examples[key] ??= []).length < 5) examples[key].push(detail);
+}
+
+let count = 0;
+function setup(seed, more = {}) {
+  const dir = join(base, `${++count}`);
+  mkdirSync(dir);
+  const made = [NEW, ...(more.shared ?? [])].map(load);
+  const config = { module: NEW, seed, store: join(more.on ?? dir, `store-${count}`), acks: join(dir, 'acks'), until: OPS, create: true,
+    kinds: kinds(made[0]).filter(kind => made.every(one => kinds(one).includes(kind))), views: made.every(views), ...more };
+  return { dir, config, done: () => { rmSync(config.store, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); } };
+}
+
+let started = 0;
+function write(dir, config, { wrap = [], kill } = {}) {
+  const file = join(dir, `config-${++started}.json`);
+  writeFileSync(file, JSON.stringify(config));
+  const [command, ...args] = [...wrap, process.execPath, WRITER, file];
+  if (kill === undefined) return spawnSync(command, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
+  return new Promise(resolve => {
+    const child = spawn(command, args, { stdio: 'ignore' });
+    child.on('exit', (status, signal) => resolve({ status, signal }));
+    const seen = lines(config).length;
+    const wait = setInterval(() => {
+      if (lines(config).length <= seen) return;
+      clearInterval(wait);
+      setTimeout(() => child.kill('SIGKILL'), kill);
+    }, 1);
+    child.on('exit', () => clearInterval(wait));
+  });
+}
+
+const sumOf = blob => (blob ? hash(blob) : 'missing');
+const lostBlobs = (store, model) => model.blobs.filter(one => sumOf(store.getBlob(one.hash)) !== one.sum).length;
+
+/** Opens a store with `module` and hands it to `use`; `{ refused }` when the open throws. */
+function opened(module, path, use) {
+  let store;
+  try { store = load(module).open({ path }); } catch (error) { return { refused: `${error.code ?? ''} ${error.message}`.slice(0, 240) }; }
+  try { return use(store); } catch (error) { return { refused: `read failed: ${error.code ?? ''} ${error.message}`.slice(0, 240) }; } finally { try { store.close(); } catch { /* the next open says */ } }
+}
+
+/** After a kill: the store must show every acknowledged operation, and the one in flight whole or not at all. */
+function checkKilled(scenario, config, module = NEW, tag = '') {
+  const { model, inflight } = replay(config);
+  const result = opened(module, config.store, store => {
+    const { shows, heads, found } = observed(store, config, inflight?.i);
+    const recovered = store.recovery?.() ?? null;
+    const without = difference(expected(model, inflight?.i), shows);
+    let landed = null;
+    if (without && inflight) {
+      const id = found ?? { id: undefined, seq: undefined };
+      const head = heads[inflight.op.on];
+      const after = apply(model, inflight.op, { ...id, head, hash: 'in flight' });
+      if (!difference(expected(after, inflight.i), shows)) landed = { ...id, head };
+    }
+    if (without && !landed) return { wrong: without };
+    const low = Object.entries(model.branches).find(([name, { head }]) => name in heads && heads[name] < head);
+    if (low) return { wrong: `branch ${low[0]} went back from sequence ${low[1].head} to ${heads[low[0]]}` };
+    const blobs = lostBlobs(store, model);
+    if (blobs) return { wrong: `${blobs} blobs are missing` };
+    return { landed, recovered };
+  });
+  const about = { seed: config.seed, op: inflight?.i ?? 'none', kind: inflight?.op.kind, ...(tag && { tag }) };
+  if (result.refused) outcome(scenario, 'BAD refused to open', { ...about, error: result.refused });
+  else if (result.wrong) outcome(scenario, 'BAD lost or changed data', { ...about, wrong: result.wrong });
+  else outcome(scenario, `ok${inflight ? (result.landed ? ', operation in flight kept' : ', operation in flight absent') : ''}`);
+  if (result.refused || result.wrong) return false;
+  if (inflight) appendFileSync(config.acks, `\n${JSON.stringify(result.landed && inflight.op.kind !== 'blob' ? { i: inflight.i, ok: result.landed } : { i: inflight.i, lost: true })}\n`);
+  return true;
+}
+
+const SCENARIOS = {
+  // Kill the writer at a random moment, reopen, compare, and go on with the same store until its run is done.
+  async kill(seed) {
+    const r = rng(`kill/${seed}`, 0);
+    const { dir, config, done } = setup(seed);
+    for (let round = 0; round < 40; round++) {
+      const { signal } = await write(dir, { ...config, create: round === 0 }, { kill: r.int(1 + r.int(120)) });
+      if (!existsSync(join(config.store, 'MANIFEST'))) break;
+      if (round === 0 && !lines(config).some(line => line.opened)) break;
+      if (!checkKilled('kill', config)) break;
+      if (signal !== 'SIGKILL') break;
+    }
+    done();
+  },
+
+  // Kill the writer just before one chosen system call: each rename, sync, cut and delete, and some writes.
+  boundary(seed) {
+    if (process.platform !== 'linux') return outcome('boundary', 'skipped: needs strace');
+    const r = rng(`boundary/${seed}`, 0);
+    const probe = setup(seed);
+    const record = join(probe.dir, 'record');
+    write(probe.dir, probe.config, { wrap: ['strace', '-f', '-o', record, '-e', `trace=${CALLS}`] });
+    const counts = {};
+    const main = readFileSync(record, 'utf8').split('\n', 1)[0].split(' ', 1)[0];
+    for (const line of readFileSync(record, 'utf8').split('\n')) {
+      const [, thread, name] = /^(\d+)\s+(\w+)\(/.exec(line) ?? [];
+      if (thread === main) counts[name] = (counts[name] ?? 0) + 1;
+    }
+    probe.done();
+    const points = Object.entries(counts).flatMap(([name, n]) => {
+      const some = { write: 12, openat: 6, lseek: 0, mmap: 0 }[name] ?? 12;
+      return Array.from({ length: Math.min(some, n) }, () => [name, 1 + r.int(n)]);
+    });
+    for (const [name, n] of points) {
+      const { dir, config, done } = setup(seed);
+      write(dir, config, { wrap: ['strace', '-f', '-o', '/dev/null', '-e', `trace=${name}`, '-e', `inject=${name}:signal=SIGKILL:when=${n}`] });
+      if (lines(config).some(line => line.opened)) checkKilled('boundary', config, NEW, `before ${name} ${n}`);
+      done();
+    }
+  },
+
+  // Cut the power at random points of a recorded run: synced data stays, the rest comes back in part.
+  power(seed) {
+    if (process.platform !== 'linux') return outcome('power', 'skipped: needs strace');
+    const r = rng(`power/${seed}`, 0);
+    const { dir, config, done } = setup(seed);
+    const record = join(dir, 'record');
+    const ran = write(dir, config, { wrap: ['strace', '-f', '-y', '-xx', '-s', '8388608', '-o', record, '-e', `trace=${CALLS}`] });
+    if (ran.status !== 0) throw new Error(`the recorded writer failed: ${ran.stderr.slice(-400)}`);
+    const calls = parse(readFileSync(record, 'utf8'));
+    const { models } = replay(config, { steps: true });
+    const shown = models.map(model => hash(canonical(expected(model))));
+    let begun = -1;
+    let floor = -1;
+    let synced = false;
+    const steps = [];
+    const root = config.store;
+    const line = text => {
+      const said = JSON.parse(text);
+      if (said.begin) begun = said.i;
+      if (said.ok && steps[said.i] !== undefined && (steps[said.i] === 'sync' || synced)) { floor = said.i; synced = true; }
+    };
+    for (const one of lines(config)) if (one.begin && CHECKPOINTS.has(one.begin)) steps[one.i] = one.begin;
+    const total = follow(calls, { root, acks: config.acks, line: () => {}, at: () => {} });
+    checkAgainst(total, root);
+    let points = 0;
+    follow(calls, { root, acks: config.acks, line, at: (disk, n, name) => {
+      if (!synced || r.next() > (name === 'write' ? 0.06 : 0.25)) return;
+      points++;
+      for (const mode of Object.keys(MODES)) {
+        const image = join(dir, 'image');
+        writeImage(disk, root, image, mode, r);
+        const about = { seed, call: n, after: name, from: floor, to: begun };
+        const result = opened(NEW, image, store => {
+          const { shows } = observed(store, config);
+          const at = shown.indexOf(hash(canonical(shows)));
+          const near = models[floor];
+          if (at === -1) return { wrong: `matches no moment of the run; against the last sync: ${difference(expected(near), shows)}` };
+          if (at < floor && shown[at] !== shown[floor]) return { wrong: `went back to operation ${at}` };
+          const blobs = lostBlobs(store, near);
+          return blobs ? { wrong: `${blobs} synced blobs are missing` } : {};
+        });
+        if (result.refused) outcome(`power, ${mode}`, 'BAD refused to open', { ...about, error: result.refused });
+        else if (result.wrong) outcome(`power, ${mode}`, 'BAD lost or changed synced data', { ...about, wrong: result.wrong });
+        else outcome(`power, ${mode}`, 'ok');
+        rmSync(image, { recursive: true, force: true });
+      }
+    } });
+    if (!points) outcome('power', 'BAD no point was tested', { seed });
+    done();
+  },
+
+  // Fill the disk in the middle of a run. Failed calls must change nothing, and writes must work again once there is room.
+  full(seed) {
+    if (!options.small) return outcome('full', 'skipped: needs --small, a directory on a small filesystem');
+    const r = rng(`full/${seed}`, 0);
+    for (const ending of ['room again', 'killed at the first failure', 'killed, reopened while full']) {
+      const from = 5 + r.int(OPS - 60);
+      const { dir, config, done } = setup(seed, { on: realpathSync(options.small) });
+      const full = { dir: realpathSync(options.small), from, to: from + 10 + r.int(40), leave: r.int(12) * 4096, dieAtFailure: ending !== 'room again' };
+      const ran = write(dir, { ...config, full });
+      const failures = lines(config).filter(one => one.failed);
+      const scenario = `full disk, ${ending}`;
+      for (const one of lines(config).filter(said => said.live)) outcome(scenario, 'BAD a failed call changed the open store', { seed, op: one.i, wrong: one.live });
+      if (!failures.length) outcome(scenario, 'no call failed');
+      else {
+        if (!full.dieAtFailure && ran.status !== 0) outcome(scenario, 'BAD the writer stopped', { seed, error: ran.stderr.slice(-300) });
+        if (full.dieAtFailure) {
+          // The call that failed may be on the disk in part, so it counts as in flight.
+          writeFileSync(config.acks, readFileSync(config.acks, 'utf8').split('\n').filter(text => !text.includes('"failed"')).join('\n'));
+          if (ending.endsWith('while full')) {
+            const tried = opened(NEW, config.store, () => ({}));
+            outcome(scenario, tried.refused ? 'open refused while full' : 'opened while full', tried.refused && { seed, error: tried.refused });
+          }
+        }
+        rmSync(join(full.dir, 'ballast'), { force: true });
+        checkKilled(scenario, config);
+      }
+      rmSync(join(full.dir, 'ballast'), { force: true });
+      done();
+    }
+  },
+
+  // A second process must not get into an open store, by any version, and must leave it as it was.
+  async two(seed) {
+    const { dir, config, done } = setup(seed, { hold: true, until: Math.min(OPS, 80), shared: OLD });
+    for (const holder of [NEW, ...OLD]) {
+      rmSync(config.store, { recursive: true, force: true });
+      rmSync(config.acks, { force: true });
+      const file = join(dir, 'hold.json');
+      writeFileSync(file, JSON.stringify({ ...config, module: holder }));
+      const child = spawn(process.execPath, [WRITER, file], { stdio: ['pipe', 'ignore', 'inherit'] });
+      const ended = new Promise(resolve => child.on('exit', resolve));
+      while (!lines(config).some(line => line.holding) && child.exitCode === null) await new Promise(resolve => setTimeout(resolve, 5));
+      const before = fingerprint(config.store);
+      for (const module of [NEW, ...OLD]) for (const call of ['open', 'openOrCreate', 'create']) {
+        const names = `${label(module)} ${call} beside ${label(holder)}`;
+        let got = null;
+        try { got = load(module)[call]({ path: config.store }); } catch { /* as it should */ }
+        if (got) { outcome('two processes', 'BAD both hold the store', { names }); try { got.close(); } catch { /* counted */ } }
+        else outcome('two processes', 'ok, refused');
+      }
+      if (fingerprint(config.store) !== before) outcome('two processes', 'BAD a refused open changed the store', { holder: label(holder) });
+      child.stdin.write('go\n');
+      child.stdin.end();
+      await ended;
+      checkKilled('two processes, then a reopen', config, holder);
+    }
+    done();
+    // Six processes start on one new path at once and each adds a record.
+    const race = join(base, `race-${seed}`);
+    const code = `const {createRequire}=await import('node:module');const {JsStore}=createRequire(process.cwd()+'/')(process.argv[1]);`
+      + `while(Date.now()<Number(process.argv[3]));const end=Date.now()+20000;for(;;){let s;try{s=JsStore.openOrCreate({path:process.argv[2]})}catch(e){if(Date.now()>end)throw e;await new Promise(r=>setTimeout(r,2));continue}`
+      + `s.appendJson('journal',{pid:process.pid});s.close();break}`;
+    const start = Date.now() + 700;
+    const all = await Promise.all(Array.from({ length: 6 }, () => new Promise(resolve => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', code, NEW, race, String(start)], { stdio: ['ignore', 'ignore', 'pipe'] });
+      let error = '';
+      child.stderr.on('data', data => { error += data; });
+      child.on('exit', status => resolve(status === 0 ? null : error.slice(-300)));
+    })));
+    const result = opened(NEW, race, store => ({ found: store.query({ types: ['journal'] }).length }));
+    if (all.some(Boolean) || result.found !== 6) outcome('six openers at once', 'BAD records are missing', { seed, result, errors: all.filter(Boolean) });
+    else outcome('six openers at once', 'ok');
+    rmSync(race, { recursive: true, force: true });
+  },
+
+  // Cut or remove each file of a closed store. It must open whole, or say what is wrong.
+  cut(seed) {
+    const r = rng(`cut/${seed}`, 0);
+    const { dir, config, done } = setup(seed);
+    write(dir, config);
+    const { models, model } = replay(config, { steps: true });
+    const shown = models.map(one => hash(canonical(expected(one))));
+    const bounds = lines(config).flatMap(line => line.ok?.log ?? []);
+    for (const file of readdirSync(config.store).filter(name => name !== 'LOCK' && statSync(join(config.store, name)).isFile())) {
+      const size = statSync(join(config.store, file)).size;
+      const cuts = [['removed', null], ['emptied', 0], ['one byte short', size - 1], ...Array.from({ length: 6 }, () => ['cut anywhere', r.int(size)]),
+        ...(file === 'records.log' ? Array.from({ length: 6 }, () => ['cut between records', r.pick(bounds.slice(-40))]) : [])];
+      for (const [how, to] of cuts) {
+        if (to !== null && to >= size) continue;
+        const copy = join(dir, 'copy');
+        cpSync(config.store, copy, { recursive: true });
+        if (to === null) rmSync(join(copy, file)); else truncateSync(join(copy, file), to);
+        const about = { seed, file, how, to, size };
+        const result = opened(NEW, copy, store => {
+          const { shows } = observed(store, config);
+          const at = shown.indexOf(hash(canonical(shows)));
+          if (shown[at] === shown.at(-1)) return { name: 'ok, whole' };
+          const reported = store.recovery?.() ? 'reported by recovery()' : 'BAD with no report';
+          return { name: `${reported}: opened with ${at === -1 ? 'data missing' : 'an earlier moment'}`, wrong: difference(expected(model), shows) };
+        });
+        outcome(`${file} ${how}`, result.refused ? 'ok, refused' : result.name, result.refused ? undefined : result.wrong && { ...about, wrong: result.wrong });
+        rmSync(copy, { recursive: true, force: true });
+      }
+    }
+    done();
+  },
+
+  // Old stores in new code, and new stores in old code: whole, or refused and left as they were.
+  versions(seed) {
+    for (const old of OLD) for (const kill of [false, true]) {
+      const { dir, config, done } = setup(seed, { module: old, shared: [old], until: Math.floor(OPS / 3) });
+      const how = kill ? 'killed' : 'closed';
+      write(dir, { ...config, close: !kill });
+      if (checkKilled(`${label(old)} store, ${how}, opened by new`, config, NEW)) {
+        const ran = write(dir, { ...config, module: NEW, create: false, until: Math.floor((OPS * 2) / 3), close: !kill });
+        if (!kill && ran.status !== 0) outcome(`${label(old)} store, ${how}, written by new`, 'BAD the writer stopped', { seed, error: ran.stderr.slice(-300) });
+        const back = `new store, ${how}, opened by ${label(old)}`;
+        const before = fingerprint(config.store);
+        const probe = opened(old, config.store, () => ({}));
+        if (probe.refused) {
+          const same = fingerprint(config.store) === before;
+          outcome(back, same ? 'ok, refused' : 'BAD refused, and changed the store', { seed, error: probe.refused });
+          checkKilled(`${back}, then by new again`, config, NEW);
+        } else if (checkKilled(back, config, old)) {
+          write(dir, { ...config, module: old, create: false, until: OPS, close: !kill });
+          checkKilled(`${back}, written there, then by new again`, config, NEW);
+        }
+      }
+      done();
+    }
+  },
+};
+
+const CHECKPOINTS = new Set(['sync', 'register', 'retune', 'fork', 'forkSome', 'forkAt', 'forkEmpty', 'switch', 'drop']);
+const label = module => (module === NEW ? 'new' : JSON.parse(readFileSync(join(module, 'package.json'), 'utf8')).version);
+const fingerprint = dir => hash(readdirSync(dir, { recursive: true }).map(String).sort().filter(name => name !== 'LOCK' && statSync(join(dir, name)).isFile())
+  .map(name => `${name} ${hash(readFileSync(join(dir, name)))}`).join('\n'));
+
+const only = options.only?.split(',') ?? Object.keys(SCENARIOS);
+for (const name of only) for (let seed = first; seed <= last; seed++) {
+  try { await SCENARIOS[name](seed); } catch (error) { outcome(name, 'BAD the test itself failed', { seed, error: error.stack.slice(0, 600) }); }
+}
+const bad = Object.keys(outcomes).filter(key => key.includes('BAD'));
+console.log(`chronicle ${label(NEW)} ${basename(NEW)}, seeds ${options.seeds}, ${OPS} operations each`);
+for (const key of Object.keys(outcomes).sort()) console.log(`${String(outcomes[key]).padStart(6)}  ${key}`);
+for (const key of bad) { console.log(`\n${key}`); for (const one of examples[key]) console.log(`  ${JSON.stringify(one)}`); }
+if (options.out) writeFileSync(options.out, JSON.stringify({ outcomes, examples }, null, 1));
+process.exit(bad.length ? 1 : 0);

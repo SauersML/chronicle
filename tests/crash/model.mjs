@@ -1,0 +1,200 @@
+// A model of a chronicle store: seeded operations, what each must do, and what a store shows.
+// The writer applies an operation to a store, the checker applies it to the model, and after a
+// crash the reopened store must show the model as it stood after the last operation that returned,
+// or after the one in flight.
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+
+export const load = path => createRequire(import.meta.url)(path).JsStore;
+export const hash = value => createHash('sha256').update(value).digest('hex').slice(0, 16);
+
+const sorted = value => Array.isArray(value) ? value.map(sorted)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])]))
+  : value;
+export const canonical = value => JSON.stringify(sorted(value));
+
+export function rng(seed, i) {
+  const bytes = createHash('sha256').update(`${seed}/${i}`).digest();
+  let a = bytes.readUInt32LE(0);
+  const next = () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { next, int: n => Math.floor(next() * n), pick: list => list[Math.floor(next() * list.length)] };
+}
+
+const SLOTS = {
+  log: { strategy: 'append_log', deltaSnapshotEvery: 7, fullSnapshotEvery: 3 },
+  ids: { strategy: 'append_log', deltaSnapshotEvery: 5, fullSnapshotEvery: 2 },
+  cfg: { strategy: 'snapshot' },
+  files: { strategy: 'tree' },
+};
+const INDEXED = { slot: 'log', field: '/k' };
+
+export const empty = () => ({
+  current: 'main', strategies: {}, blobs: [], durable: 0,
+  branches: { main: { head: 0, states: {}, records: [], history: [{ head: 0, states: {} }] } },
+});
+
+const text = (r, i) => {
+  const size = r.int(40) === 0 ? 100_000 + r.int(200_000) : r.int(10) === 0 ? 4000 + r.int(9000) : r.int(300);
+  return `${i}:`.padEnd(size + 4, String.fromCharCode(97 + (i % 26)));
+};
+const item = (r, i, part = 0) => ({ n: i, part, k: `k${r.int(5)}`, t: text(r, i) });
+const entry = (r, m) => ({ blobHash: m.blobs.length ? r.pick(m.blobs).hash : '0'.repeat(64), size: r.int(1000), mode: 420 });
+const list = (branch, slot) => branch.states[slot] ?? [];
+const edited = (branch, slot, value) => ({ ...branch, states: { ...branch.states, [slot]: value } });
+const path = r => `d${r.int(3)}/f${r.int(8)}`;
+const child = (m, name, states, head) => ({
+  ...m, branches: { ...m.branches, [name]: { head, states, records: [], history: [{ head, states }] } },
+});
+
+// weight, args(random, i, model, branch) or null when it can't run now, run(store handle on the
+// branch, args), and branch(branch, args, result) or store(model, args, result) for the model.
+// `checkpoint` marks calls that promise their change is on the disk when they return.
+const OPS = {
+  record: { weight: 10, args: (r, i) => ({ n: i, t: text(r, i) }), run: (s, a) => s.appendJson('journal', a),
+    branch: (b, a, { id, seq }) => ({ ...b, records: [...b.records, { n: a.n, id, seq, sum: hash(canonical(a)) }] }) },
+  append: { weight: 14, args: item, run: (s, a) => s.appendToStateJson('log', a),
+    branch: (b, a) => edited(b, 'log', [...list(b, 'log'), a]) },
+  many: { weight: 5, needs: 'appendManyToStateJson', args: (r, i) => Array.from({ length: 1 + r.int(5) }, (_, part) => item(r, i, part)),
+    run: (s, a) => s.appendManyToStateJson('log', a), branch: (b, a) => edited(b, 'log', [...list(b, 'log'), ...a]) },
+  ident: { weight: 6, needs: 'appendToStateJsonWithIdentity', args: item, run: (s, a) => s.appendToStateJsonWithIdentity('ids', a, 'id', 'seq'),
+    branch: (b, a, { id, seq }) => edited(b, 'ids', [...list(b, 'ids'), { ...a, id, seq }]) },
+  manyIdent: { weight: 4, needs: 'appendManyToStateJsonWithIdentity', args: (r, i) => Array.from({ length: 1 + r.int(4) }, (_, part) => item(r, i, part)),
+    run: (s, a) => s.appendManyToStateJsonWithIdentity('ids', a, 'id', 'seq'),
+    branch: (b, a, { id, seq }) => edited(b, 'ids', [...list(b, 'ids'), ...a.map(one => ({ ...one, id, seq }))]) },
+  edit: { weight: 6, args: (r, i, m, b) => list(b, 'log').length ? { at: r.int(list(b, 'log').length), to: item(r, i) } : null,
+    run: (s, a) => s.editStateItem('log', a.at, Buffer.from(JSON.stringify(a.to))),
+    branch: (b, a) => edited(b, 'log', list(b, 'log').with(a.at, a.to)) },
+  redact: { weight: 2, args: (r, i, m, b) => { const start = r.int(list(b, 'log').length); return list(b, 'log').length > 5 ? { start, end: start + 1 + r.int(4) } : null; },
+    run: (s, a) => s.redactStateItems('log', a.start, a.end), branch: (b, a) => edited(b, 'log', list(b, 'log').toSpliced(a.start, a.end - a.start)) },
+  set: { weight: 7, args: (r, i) => ({ n: i, t: text(r, i) }), run: (s, a) => s.setStateJson('cfg', a), branch: (b, a) => edited(b, 'cfg', a) },
+  treeSet: { weight: 5, args: (r, i, m) => ({ path: path(r), entry: entry(r, m) }), run: (s, a) => s.treeSet('files', a.path, a.entry),
+    branch: (b, a) => edited(b, 'files', { ...b.states.files, [a.path]: a.entry }) },
+  treeRemove: { weight: 2, args: r => ({ path: path(r) }), run: (s, a) => s.treeRemove('files', a.path),
+    branch: (b, a) => { const { [a.path]: _, ...rest } = b.states.files ?? {}; return edited(b, 'files', rest); } },
+  treeBatch: { weight: 2, args: (r, i, m) => ['x', 'y'].map(name => ({ op: 'set', path: `${path(r)}${name}`, entry: entry(r, m) })),
+    run: (s, a) => s.treeBatch('files', a), branch: (b, a) => edited(b, 'files', { ...b.states.files, ...Object.fromEntries(a.map(one => [one.path, one.entry])) }) },
+  blob: { weight: 3, args: (r, i) => ({ t: text(r, i) }), run: (s, a) => ({ hash: s.storeBlob(Buffer.from(a.t), 'text/plain') }),
+    store: (m, a, { hash: name }) => ({ ...m, blobs: [...m.blobs, { hash: name, sum: hash(a.t) }] }) },
+  compact: { weight: 1, args: r => ({ slot: r.pick(['log', 'ids', 'files']) }), run: (s, a) => s.compactState(a.slot), branch: b => b },
+  index: { weight: 1, needs: 'registerStateFieldIndex', args: () => ({}), run: s => s.registerStateFieldIndex(INDEXED.slot, INDEXED.field, 'string'), branch: b => b },
+  sync: { weight: 4, checkpoint: true, args: () => ({}), run: s => s.sync(), store: m => m },
+  register: { weight: 1, checkpoint: true, args: (r, i) => ({ id: `late-${i}`, ...r.pick(Object.values(SLOTS)) }), run: (s, a) => s.registerState(a),
+    store: (m, a) => ({ ...m, strategies: { ...m.strategies, [a.id]: a.strategy } }) },
+  retune: { weight: 1, needs: 'updateStateStrategy', checkpoint: true, args: r => ({ id: 'log', strategy: 'append_log', deltaSnapshotEvery: 3 + r.int(9), fullSnapshotEvery: 2 + r.int(3) }),
+    run: (s, a) => s.updateStateStrategy(a), store: m => m },
+  fork: { weight: 2, checkpoint: true, args: (r, i, m) => ({ name: `b${i}`, from: r.pick(Object.keys(m.branches)) }), run: (s, a) => s.createBranch(a.name, a.from),
+    store: (m, a) => child(m, a.name, m.branches[a.from].states, m.branches[a.from].head) },
+  forkSome: { weight: 1, needs: 'createBranchWithStates', checkpoint: true, args: (r, i, m) => ({ name: `s${i}`, from: r.pick(Object.keys(m.branches)) }),
+    run: (s, a) => s.createBranchWithStates(a.name, a.from, { stateIds: ['log'] }),
+    store: (m, a) => { const { states, head } = m.branches[a.from]; return child(m, a.name, states.log ? { log: states.log } : {}, head); } },
+  forkAt: { weight: 2, checkpoint: true, args: (r, i, m) => { const from = r.pick(Object.keys(m.branches)); const at = r.pick(m.branches[from].history); return { name: `p${i}`, from, at: at.head, states: at.states }; },
+    run: (s, a) => s.createBranchAt(a.name, a.from, a.at), store: (m, a) => child(m, a.name, a.states, a.at) },
+  forkEmpty: { weight: 1, checkpoint: true, args: (r, i, m) => ({ name: `e${i}`, from: r.pick(Object.keys(m.branches)) }), run: (s, a) => s.createEmptyBranch(a.name, a.from),
+    store: (m, a) => child(m, a.name, {}, m.branches[a.from].head) },
+  switch: { weight: 3, checkpoint: true, args: (r, i, m) => ({ name: r.pick(Object.keys(m.branches)) }), run: (s, a) => s.switchBranch(a.name),
+    store: (m, a) => ({ ...m, current: a.name }) },
+  drop: { weight: 2, checkpoint: true, args: (r, i, m) => { const names = Object.keys(m.branches).filter(name => name !== 'main' && name !== m.current); return names.length ? { name: r.pick(names) } : null; },
+    run: (s, a) => s.deleteBranch(a.name), store: (m, a) => { const { [a.name]: _, ...branches } = m.branches; return { ...m, branches }; } },
+};
+
+export const kinds = JsStore => Object.keys(OPS).filter(kind => !OPS[kind].needs || OPS[kind].needs in JsStore.prototype);
+export const views = JsStore => 'view' in JsStore.prototype;
+
+const FIRST = Object.entries(SLOTS);
+
+/** The operation `i` of a run: a function of the seed, the number and the model alone. */
+export function choose(config, i, m) {
+  if (i < FIRST.length) return { kind: 'register', checkpoint: true, on: m.current, args: { id: FIRST[i][0], ...FIRST[i][1] } };
+  const r = rng(config.seed, i);
+  const on = config.views && r.int(4) === 0 ? r.pick(Object.keys(m.branches)) : m.current;
+  const deck = config.kinds.flatMap(kind => Array(OPS[kind].weight).fill(kind));
+  for (;;) {
+    const kind = r.pick(deck);
+    const args = OPS[kind].args(r, i, m, m.branches[on]);
+    if (args) return { kind, checkpoint: OPS[kind].checkpoint === true, on, args };
+  }
+}
+
+/** Run it on a store and give back what the model needs from the result. */
+export function run(store, m, op) {
+  const at = op.on === m.current ? store : store.view(op.on);
+  const result = OPS[op.kind].run(at, op.args);
+  const record = result?.record ?? result;
+  const head = OPS[op.kind].branch ? at.currentSequence() : undefined;
+  return { id: record?.id, seq: record?.sequence, hash: result?.hash, head };
+}
+
+export function apply(m, op, result) {
+  const { store, branch } = OPS[op.kind];
+  if (store) return store(m, op.args, result);
+  const before = m.branches[op.on];
+  const after = branch(before, op.args, result);
+  const head = result.head ?? before.head;
+  const history = [...before.history, { head, states: after.states }].slice(-60);
+  return { ...m, branches: { ...m.branches, [op.on]: { ...after, head, history } } };
+}
+
+/** What a store that matches the model shows, as one string per part. */
+export function expected(m, masked) {
+  const mask = value => value?.n === masked && 'id' in value ? { ...value, id: '?', seq: '?' } : value;
+  const branches = Object.fromEntries(Object.entries(m.branches).map(([name, b]) => {
+    const slots = Object.fromEntries(Object.keys(SLOTS).map(slot => [slot,
+      slot === 'files' ? b.states.files ?? {} : Array.isArray(b.states[slot]) ? b.states[slot].map(mask) : b.states[slot] ?? null]));
+    return [name, { slots, lens: [b.states.log?.length ?? null, b.states.ids?.length ?? null], records: b.records.map(mask),
+      index: Object.fromEntries([0, 1, 2, 3, 4].map(k => [`k${k}`, (b.states.log ?? []).flatMap((one, at) => one.k === `k${k}` ? [at] : [])])) }];
+  }));
+  return { current: m.current, strategies: m.strategies, branches };
+}
+
+/** What a store shows. It reads every branch, list, tree, record and count through the public API. */
+export function observed(store, config, masked) {
+  let found = null;
+  const mask = value => {
+    if (value?.n !== masked || !('id' in value)) return value;
+    found = { id: value.id, seq: value.seq };
+    return { ...value, id: '?', seq: '?' };
+  };
+  const current = store.currentBranch().name;
+  const branches = {};
+  for (const { name } of store.listBranches()) {
+    if (!config.views) store.switchBranch(name);
+    const at = config.views ? store.view(name) : store;
+    const get = slot => at.getStateJson(slot) ?? null;
+    const slots = { log: get('log'), ids: get('ids')?.map(mask) ?? null, cfg: get('cfg'),
+      files: Object.fromEntries((at.getStateLen('files') === null ? [] : at.treeList('files')).map(({ path: file, ...rest }) => [file, rest])) };
+    const records = at.query({ types: ['journal'], limit: 5000 }).map(one => {
+      const body = JSON.parse(one.payload.toString());
+      return mask({ n: body.n, id: one.id, seq: one.sequence, sum: hash(canonical(body)) });
+    });
+    const index = {};
+    if (config.kinds.includes('index') && slots.log) at.registerStateFieldIndex(INDEXED.slot, INDEXED.field, 'string');
+    for (let k = 0; k < 5; k++) {
+      index[`k${k}`] = config.kinds.includes('index') && slots.log
+        ? at.queryStateIndexEq(INDEXED.slot, INDEXED.field, `k${k}`, {}).toSorted((a, b) => a - b)
+        : (slots.log ?? []).flatMap((one, i) => one.k === `k${k}` ? [i] : []);
+    }
+    branches[name] = { slots, lens: [at.getStateLen('log') ?? null, at.getStateLen('ids') ?? null], records, index };
+  }
+  if (!config.views) store.switchBranch(current);
+  const strategies = Object.fromEntries(store.listStates().filter(({ strategy }) => strategy !== 'unknown').map(({ id, strategy }) => [id, strategy]));
+  return { shows: { current, strategies, branches }, heads: Object.fromEntries(store.listBranches().map(({ name, head }) => [name, head])), found };
+}
+
+/** The first difference between two values, as a path and both sides, or null. */
+export function difference(want, got, at = '') {
+  if (canonical(want) === canonical(got)) return null;
+  if (want && got && typeof want === 'object' && typeof got === 'object' && Array.isArray(want) === Array.isArray(got)) {
+    if (Array.isArray(want) && want.length !== got.length) return `${at}: ${want.length} items expected, ${got.length} found`;
+    for (const key of new Set([...Object.keys(want), ...Object.keys(got)])) {
+      const inner = difference(want[key], got[key], `${at}/${key}`);
+      if (inner) return inner;
+    }
+  }
+  const short = value => (canonical(value) ?? 'nothing').slice(0, 80);
+  return `${at}: expected ${short(want)}, found ${short(got)}`;
+}
