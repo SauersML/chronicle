@@ -39,6 +39,7 @@ function dieBefore(at, countFile) {
   process.on('exit', () => writeFileSync(countFile, String(made)));
 }
 
+const HOST = process.argv.includes('--host');
 console.error = console.warn = () => {};
 if (process.argv[3] === '--child') {
   const { path, mode, rows, at, during, count } = JSON.parse(process.argv[4]);
@@ -92,6 +93,8 @@ function faults(cm, gone) {
 async function look(path, gone, { settle = false, lets = true } = {}) {
   const cm = await open(path);
   try {
+    // removeMessage's doc leaves a removal that was cut short to this call, which a host makes.
+    if (HOST && cm.windowMode() === 'presented') cm.retractAbsentRows();
     if (settle) await drain(cm);
     const has = new Set((cm.windowMode() === 'presented' ? cm.getPresentedMessages() : cm.getAllMessages()).map(one => one.id));
     const removed = gone.filter(id => !has.has(id));

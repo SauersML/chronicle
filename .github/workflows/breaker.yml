@@ -79,4 +79,4 @@ jobs:
         with: { repository: anima-research/context-manager, ref: '${{ matrix.target.cm }}', path: cm, persist-credentials: false }
       - name: Break context-manager
         if: matrix.target.cm
-        run: cd cm && git log -1 --format='%H %s' && npm ci && npm run build && cd .. && node harness/tests/crash/cm-removal.mjs cm
+        run: cd cm && git log -1 --format='%H %s' && npm ci && npm run build && cd .. && node harness/tests/crash/cm-removal.mjs cm ${{ matrix.target.host && '--host' || '' }}

@@ -1,9 +1,5 @@
 [
-  {"name": "#100", "ref": "0237a354d12015109cc35e4c3ab349d1eb0dfbda", "only": "kill", "seeds": "1-4", "ops": 300, "heavy": 80000, "filler": 65400},
-  {"name": "#100", "ref": "0237a354d12015109cc35e4c3ab349d1eb0dfbda", "only": "power", "seeds": "1-1", "ops": 150, "heavy": 80000, "filler": 65400},
-  {"name": "#100", "ref": "0237a354d12015109cc35e4c3ab349d1eb0dfbda", "only": "boundary", "seeds": "1-1", "ops": 150, "heavy": 80000, "filler": 65400},
-  {"name": "#100", "ref": "0237a354d12015109cc35e4c3ab349d1eb0dfbda", "only": "full", "seeds": "1-6", "ops": 200, "heavy": 80000, "filler": 65400},
-  {"name": "#100", "ref": "0237a354d12015109cc35e4c3ab349d1eb0dfbda", "only": "cut,flip,stale", "seeds": "1-1", "ops": 150, "heavy": 80000, "filler": 65400},
-  {"name": "#100", "ref": "0237a354d12015109cc35e4c3ab349d1eb0dfbda", "only": "versions", "seeds": "1-2", "ops": 150, "heavy": 80000, "filler": 65400},
-  {"name": "#100", "ref": "0237a354d12015109cc35e4c3ab349d1eb0dfbda", "only": "create", "seeds": "1-1", "ops": 50}
+  {"name": "main", "npm": "0.8.1", "only": "power", "seeds": "1-6", "ops": 200},
+  {"name": "context-manager main, host repair", "cm": "main", "host": true},
+  {"name": "context-manager #532, host repair", "cm": "35eeb0f6715334487559fad9516cbbd3fe308d15", "host": true}
 ]

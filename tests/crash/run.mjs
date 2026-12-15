@@ -237,10 +237,13 @@ const SCENARIOS = {
         const about = { seed, call: n, after: name, from: floor, to: begun };
         const result = opened(NEW, image, store => {
           const { shows } = observed(store, config);
-          const at = shown.indexOf(hash(canonical(shows)));
+          // Two moments can look the same (a switch and a switch back), so the allowed ones are tried first.
+          const seen = hash(canonical(shows));
+          const allowed = shown.findIndex((one, i) => i >= floor && i <= begun && one === seen);
+          const at = allowed === -1 ? shown.indexOf(seen) : allowed;
           const near = models[floor];
           if (at === -1) return { wrong: `matches no moment of the run; against the last sync: ${difference(expected(near), shows)}` };
-          if (at < floor && shown[at] !== shown[floor]) return { wrong: `went back to operation ${at}` };
+          if (allowed === -1) return { wrong: `shows operation ${at}` };
           const blobs = lostBlobs(store, near);
           const filler = fillerFaults(store, config);
           return blobs ? { wrong: `${blobs} synced blobs are missing` } : filler ? { wrong: filler } : {};
