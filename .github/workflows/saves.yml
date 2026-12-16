@@ -2,7 +2,25 @@ name: do unchanged saves pile up
 on: { push: { branches: ['tmp/save-piles'] } }
 permissions: { contents: read, actions: read }
 jobs:
+  check: # the same script on Linux first, so a mistake shows before the long wait for a Mac
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.4 }
+      - uses: actions/download-artifact@v4
+        with: { name: bindings-x86_64-unknown-linux-gnu, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
+      - run: |
+          bun add @animalabs/chronicle@0.6.0
+          P=node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node; cp $P plain.node; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
+          export SECS=20; bun saves.mjs build $RUNNER_TEMP/a
+          for b in plain with99; do
+            if [ $b = plain ]; then cp plain.node $P; else cp "$NEW" $P; fi
+            for m in no-sync unchanged one-append; do rm -rf $RUNNER_TEMP/c; cp -R $RUNNER_TEMP/a $RUNNER_TEMP/c; BUILD="linux $b" bun saves.mjs $m $RUNNER_TEMP/c; done
+          done
   saves:
+    needs: check
     strategy: { fail-fast: false, matrix: { machine: [1, 2, 3] } }
     runs-on: macos-latest
     timeout-minutes: 30
