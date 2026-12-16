@@ -58,7 +58,7 @@ export async function turn({ m, s }, tag, n, hooks = {}) {
   const text = await compile(m);
   hooks.compiled?.(text);
   const id = `${tag}-${n}-${process.pid}-${k++}`;
-  s.beginKvUnifiedSubmission({ submissionId: id, requestHash: `wire-${id}`, layoutHash: 'layout1' });
+  s.beginKvUnifiedSubmission({ submissionId: id, requestHash: `wire-${id}`, layoutHash: sha(text) });
   s.reportKvUnifiedAccepted({ submissionId: id, acceptedAt: Date.now(), wireReceipt: { requestHash: `wire-${id}`,
     markers: s.kvUnifiedPendingMarkerUnitIndices.map((_, ordinal) => ({ ordinal, prefixHash: `p-${ordinal}`, estimatedOffset: ordinal + 1 })) } });
   m.addMessage('Claude', say(tag + 'r', n));

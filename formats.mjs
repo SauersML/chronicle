@@ -10,7 +10,9 @@ for (const w of builds) {
   for (let n = 0; n < 70; n++) {
     await turn(a, 'f', n);
     // the same prompt sent again, nothing new said
-    if (n % 2) { await compile(a.m); const id = `again${n}`; a.s.beginKvUnifiedSubmission({ submissionId: id, requestHash: id, layoutHash: 'layout1' }); a.s.reportKvUnifiedAccepted({ submissionId: id, acceptedAt: Date.now(), wireReceipt: { requestHash: id, markers: a.s.kvUnifiedPendingMarkerUnitIndices.map((_, o) => ({ ordinal: o, prefixHash: `p-${o}`, estimatedOffset: o + 1 })) } }); }
+    if (n % 2) { const lay = sha(await compile(a.m)), id = `again${n}`; a.s.beginKvUnifiedSubmission({ submissionId: id, requestHash: id, layoutHash: lay });
+      a.s.reportKvUnifiedAccepted({ submissionId: id, acceptedAt: Date.now(), wireReceipt: { requestHash: id, markers: a.s.kvUnifiedPendingMarkerUnitIndices.map((_, o) => ({ ordinal: o, prefixHash: `p-${o}`, estimatedOffset: o + 1 })) } });
+      await compile(a.m); a.s.beginKvUnifiedSubmission({ submissionId: id + 'b', requestHash: id + 'b', layoutHash: lay }); a.s.reportKvUnifiedAccepted({ submissionId: id + 'b', acceptedAt: Date.now(), wireReceipt: { requestHash: id, markers: a.s.kvUnifiedPendingMarkerUnitIndices.map((_, o) => ({ ordinal: o, prefixHash: `p-${o}`, estimatedOffset: o + 1 })) } }); }
   }
   a.m.close(); store.close();
   const rc = log.filter((x) => x[0] === 'receipt');
