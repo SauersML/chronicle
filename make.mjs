@@ -18,7 +18,7 @@ let was = ino(), saves = 0, last = null, n = N
 const step = (i) => {
   const k = i % 10
   if (k < 5) st.appendToStateJson('messages', item(n++))
-  else if (k === 5) st.editStateItem('messages', 40 * i, buf({ ...item(40 * i), edited: i }))
+  else if (k === 5) st.editStateItem('messages', 16 * i, buf({ ...item(16 * i), edited: i }))
   else if (k === 6) { st.redactStateItems('messages', 7 * i, 7 * i + 1) }
   else if (k === 7) st.setStateJson('small', { i, text: 'x'.repeat(i) })
   else if (k === 8) st.setStateJson('summaries', Array.from({ length: 200 + i }, (_, j) => ({ i: j, text: 'summary ' + j + (j % 9 ? '' : ' again ' + i) })))
