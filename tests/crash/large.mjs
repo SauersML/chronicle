@@ -15,6 +15,8 @@ const { values: options } = parseArgs({ options: { build: { type: 'string' }, pl
   gib: { type: 'string', default: '6' }, size: { type: 'string', default: '1200' }, rounds: { type: 'string', default: 'gap,index,between,after,early,ops' }, times: { type: 'string', default: '1' }, chain: { type: 'boolean', default: false } } });
 const [BUILD, PLAIN] = [options.build, options.plain].map(path => realpathSync(path));
 const here = name => fileURLToPath(new URL(name, import.meta.url));
+// An empty --dir would mean the current folder, and what is below gets deleted.
+if (!options.dir) throw new Error('--dir must name the folder for the stores');
 const dir = join(realpathSync(options.dir), 'large');
 rmSync(dir, { recursive: true, force: true });
 mkdirSync(dir);

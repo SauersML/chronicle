@@ -190,6 +190,31 @@ function everything(path) {
 /** The writes in the order they were made, with repeats counted. */
 const inOrder = order => order.reduce((all, one) => { const last = all.at(-1); if (last?.[0] === one) last[1]++; else all.push([one, 1]); return all; }, []).map(([one, n]) => (n > 1 ? `${one} x${n}` : one)).join(', ');
 
+// chronicle's index port saves records.idx only for a log over 1 MiB, and the stores here are smaller. --index fills them
+// up before they are closed, so that every later start goes by a saved index and reads only what came after it.
+const INDEX = process.argv.includes('--index');
+const fill = cm => { if (INDEX) for (let i = 0; i < 400; i++) cm.getStore().appendJson('zz-filler', { name: `zz-filler-${i}.`, pad: 'z'.repeat(4000) }); };
+/** Proof that a start goes by the index: it doesn't notice a damaged early record, at which a start that reads the whole log refuses. */
+function goesByIndex(path, label) {
+  if (!INDEX) return;
+  const size = existsSync(join(path, 'records.idx')) ? statSync(join(path, 'records.idx')).size : 0;
+  const copy = join(base, 'damaged');
+  const opens = change => {
+    rmSync(copy, { recursive: true, force: true });
+    cpSync(path, copy, { recursive: true });
+    const log = readFileSync(join(copy, 'records.log'));
+    const at = log.indexOf('zz-filler-0.');
+    if (at === -1) throw new Error('premise: the filler is in the log');
+    log[at + 3] ^= 1;
+    writeFileSync(join(copy, 'records.log'), log);
+    change();
+    try { JsStore.open({ path: copy }).close(); return true; } catch { return false; }
+  };
+  const [withIt, without] = [opens(() => {}), opens(() => rmSync(join(copy, 'records.idx'), { force: true }))];
+  if (size && withIt && !without) note(`${label}: a start goes by the saved records.idx`, '');
+  else note('BAD premise: a start does not go by a saved records.idx', `${label}: ${size} bytes, the damaged log ${withIt ? 'opens' : 'refuses'} with it and ${without ? 'opens' : 'refuses'} without`);
+}
+
 /** How many summaries a merged one is made of without naming it as their parent. */
 const unmarked = ({ summaries }) => { const parent = new Map(summaries.map(([id, , , up]) => [id, up])); return summaries.filter(([, level]) => level > 1).flatMap(([id, , from]) => from.filter(one => parent.get(one) !== id)).length; };
 
@@ -209,7 +234,9 @@ async function merges() {
   const cm = await open(start);
   cm.presentRows([]);
   for (let i = 0; i < 60; i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ${'word '.repeat(60)}`)])]);
+  fill(cm);
   cm.close();
+  goesByIndex(start, 'merges');
   const fresh = () => { const copy = join(base, 'folding'); rmSync(copy, { recursive: true, force: true }); cpSync(start, copy, { recursive: true }); return copy; };
   const path = fresh();
   const { made, order } = child(path, { mode: 'presented, retractRows', rows: [], at: -1, during: 'folding' });
@@ -337,7 +364,9 @@ async function steps() {
   if (!waits()) throw new Error('premise: a merge waits in the queue');
   const summaries = list(cm, 'summaries');
   const queued = list(cm, 'mergeQueue')[0].sourceIds;
+  fill(cm);
   cm.close();
+  goesByIndex(folded, 'steps');
   const up = one => one.parentId ?? one.mergedInto;
   const row = id => { const one = summaries.find(({ id: other }) => other === id); return one.level === 1 ? one.sourceIds[0] : row(one.sourceIds[0]); };
   const low = summaries.filter(one => one.level === 1);
@@ -532,7 +561,9 @@ else for (const [mode, { presented, lets = false, single = false, count = 60 }] 
   note(`${mode}: ${count} rows folded, memories ${mark(memories(cm))}`, '');
   const under = list(cm, 'summaries').find(one => one.level === 1 && one.sourceIds.includes(ids[4]));
   const deep = under && (under.parentId ?? under.mergedInto);
+  fill(cm);
   cm.close();
+  goesByIndex(folded, mode);
   if (!deep) throw new Error(`premise: row 4 is under a merged summary (${mode})`);
 
   if (mode === 'presented, retractRows') try {
