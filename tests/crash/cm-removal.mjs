@@ -87,9 +87,11 @@ if (process.argv[3] === '--child') {
   if (during === 'two writers') await twoWriters(path, rows, at, count);
   let made;
   let release = () => {};
-  if (during === 'repair') { made = dieBefore(at, count); if (watch) watchLog(path, watch, () => made() === at); if (early) release = holdSummaries(); }
+  // From before the open on: a call that throws, as registering a known state does, saves nothing.
+  if (watch) watchLog(path, watch, () => made?.() === at);
+  if (during === 'repair') { made = dieBefore(at, count); if (early) release = holdSummaries(); }
   const cm = await open(path);
-  if (during === 'removal') { made = dieBefore(at, count); if (watch) watchLog(path, watch, () => made() === at); if (early) release = holdSummaries(); MODES[mode].out(cm, rows); }
+  if (during === 'removal') { made = dieBefore(at, count); if (early) release = holdSummaries(); MODES[mode].out(cm, rows); }
   release();
   // The last kill comes after every write, before the close.
   if (toTheEnd && during !== 'folding' && at === made()) process.kill(process.pid, 'SIGKILL');
@@ -462,11 +464,11 @@ async function steps() {
     const loose = wrote.slice(last + 1);
     const [low, high] = [wrote[last]?.size, statSync(log(end)).size];
     if (last === -1 || high !== wrote.at(-1).size || loose.filter(one => LISTS.test(one.name)).length !== lists.length) {
-      note('BAD the cuts would not reach every write to the lists', `${label}: ${loose.length} writes after the last sync, ${lists.length} to the lists`);
+      note('BAD the cuts would not reach every write to the lists', `${label}: ${loose.length} writes after the last sync (${last}), ${lists.length} to the lists; the log ends at ${high}, after the last write at ${wrote.at(-1)?.size}`);
       continue;
     }
     const even = cutsOnly ? 200 : 40;
-    const sizes = [...new Set([...Array.from({ length: even + 1 }, (_, i) => Math.floor(low + (high - low) * i / even)), ...loose.flatMap(one => [one.size - 1, one.size])])].sort((a, b) => a - b);
+    const sizes = [...new Set([...Array.from({ length: even + 1 }, (_, i) => Math.floor(low + (high - low) * i / even)), ...loose.flatMap(one => [one.size - 1, one.size])])].filter(size => size >= low).sort((a, b) => a - b);
     let half = 0;
     for (const size of sizes) {
       const cut = copyOf(end, 'cut');
