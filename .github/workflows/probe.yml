@@ -14,21 +14,11 @@ jobs:
       - name: builds
         run: |
           git clone -q https://github.com/anima-research/context-manager.git src && cd src
-          git fetch -q origin 82d88a3cc8d9129d891bbcc272a29e71b1871745 d3cc4c3 9eab97871d64b150a2317a7df6c6786a232d8095 || git fetch -q origin 82d88a3cc8d9129d891bbcc272a29e71b1871745 refs/pull/511/head
-          mkdir -p ../b
+          git fetch -q origin refs/pull/511/head && mkdir -p ../b
           git worktree add -q --detach ../b/inst v0.25.1
-          (cd ../b/inst && git cherry-pick -n 82d88a3cc8d9129d891bbcc272a29e71b1871745 && git diff --cached --stat | tail -1)
-          git worktree add -q --detach ../b/r1 d3cc4c3
-          git worktree add -q --detach ../b/head 9eab97871d64b150a2317a7df6c6786a232d8095
+          (cd ../b/inst && git diff d3cc4c357~1 d3cc4c357 -- src | git apply --3way && git diff HEAD --stat && echo "RESULT inst is v0.25.1 plus the source diff of d3cc4c357, src tree $(git add -A src && git write-tree --prefix=src/)")
+          git worktree add -q --detach ../b/head ec6add36138233b575ee43b00a7b006f49a01431
           git worktree add -q --detach ../b/main 72f5d9ff66aae1577adda15aeb821b7ae22458b5
-          for b in head main; do (cd ../b/$b && npm ci --no-audit --no-fund >/dev/null 2>&1 && test -f dist/src/index.js && echo "RESULT build $b cm $(node -p 'require("./package.json").version') chronicle $(node -p 'require("@animalabs/chronicle/package.json").version')"); done
-          git clone -q https://github.com/anima-research/agent-framework.git ../af-src
-          for b in head main; do
-            git -C ../af-src worktree add -q --detach ../b/af-$b da58b431
-            (cd ../b/af-$b && { npm install --no-audit --no-fund && npm run build; } >../af-$b.log 2>&1 && mv node_modules/@animalabs/context-manager/dist ../dist-before-$b && cp -r ../$b/dist node_modules/@animalabs/context-manager/dist && test -f dist/src/index.js && echo "RESULT build af-$b framework $(node -p 'require("./package.json").version') with context-manager $(node -p 'require("./node_modules/@animalabs/context-manager/package.json").version') from $b") || { echo "RESULT PHASE-FAILED af-$b"; tail -20 ../b/af-$b.log; }
-          done
+          for b in inst head main; do (cd ../b/$b && npm ci --no-audit --no-fund >/dev/null 2>&1 && test -f dist/src/index.js && echo "RESULT build $b cm $(node -p 'require("./package.json").version') chronicle $(node -p 'require("@animalabs/chronicle/package.json").version')"); done
       - name: probe
         run: bash probe/run.sh
-      - name: the tests against broken copies
-        if: ${{ !cancelled() }}
-        run: cd b/head && python3 ../../probe/mutate.py
