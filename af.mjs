@@ -1,13 +1,12 @@
 // af.mjs <framework build> <dir> <write|open> <label>: an operator rollback through agent-framework itself.
-import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { ROOT, strategy, membrane, turn, out, RECEIPT, sha } from './lib.mjs';
+import { ROOT, strategy, membrane, turn, out, RECEIPT } from './lib.mjs';
 const [build, dir, what, label] = process.argv.slice(2);
-const at = `${ROOT}/b/${build}`, req = createRequire(`${at}/package.json`);
+const at = `${ROOT}/b/${build}`;
 const { AgentFramework } = await import(pathToFileURL(`${at}/dist/src/index.js`));
 const { MockMembrane } = await import(pathToFileURL(`${at}/dist/test/helpers/mock-membrane.js`));
-const cmLib = await import(pathToFileURL(req.resolve('@animalabs/context-manager')));
+const cmLib = await import(pathToFileURL(`${at}/node_modules/@animalabs/context-manager/dist/src/index.js`));
 const mm = new MockMembrane().asMembrane(); mm.complete = membrane().complete;
 const s = strategy(cmLib);
 let fw;
