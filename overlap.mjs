@@ -4,7 +4,7 @@
 //   overlap.mjs carry <from> <to>      half a session with one build, stopped as it stands, the rest with the other
 import { load, heard, out } from './lib.mjs';
 const [what, first, second] = process.argv.slice(2);
-const seedsFor = (lag) => lag === 2 || lag === 'varied' ? 20 : 12, LAGS = [0, 1, 2, 3, 'varied'], ROUNDS = 90, T = process.env.RUNNER_TEMP;
+const seedsFor = (lag) => lag === 2 || lag === 'varied' ? 20 : 12, LAGS = [2, 'varied'], ROUNDS = 90, T = process.env.RUNNER_TEMP;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // The host's settings for a subagent.
 const settings = { headWindowTokens: 2000, recentWindowTokens: 80000, compressionModel: 'stub', autoTickOnNewMessage: true, maxMessageTokens: 10000, summaryParticipant: 'scout' };
@@ -38,13 +38,20 @@ function filling(a) {
   for (const x of a.s.summaries) if (!x.mergedInto) t.summaries += x.tokens;
   return t;
 }
-let fillings = [];
+let fillings = [], missingTurns = 0, missingMost = 0;
 const averages = () => fillings.length ? { failedTurns: fillings.length, ...Object.fromEntries(Object.keys(fillings[0]).map((k) => [k, `${Math.round(fillings.reduce((n, f) => n + f[k], 0) / fillings.length)} (at most ${Math.max(...fillings.map((f) => f[k]))})`])) } : undefined;
 /** One round as a subagent makes it. Shapes: how a round's results are stored, and whether a message comes in between. */
 async function round(a, shape, rnd, n, { most = 5000, budget, failed } = {}) {
   const add = async (who, content) => { a.m.addMessage(who, content); await sleep(1); a.z.step(); await sleep(1); };
   // The request this round answers. A subagent sets no budget, so it gets the default: 100,000 tokens, 4,000 kept for the answer.
-  try { await a.m.compile(budget); } catch (e) { turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1; try { fillings.push(filling(a)); } catch (x) { out('no breakdown', x.message.slice(0, 120)); } failed?.(e); }
+  let sent;
+  try { sent = JSON.stringify((await a.m.compile(budget)).messages); } catch (e) { turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1; try { fillings.push(filling(a)); } catch (x) { out('no breakdown', x.message.slice(0, 120)); } failed?.(e); }
+  // Results that are neither in the request just built nor under a summary (the author's count).
+  if (sent) {
+    const covered = new Set(a.s.summaries.flatMap((x) => x.level === 1 ? x.sourceIds : []));
+    const lost = a.m.getAllMessages().filter((x) => !covered.has(x.id) && x.content.some((b) => b.type === 'tool_result' && !sent.includes(b.content.match(/^<\w+>/)[0]))).length;
+    if (lost) { missingTurns++; missingMost = Math.max(missingMost, lost); }
+  }
   const count = shape === 'one call' ? 1 : 1 + Math.floor(rnd() * 3);
   const calls = Array.from({ length: count }, (_, i) => ({ type: 'tool_use', id: `t${n}_${i}`, name: TOOLS[rnd() < 0.85 ? Math.floor(rnd() * 2) : 2 + Math.floor(rnd() * 2)].name, input: { q: `<c${n}_${i}>` } }));
   await add('scout', [{ type: 'text', text: words(`a${n}`, 50 + rnd() * 600) }, ...calls]);
@@ -78,7 +85,7 @@ async function look(a) {
 const refusals = (from) => heard.slice(from).filter((l) => l.includes('OVERLAP GUARD')).map((l) => l.match(/(\d+\/\d+) of its/)?.[1] ?? '?');
 
 async function sessions(label, shape, lag, run) {
-  const sum = {}, ratios = {}, firsts = {}, missed = {}; let withRefusals = 0, left = 0, lines = 0, evicting = 0, evictingUnrefused = 0; const failed = []; turnsRefused = {}; fillings = [];
+  const sum = {}, ratios = {}, firsts = {}, missed = {}; let withRefusals = 0, left = 0, lines = 0, evicting = 0, evictingUnrefused = 0; const failed = []; turnsRefused = {}; fillings = []; missingTurns = 0; missingMost = 0;
   for (let seed = 1; seed <= seedsFor(lag); seed++) {
     const from = heard.length;
     try {
@@ -95,7 +102,7 @@ async function sessions(label, shape, lag, run) {
     } catch (e) { failed.push(`${seed} at line ${e.stack?.match(/overlap\.mjs:(\d+)/)?.[1]}: ${e.message.slice(0, 60)}`); }
   }
   const top = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([r, n]) => `${r} x${n}`).join(', ');
-  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: seedsFor(lag), withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), missing: top(missed), whenATurnFails: averages(), ...(failed.length ? { failed } : {}) });
+  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: seedsFor(lag), withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), missing: top(missed), turns: seedsFor(lag) * ROUNDS, turnsMissingAResult: missingTurns, atMost: missingMost, whenATurnFails: averages(), ...(failed.length ? { failed } : {}) });
 }
 let serial = 0;
 const SHAPES = ['one call', 'results together', 'results apart', 'a message in between'];
@@ -113,7 +120,7 @@ if (what === 'run') {
   for (const [name, budget] of [['100,000', undefined], ['150,000', { maxTokens: 150000, reserveForResponse: 4000 }]])
     for (const shape of ['one call', 'results together']) for (const most of [1000, 2500, 5000, 9000]) {
       const rounds = Math.ceil(300000 / (400 + (shape === 'one call' ? 1 : 2) * (200 + most / 2)));
-      let turns = 0, bad = 0, sessionsHit = 0, example; turnsRefused = {}; fillings = []; const from = heard.length, earliest = [];
+      let turns = 0, bad = 0, sessionsHit = 0, example; turnsRefused = {}; fillings = []; missingTurns = 0; missingMost = 0; const from = heard.length, earliest = [];
       for (let seed = 1; seed <= 8; seed++) {
         const a = await open(L, `${T}/sz-${first}-${serial++}`, 'varied'), rnd = random(seed); let hit = 0, n = 0;
         a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
@@ -122,7 +129,7 @@ if (what === 'run') {
         if (hit) sessionsHit++;
         a.m.close();
       }
-      out(`sizes ${first} | budget ${name} | ${shape} | results up to ${200 + most} tokens`, { sessions: 8, sessionsHit, turns, failedTurns: bad, kinds: turnsRefused, firstFailedRound: Math.min(...earliest), ofRounds: rounds, overlapRefusals: refusals(from).length, whenATurnFails: averages(), example });
+      out(`sizes ${first} | budget ${name} | ${shape} | results up to ${200 + most} tokens`, { sessions: 8, sessionsHit, turns, failedTurns: bad, kinds: turnsRefused, firstFailedRound: Math.min(...earliest), ofRounds: rounds, overlapRefusals: refusals(from).length, turnsMissingAResult: missingTurns, atMost: missingMost, whenATurnFails: averages(), example });
     }
 } else {
   const [A, B] = [await load(first), await load(second)];
