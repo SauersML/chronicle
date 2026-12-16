@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [{"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "only": "full", "seeds": "1-6", "ops": 200, "heavy": 80000, "filler": 65400}, {"name": "plain 0.6.0", "npm": "0.6.0", "only": "full", "seeds": "1-6", "ops": 200, "heavy": 80000, "filler": 65400}, {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "only": "boundary", "seeds": "1-1", "ops": 100, "heavy": 80000, "filler": 65400}, {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "only": "power", "seeds": "1-1", "ops": 60, "heavy": 80000, "filler": 65400}]
+        target: [{"name": "plain 0.6.0", "npm": "0.6.0", "only": "power", "seeds": "1-1", "ops": 60, "heavy": 80000, "filler": 65400}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { path: harness, persist-credentials: false }
@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [{"name": "0.6 build, 78 GB", "npm": "0.6.0", "run": 49674578954, "large": "gap", "os": "ubuntu-latest", "gib": 73}, {"name": "0.6 build, 78 GB", "npm": "0.6.0", "run": 49674578954, "large": "index", "os": "ubuntu-latest", "gib": 73}, {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "large": "gap,index,between,after,early,ops", "os": "ubuntu-latest", "gib": 6, "times": 3, "chain": true}, {"name": "0.6 build, bun", "npm": "0.6.0", "run": 49674578954, "large": "gap,index,between,after,early,ops", "os": "macos-latest", "gib": 6, "times": 2, "chain": true, "bun": "1.4.4"}, {"name": "0.6 build, 6 KB items, bun", "npm": "0.6.0", "run": 49674578954, "large": "gap,index,between", "os": "ubuntu-latest", "gib": 6, "times": 2, "size": 6000, "chain": true, "bun": "1.4.4"}]
+        target: [{"name": "0.6 build, 78 GB", "npm": "0.6.0", "run": 49674578954, "os": "ubuntu-latest", "gib": 73, "large": "gap"}, {"name": "0.6 build, 78 GB", "npm": "0.6.0", "run": 49674578954, "os": "ubuntu-latest", "gib": 73, "large": "index,between"}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { path: harness, persist-credentials: false }

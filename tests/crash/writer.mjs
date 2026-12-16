@@ -27,7 +27,11 @@ const store = config.create ? JsStore.create({ path: config.store }) : JsStore.o
 // sessions: the second adds `tail` records, so few that a build that indexes the log in parts leaves them for the run.
 if (config.large && config.create) {
   const pad = 'x'.repeat(config.pad);
-  for (let f = 0; f < config.filler; f++) store.appendJson('filler', { f, pad });
+  for (let f = 0; f < config.filler; f++) {
+    store.appendJson('filler', { f, pad });
+    // Node frees the record that each call returns only between turns of its event loop.
+    if (f % 500 === 0) await new Promise(setImmediate);
+  }
   store.registerState({ id: 'heavy', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
   store.setStateJson('heavy', Array.from({ length: config.heavy }, (_, n) => ({ n: -1, at: n * 7919 % config.heavy, s: wide(n) })));
   store.registerStateFieldIndex('heavy', '/at', 'number');
