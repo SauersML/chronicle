@@ -1,0 +1,27 @@
+name: a reader of the 0.6.0 format
+on: { push: { branches: ['tmp/log-reader'] } }
+permissions: { contents: read, actions: read }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: anima-research/chronicle, ref: v0.6.0, path: v060 }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.12.0' }
+      - uses: actions/download-artifact@v4
+        with: { name: bindings-x86_64-unknown-linux-gnu, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
+      - run: |
+          pip install -q msgpack
+          mkdir old && (cd old && npm init -y >/dev/null && npm i --no-audit --no-fund @animalabs/chronicle@0.6.0)
+          O=$PWD/old/node_modules/@animalabs/chronicle; cp -R "$O" new
+          cp "$(find with99 -name '*linux-x64*.node' | head -1)" new/chronicle.linux-x64-gnu.node
+          ls "$O" new; sha256sum "$O"/*.node new/*.node
+          bash run.sh "$O/index.js" "$PWD/new/index.js" "$RUNNER_TEMP/out"
+      - if: always()
+        run: tar -C "$RUNNER_TEMP/out" -czf stores.tgz stores new-kill-read-by-old.json new-close-read-by-old.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: made-up-stores, path: stores.tgz, retention-days: 7 }
