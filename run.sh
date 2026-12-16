@@ -10,7 +10,7 @@ for w in inst r1 head; do
   cp -r $T/$w $T/$w-null;  n digest $w $T/$w-null before; K=$P/clear-kvunified-receipts.mjs
   for c in "" "--apply $T/$w-old.json"; do node $K $GITHUB_WORKSPACE/b/$w $T/$w-null $c 2>&1 | sed "s/^/RESULT recipe ($w store${c:+, --apply}): /"; n digest $w $T/$w-null "after${c:+ --apply}"; done
   node $K $GITHUB_WORKSPACE/b/$w $T/$w-null --apply $T/$w-old2.json 2>&1 | sed "s/^/RESULT recipe ($w store, --apply again): /"; node $K $GITHUB_WORKSPACE/b/$w $T/nowhere 2>&1 | grep -m1 Error | sed "s/^/RESULT recipe (no such store): /"
-  cp -r $T/$w $T/$w-held; node $P/hold.mjs $w $T/$w-held 2>/dev/null & while [ ! -e $T/$w-held.held ]; do sleep 0.2; done
+  cp -r $T/$w $T/$w-held; node $P/hold.mjs $w $T/$w-held 2>/dev/null & for i in $(seq 50); do [ -e $T/$w-held.held ] && break; sleep 0.2; done
   node $K $GITHUB_WORKSPACE/b/$w $T/$w-held --apply $T/$w-held.json 2>&1 | grep -E "Error|cleared|to clear" | head -3 | sed "s/^/RESULT recipe ($w store, held open by another process): /"; wait
   n try main $T/$w-null "E. $w store, all four null"; n moves main $T/$w-null "E. $w store, all four null"
   n try main $T/$w-null "F. $w store, all four null, presenting" present; n try main $T/$w-null "F2. the same again"
