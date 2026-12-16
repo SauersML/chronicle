@@ -29,9 +29,11 @@ process.on('exit', () => rmSync(base, { recursive: true, force: true }));
 
 const outcomes = {};
 const examples = {};
+let told = Date.now();
 function outcome(scenario, name, detail) {
   const key = `${scenario}: ${name}`;
   outcomes[key] = (outcomes[key] ?? 0) + 1;
+  if (Date.now() > told + 120_000) { told = Date.now(); console.log(`so far: ${JSON.stringify(outcomes)}`); }
   if (detail && (examples[key] ??= []).length < 5) {
     examples[key].push(detail);
     if (name.includes('BAD')) console.log(`${key} ${JSON.stringify(detail)}`);
