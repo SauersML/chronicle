@@ -48,6 +48,7 @@ if (process.argv[3] === '--child') {
   if (during === 'repair') dieBefore(at, count);
   const cm = await open(path);
   if (during === 'removal') { dieBefore(at, count); MODES[mode].out(cm, rows); }
+  if (during === 'folding') { dieBefore(at, count); await drain(cm); }
   cm.close();
   process.exit(0);
 }
@@ -83,6 +84,11 @@ function faults(cm, gone) {
     const parent = one.parentId ?? one.mergedInto;
     if (parent && !byId.get(parent)?.sourceIds.includes(one.id)) found.push(`${one.id} names parent ${parent}, which doesn't hold it`);
   }
+  const parents = new Map();
+  for (const one of summaries) if (one.level > 1) for (const id of one.sourceIds) {
+    if (parents.has(id)) found.push(`${id} is in both ${parents.get(id)} and ${one.id}`);
+    parents.set(id, one.id);
+  }
   const covered = new Set();
   for (const one of list(cm, 'chunks')) {
     if (one.sourceIds.some(id => gone.includes(id))) found.push(`${one.id} still holds a removed row`);
@@ -104,8 +110,47 @@ async function look(path, gone, { settle = false, lets = true } = {}) {
   } finally { cm.close(); }
 }
 
+/** How many summaries a merged one is made of without naming it as their parent. */
+const unmarked = ({ summaries }) => { const parent = new Map(summaries.map(([id, , , up]) => [id, up])); return summaries.filter(([, level]) => level > 1).flatMap(([id, , from]) => from.filter(one => parent.get(one) !== id)).length; };
+
+// Folding writes a merged summary first and then marks each of its sources, so it is killed before each of its writes too.
+async function merges() {
+  const start = join(base, 'unfolded');
+  const cm = await open(start);
+  cm.presentRows([]);
+  for (let i = 0; i < 60; i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ${'word '.repeat(60)}`)])]);
+  cm.close();
+  const fresh = () => { const copy = join(base, 'folding'); rmSync(copy, { recursive: true, force: true }); cpSync(start, copy, { recursive: true }); return copy; };
+  const path = fresh();
+  const { made } = child(path, { mode: 'presented, retractRows', rows: [], at: -1, during: 'folding' });
+  const whole = await look(path, []);
+  const merged = whole.memories.summaries.filter(([, level]) => level > 1).length;
+  if (!merged) throw new Error('premise: the folding merges');
+  if (whole.faults.length) note('BAD folding that nothing stops leaves faults', String(whole.faults.slice(0, 3)));
+  note(`folding 60 rows: ${made} store writes, ${merged} merged summaries, ${unmarked(whole.memories)} sources without their mark`, '');
+  const step = Math.max(1, made / 250);
+  for (let n = 0; n < made; n += step) for (const again of [null, 0, 2]) {
+    const at = Math.floor(n);
+    const copy = fresh();
+    if (!child(copy, { mode: 'presented, retractRows', rows: [], at, during: 'folding' }).killed) { note('BAD the kill never came', `folding ${at}`); continue; }
+    const left = again === null ? 0 : 1;
+    if (left && !child(copy, { mode: 'presented, retractRows', rows: [], at: again, during: 'repair' }).killed) continue;
+    const where = `folding, killed before write ${at} of ${made}${left ? ` and again before write ${again} of the next open` : ''}`;
+    try {
+      const after = await look(copy, []);
+      if (after.faults.length) note('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
+      if (unmarked(after.memories)) note('after the next open, a source is still without its mark in the store', where);
+      const done = await look(copy, [], { settle: true });
+      if (done.faults.length) note('BAD folding on from there leaves faults', `${where}: ${done.faults.slice(0, 3).join('; ')}`);
+      else if (done.rows !== whole.rows || done.covered !== whole.covered) note('BAD rows are missing', `${where}: ${done.rows} of ${whole.rows} rows, ${done.covered} of ${whole.covered} folded`);
+      else note(same(done.memories, whole.memories) ? 'ok, folded on to the same memories' : 'ok, folded on to other summaries over the same rows', where);
+    } catch (error) { note('BAD the store does not open or fold', `${where}: ${error.message.slice(0, 300)}`); }
+  }
+}
+
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
-for (const [mode, { presented, lets = false, single = false, count = 60 }] of Object.entries(MODES)) {
+if (process.argv.includes('--merges')) await merges();
+else for (const [mode, { presented, lets = false, single = false, count = 60 }] of Object.entries(MODES)) {
   const folded = join(base, mode.replaceAll(/\W+/g, '-'));
   const cm = await open(folded);
   if (presented) cm.presentRows([]);

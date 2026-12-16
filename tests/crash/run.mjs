@@ -148,7 +148,7 @@ const SCENARIOS = {
   // Kill the writer at a random moment, reopen, compare, and go on with the same store until its run is done.
   async kill(seed) {
     const r = rng(`kill/${seed}`, 0);
-    const { dir, config, done } = setup(seed);
+    const { dir, config, done } = setup(seed, { look: 20 });
     for (let round = 0; round < 40; round++) {
       const { signal } = await write(dir, { ...config, create: round === 0 && !HEAVY }, { kill: r.int(1 + r.int(120)) });
       if (!existsSync(join(config.store, 'MANIFEST'))) break;
@@ -156,6 +156,7 @@ const SCENARIOS = {
       if (!checkKilled('kill', config)) break;
       if (signal !== 'SIGKILL') break;
     }
+    for (const one of lines(config).filter(said => said.live)) outcome('kill', 'BAD the open store shows something else', { seed, op: one.i, wrong: one.live });
     // Shows whether this build leaves its state files alone at some syncs, so a pass says which path it passed on.
     const syncs = lines(config).filter(line => line.ok?.state !== undefined);
     const left = syncs.filter((line, i) => i && line.ok.state === syncs[i - 1].ok.state).length;

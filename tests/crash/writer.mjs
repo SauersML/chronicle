@@ -64,6 +64,10 @@ for (; next < config.until; next++) {
     say({ i: next, ok: { ...result, log: size('records.log'), idx: size('records.idx'), ...((op.kind === 'sync' || config.burst) && { state: saved() }) } });
     if (config.dieAfter === next) process.kill(process.pid, 'SIGKILL');
     model = apply(model, op, result);
+    if (config.look && next % config.look === 0) {
+      const wrong = difference(expected(model), observed(store, { ...config, kinds: config.kinds.filter(kind => kind !== 'index') }).shows);
+      if (wrong) say({ i: next, live: `after ${op.kind}, ${wrong}` });
+    }
   } catch (error) {
     if (!config.full) throw error;
     say({ i: next, failed: `${op.kind}: ${error.code ?? ''} ${error.message}`.slice(0, 200) });
