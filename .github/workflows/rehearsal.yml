@@ -1,0 +1,15 @@
+name: rehearse exchanging the native file
+on: { push: { branches: ['tmp/swap-rehearsal'] } }
+permissions: { contents: read, actions: read }
+jobs:
+  rehearse:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.4 }
+      - uses: actions/download-artifact@v4
+        with: { name: bindings-aarch64-apple-darwin, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
+      - run: bun add @animalabs/chronicle@0.6.0
+      - run: python3 -I rehearse.py $(find with99 -name '*darwin-arm64*.node' | head -1)
