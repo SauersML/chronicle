@@ -1,6 +1,8 @@
 // Subagent-shaped sessions under the knowledge strategy: does the overlap guard refuse chunks, and what stays unsummarized?
 //   overlap.mjs run <build>            whole sessions with one build
 //   overlap.mjs sizes <build>          failed turns by tool-result size, results per round and budget
+//   overlap.mjs live <build>           runs that compile as rarely as a live subagent: how many end in a refusal
+//   (run, sizes and carry compile before every round: a refusal there is a moment at which a compile would be refused, not a live turn that fails)
 //   overlap.mjs carry <from> <to>      half a session with one build, stopped as it stands, the rest with the other
 import { load, heard, out } from './lib.mjs';
 const [what, first, second] = process.argv.slice(2);
@@ -41,11 +43,11 @@ function filling(a) {
 let fillings = [], missingTurns = 0, missingMost = 0;
 const averages = () => fillings.length ? { failedTurns: fillings.length, ...Object.fromEntries(Object.keys(fillings[0]).map((k) => [k, `${Math.round(fillings.reduce((n, f) => n + f[k], 0) / fillings.length)} (at most ${Math.max(...fillings.map((f) => f[k]))})`])) } : undefined;
 /** One round as a subagent makes it. Shapes: how a round's results are stored, and whether a message comes in between. */
-async function round(a, shape, rnd, n, { most = 5000, budget, failed } = {}) {
+async function round(a, shape, rnd, n, { most = 5000, budget, failed, ask = true } = {}) {
   const add = async (who, content) => { a.m.addMessage(who, content); await sleep(1); a.z.step(); await sleep(1); };
   // The request this round answers. A subagent sets no budget, so it gets the default: 100,000 tokens, 4,000 kept for the answer.
   let sent;
-  try { sent = JSON.stringify((await a.m.compile(budget)).messages); } catch (e) { turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1; try { fillings.push(filling(a)); } catch (x) { out('no breakdown', x.message.slice(0, 120)); } failed?.(e); }
+  try { if (ask) sent = JSON.stringify((await a.m.compile(budget)).messages); } catch (e) { turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1; try { fillings.push(filling(a)); } catch (x) { out('no breakdown', x.message.slice(0, 120)); } failed?.(e); }
   // Results that are neither in the request just built nor under a summary (the author's count).
   if (sent) {
     const covered = new Set(a.s.summaries.flatMap((x) => x.level === 1 ? x.sourceIds : []));
@@ -121,6 +123,39 @@ if (what === 'run') {
     for (let n = 0; n < ROUNDS * 2; n++) await round(a, shape, rnd, n, { budget: { maxTokens: 300000, reserveForResponse: 16384 } });
     await settle(a); const seen = await look(a); a.m.close(); return seen;
   }, 10, ROUNDS * 2);
+} else if (what === 'live') {
+  // agent-framework compiles when a turn starts. Tool rounds are appended to that request, until the turn's uncached input passes
+  // maxStreamTokens (500,000 for a subagent); then it compiles again. How soon that is depends on what the provider's cache holds:
+  // the request as it was compiled, or nothing. (With membrane's floating marker each round's new part is cached too, and the limit is never reached.)
+  const L = await load(first), LIMIT = 500000, LONGEST = 180, RUNS = 40;
+  for (const [name, budget] of [['100,000', undefined], ['300,000', { maxTokens: 300000, reserveForResponse: 16384 }]])
+    for (const shape of SHAPES) for (const cached of ['the compiled request', 'nothing']) {
+      const refused = [], ended = []; let again = 0; turnsRefused = {}; const from = heard.length;
+      for (let seed = 1; seed <= RUNS; seed++) {
+        const a = await open(L, `${T}/lv-${first}-${serial++}`, 'varied'), rnd = random(seed), chars = (x) => JSON.stringify(x).length / 4;
+        const ask = async () => chars((await a.m.compile(budget)).messages);
+        a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
+        let start = await ask(), seen = a.m.getAllMessages().length, grown = 0, fresh = 0, hit = false;
+        for (let n = 1; n <= LONGEST; n++) {
+          fresh += grown + (cached === 'nothing' ? start : 0);
+          await round(a, shape, rnd, n, { ask: false });
+          const all = a.m.getAllMessages(); for (const x of all.slice(seen)) grown += chars(x.content); seen = all.length;
+          if (fresh <= LIMIT) continue;
+          again++;
+          try { start = await ask(); } catch (e) {
+            turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1;
+            if (!hit) refused.push(n); hit = true;
+            // The framework tries twice more, within 3 seconds. Here every summary under way comes in first, the best a wait can do.
+            await settle(a);
+            try { start = await ask(); } catch { ended.push(n); break; }
+          }
+          grown = 0; fresh = 0;
+        }
+        a.m.close();
+      }
+      const by = (l) => Object.fromEntries([45, 90, LONGEST].map((r) => [`by round ${r}`, l.filter((n) => n <= r).length]));
+      out(`live ${first} | budget ${name} | ${shape} | cached: ${cached}`, { sessions: RUNS, runsRefusedOnce: by(refused), runsRefusedAfterWaitingToo: by(ended), recompilesPerRun: +(again / RUNS).toFixed(1), kinds: turnsRefused, overlapRefusals: refusals(from).length });
+    }
 } else if (what === 'sizes') {
   // About 300,000 tokens a session whatever the sizes, summaries that take a varying 1 to 5 messages.
   const L = await load(first);
