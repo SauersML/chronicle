@@ -17,6 +17,28 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// A state's bytes on their way to JavaScript. A list is decoded one item at
+/// a time, so it's never held a second time as a whole tree of values.
+pub struct StateJson(Arc<crate::state::StateBytes>);
+
+impl ToNapiValue for StateJson {
+    unsafe fn to_napi_value(env: napi::sys::napi_env, state: Self) -> Result<napi::sys::napi_value> {
+        let parse = |bytes: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .map_err(|e| napi::Error::from_reason(e.to_string()))
+        };
+        let bytes = &state.0.data;
+        let Ok(items) = serde_json::from_slice::<Vec<&serde_json::value::RawValue>>(bytes) else {
+            return serde_json::Value::to_napi_value(env, parse(bytes)?);
+        };
+        let mut list = Env::from(env).create_array(items.len() as u32)?;
+        for (i, item) in items.iter().enumerate() {
+            list.set(i as u32, parse(item.get().as_bytes())?)?;
+        }
+        Array::to_napi_value(env, list)
+    }
+}
+
 /// JavaScript-friendly Store wrapper.
 ///
 /// There are two kinds of handle onto one open store:
@@ -1134,18 +1156,11 @@ impl JsStore {
     }
 
     /// Get state as JSON.
-    #[napi]
-    pub fn get_state_json(&self, state_id: String) -> Result<Option<serde_json::Value>> {
+    #[napi(ts_return_type = "any | null")]
+    pub fn get_state_json(&self, state_id: String) -> Result<Option<StateJson>> {
         let (store, branch) = self.target()?;
-        let state = store.get_state_on(branch, &state_id).map_err(to_napi_error)?;
-        match state {
-            Some(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-                Ok(Some(value))
-            }
-            None => Ok(None),
-        }
+        let state = store.get_state_shared_on(branch, &state_id).map_err(to_napi_error)?;
+        Ok(state.map(StateJson))
     }
 
     /// Set state value (for Snapshot strategy).
