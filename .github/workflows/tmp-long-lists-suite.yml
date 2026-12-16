@@ -1,0 +1,30 @@
+name: Temporary suite
+on:
+  push:
+    branches: [tmp/long-lists-suite]
+concurrency: { group: long-lists-suite, cancel-in-progress: true }
+permissions:
+  contents: read
+env:
+  P99: c0f5e82
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, macos-26] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22.12.0' }
+      - run: npm ci
+      - run: cargo test
+      - run: npx napi build --platform --features napi-bindings
+      - run: npm test
+      - name: With the old rule put back, the new rows must fail
+        run: |
+          python3 tmp-numbers/files.py old-rule
+          if cargo test --lib test_snapshot_needed_spacing_table > /tmp/old.txt 2>&1; then echo "THE TEST PASSES WITHOUT THE CHANGE"; exit 1; fi
+          grep -A4 "panicked" /tmp/old.txt; grep -q "long_list_full" /tmp/old.txt && echo "FAILS WITHOUT THE CHANGE, AS IT SHOULD"
