@@ -1,6 +1,7 @@
 // Breaks synthetic stores on purpose and checks that nothing acknowledged is lost.
 //   node tests/crash/run.mjs --new <package dir> [--old <package dir>]... [--only kill,power,...]
-//     [--seeds 1-20] [--ops 300] [--small <directory on a small filesystem>] [--heavy 80000 --filler 65400] [--out results.json]
+//     [--seeds 1-20] [--ops 300] [--small <directory on a small filesystem>] [--heavy 80000 --filler 65400] [--main <package dir>] [--out results.json]
+// With --main each store with a flipped bit is also opened by that release, and only a difference between the two is BAD.
 // Each scenario ends in outcomes by name. A name that starts with BAD is a loss, and the run then exits 1.
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
@@ -14,11 +15,12 @@ import { CALLS, MODES, checkAgainst, follow, parse, snapshot, writeImage } from 
 import { canonical, difference, empty, expected, fillerFaults, hash, kinds, load, observed, rng, views } from './model.mjs';
 
 const { values: options } = parseArgs({ options: {
-  new: { type: 'string' }, old: { type: 'string', multiple: true, default: [] }, only: { type: 'string' },
+  new: { type: 'string' }, main: { type: 'string' }, old: { type: 'string', multiple: true, default: [] }, only: { type: 'string' },
   seeds: { type: 'string', default: '1-5' }, ops: { type: 'string', default: '300' }, small: { type: 'string' }, heavy: { type: 'string', default: '0' }, filler: { type: 'string', default: '0' }, spread: { type: 'string', default: '0' }, bulk: { type: 'boolean', default: false }, out: { type: 'string' },
 } });
 const NEW = realpathSync(options.new);
 const OLD = options.old.map(path => realpathSync(path));
+const MAIN = options.main && realpathSync(options.main);
 const OPS = Number(options.ops);
 const { version: VERSION } = JSON.parse(readFileSync(join(NEW, 'package.json'), 'utf8'));
 const [first, last = first] = options.seeds.split('-').map(Number);
@@ -427,14 +429,27 @@ const SCENARIOS = {
       cpSync(config.store, copy, { recursive: true });
       const bytes = readFileSync(join(copy, file));
       const at = r.int(bytes.length);
-      bytes[at] ^= 1 << r.int(8);
+      const bit = r.int(8);
+      bytes[at] ^= 1 << bit;
       writeFileSync(join(copy, file), bytes);
+      const twin = join(dir, 'twin');
+      if (MAIN) cpSync(copy, twin, { recursive: true });
+      const named = got => {
+        const verified = got.verified === undefined ? 'no verify()' : got.verified ? 'verify() passes' : 'verify() throws';
+        return got.aborted ? 'BAD the process that opens it aborts' : got.refused ? 'ok, refused'
+          : got.readError ? `${got.verified ? 'BAD' : 'ok,'} a read throws, ${verified}`
+            : !got.wrong ? `ok, reads right, ${verified}` : got.reported ? `reported by recovery(), ${verified}` : `BAD wrong data and no error, ${verified}`;
+      };
       const got = examine(config, dir, copy);
-      const verified = got.verified === undefined ? 'no verify()' : got.verified ? 'verify() passes' : 'verify() throws';
-      const name = got.aborted ? 'BAD the process that opens it aborts' : got.refused ? 'ok, refused'
-        : got.readError ? `${got.verified ? 'BAD' : 'ok,'} a read throws, ${verified}`
-          : !got.wrong ? `ok, reads right, ${verified}` : got.reported ? `reported by recovery(), ${verified}` : `BAD wrong data and no error, ${verified}`;
-      outcome(`${file} one bit flipped`, name, (got.aborted || got.wrong || got.readError) && { seed, at, size: bytes.length, ...got });
+      const name = named(got);
+      if (MAIN) {
+        const other = examine({ ...config, module: MAIN }, dir, twin);
+        const same = named(other) === name && got.wrong === other.wrong;
+        const both = { seed, at, bit, size: bytes.length, here: got, main: other };
+        if (same && name.startsWith('BAD')) console.log(`the same on ${label(MAIN)}: ${file} one bit flipped: ${name.slice(4)} ${JSON.stringify(both)}`);
+        outcome(`${file} one bit flipped`, same ? `the same on ${label(MAIN)}: ${name.replace(/^BAD /, '')}` : `BAD different: ${name.replace(/^BAD /, '')}; on ${label(MAIN)}: ${named(other).replace(/^BAD /, '')}`, !same && both);
+        rmSync(twin, { recursive: true, force: true });
+      } else outcome(`${file} one bit flipped`, name, (got.aborted || got.wrong || got.readError) && { seed, at, bit, size: bytes.length, ...got });
       rmSync(copy, { recursive: true, force: true });
     }
     done();

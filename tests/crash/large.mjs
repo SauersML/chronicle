@@ -113,9 +113,9 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
   const mark = join(dir, 'mark');
   for (const old of ['store', 'mark', 'acks', 'by-build', 'by-plain', 'by-main', 'by-forgets']) rmSync(join(dir, old), { recursive: true, force: true });
   clone(base, store);
-  const config = { ...common, module: BUILD, seed: time, store, acks: join(dir, 'acks'), until: BURST_FROM + BURST + 400, create: false };
+  const config = { ...common, module: BUILD, seed: time, store, acks: join(dir, 'acks'), until: BURST_FROM + BURST + 1000, create: false };
   if (round === 'gap') config.dieAfter = CROSSING - 1 - r.int(8);
-  else config.mark = { file: mark, at: round === 'early' ? BURST_FROM : round === 'ops' ? BURST_FROM + BURST : CROSSING };
+  else config.mark = { file: mark, at: round === 'early' ? BURST_FROM + r.int(BURST / 3) : round === 'ops' ? BURST_FROM + BURST + r.int(300) : CROSSING };
   const child = spawn(...node('./writer.mjs', config, { stdio: ['ignore', 'ignore', 'inherit'] }));
   const ended = new Promise(resolve => child.on('exit', (code, signal) => resolve(signal ?? code)));
   let hit = 'by itself, between two calls';
@@ -124,9 +124,9 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
     ended.then(() => { left = true; });
     while (!existsSync(mark) && !left) await new Promise(resolve => setTimeout(resolve, 2));
     if (round === 'early' || round === 'ops') {
-      const ms = r.int(round === 'early' ? 4000 : 9000);
+      const ms = r.int(5);
       await new Promise(resolve => setTimeout(resolve, ms));
-      hit = `${ms} ms after the ${round === 'early' ? 'first append' : 'burst'}`;
+      hit = `${ms} ms after call ${config.mark.at}, ${round === 'early' ? 'early in' : 'after'} the burst`;
     } else {
       // Nothing else may run in this process while it waits for the save, or it would come too late.
       const [state, index] = ['state.bin', WATCHED].map(file => join(store, file));
@@ -212,7 +212,15 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
       note(`${!silent ? 'ok, ' : UNCHECKED.includes(how) ? 'known limit, ' : must || kind(byMain) !== kind(byBuild) ? 'BAD ' : 'the same on main, '}log ${how === 'cut' || how === 'a page of zeros' ? how : `one bit of a record's ${how}`} where only records.idx is new: ${kind(byBuild)} by build, ${kind(byMain)} by main`, { name, at: at - from, of: to - from, bit, byBuild, byMain });
     }
   }
-  if (round === 'gap' && options.forgets) {
+  if (round === 'gap' && options.batches) {
+    // A store with a long batch has format version 2, which 0.4.0 refuses, so here the control is a log without its last calls.
+    const copy = join(dir, 'by-forgets');
+    clone(store, copy);
+    truncateSync(join(copy, 'records.log'), said.at(-20).ok.log);
+    const got = check(config, BUILD, copy);
+    say(`${name}: control, the log without its last 19 calls: ${fault(got) ?? 'NOTHING FOUND'}`);
+    note(got.wrong ? 'ok, the control loses data and the test says so' : 'BAD the control did not show the loss it must have', { name, ...got });
+  } else if (round === 'gap' && options.forgets) {
     // 0.4.0 replays nothing, so a test that finds nothing wrong here could not see a loss.
     const copy = join(dir, 'by-forgets');
     clone(store, copy);

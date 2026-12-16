@@ -108,12 +108,13 @@ if (traced) {
   }
   const renames = events.flatMap((event, n) => (event.call === 'rename' ? [n] : []));
   const lastOn = (path, n) => events.slice(0, n).findLast(event => event.path === path)?.call;
-  const wrong = renames.filter((n, at) => lastOn(events[n].path, n) !== 'sync' || lastOn(join(store, LOG), n) === 'write'
+  // The MANIFEST names a format feature before the first record that needs it, so it may come ahead of the log.
+  const wrong = renames.filter((n, at) => lastOn(events[n].path, n) !== 'sync' || (basename(events[n].to) !== 'MANIFEST' && lastOn(join(store, LOG), n) === 'write')
     || !events.slice(n + 1, renames[at + 1] ?? events.length).some(event => event.call === 'sync' && event.path === store));
   const short = path => (path === store ? 'directory' : basename(path).startsWith('.chronicle') ? 'temporary file' : basename(path));
   const final = renames.findLast(n => basename(events[n].to) === STATE);
   const shown = events.slice(Math.max(0, final - 4), final + 16).map(event => (event.call === 'rename' ? `rename to ${basename(event.to)}` : `${event.call} ${short(event.path)}`)).filter((text, n, all) => text !== all[n - 1]);
-  say(`${renames.length} renames recorded, ${wrong.length} without the file, the log or the directory synced in time; the save: ${shown.join(', ')}`);
+  say(`${renames.length} renames recorded, ${wrong.length} without the file, the log or the directory synced in time${wrong.length ? ` (${wrong.map(n => basename(events[n].to)).join(', ')})` : ''}; the save: ${shown.join(', ')}`);
   const index = events.flatMap((event, n) => (event.call === 'write' && event.path === join(store, RECORDS) ? [n] : []));
   const early = index.filter(n => lastOn(join(store, LOG), n) !== 'sync');
   if (IDX) say(`${index.length} writes to records.idx recorded, ${early.length} of them before the log was synced`);
@@ -229,7 +230,8 @@ const control = (name, module, make, range, change) => {
 const held = { from: SAVE - 10, to: SAVE - 1 };
 control('synced calls cut off the log', BUILD, target => { clone(before, target); truncateSync(join(target, LOG), logAfter(SAVE - 20)); }, held);
 control('one synced call too few', BUILD, target => { clone(before, target); truncateSync(join(target, LOG), logAfter(SAVE - 11)); }, held);
-if (options.forgets) {
+// It refuses a store with a long batch, which has format version 2, and so would prove nothing there.
+if (options.forgets && !options.batches) {
   const module = realpathSync(options.forgets);
   const old = load(module);
   control('a release that replays nothing', module, target => clone(before, target), held, { views: views(old) && common.views, kinds: common.kinds.filter(kind => kinds(old).includes(kind)) });
