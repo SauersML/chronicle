@@ -119,6 +119,21 @@ fn syncs_after_small_appends_leave_large_state_files_and_a_crash_loses_nothing()
 }
 
 #[test]
+fn a_sync_that_leaves_the_state_files_still_saves_the_record_index() {
+    let dir = TempDir::new().unwrap();
+    let live = dir.path().join("store");
+    let store = large_store(&live);
+    let saved = || fs::metadata(live.join("records.idx")).map_or(0, |index| index.len());
+    let (before, encodes) = (saved(), store.checkpoint_encode_count());
+    for _ in 0..8_200 {
+        store.append(RecordInput::raw("event", vec![7])).unwrap();
+    }
+    store.sync().unwrap();
+    assert_eq!(store.checkpoint_encode_count(), encodes);
+    assert!(saved() > before);
+}
+
+#[test]
 fn a_sync_saves_large_state_files_once_the_log_has_grown_by_their_size() {
     let dir = TempDir::new().unwrap();
     let live = dir.path().join("store");

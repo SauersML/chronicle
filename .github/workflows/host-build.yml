@@ -1,7 +1,7 @@
 name: host-build
 on:
   push:
-    branches: [host/0.6-sync]
+    branches: [host/0.6-sync-index]
 permissions:
   contents: read
 jobs:
@@ -31,6 +31,8 @@ jobs:
           (cd "$RUNNER_TEMP/old" && npm init -y >/dev/null && npm i --no-audit --no-fund @animalabs/chronicle@0.6.0)
           node .github/compat/crash.cjs "$RUNNER_TEMP/store" || test $? -eq 137  # its own SIGKILL
           cd "$RUNNER_TEMP/old" && node old-opens.cjs "$RUNNER_TEMP/store"
+      - name: 0.6.0 and this build take turns on one store
+        run: node .github/compat/turns.cjs "$PWD/index.js" "$RUNNER_TEMP/old/node_modules/@animalabs/chronicle" "$RUNNER_TEMP/turns"
       - run: shasum -a 256 *.node
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: 'bindings-${{ matrix.target }}', path: '*.node', if-no-files-found: error }
