@@ -853,6 +853,7 @@ impl BlobStorage {
             return Err(StoreError::ChecksumMismatch {
                 expected: stored_checksum,
                 got: computed_checksum,
+                offset: None,
             });
         }
 
