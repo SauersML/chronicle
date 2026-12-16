@@ -1,0 +1,22 @@
+set -u
+T=$RUNNER_TEMP; P=$GITHUB_WORKSPACE/probe; n() { node "$P/$1.mjs" "${@:2}" 2>>"$GITHUB_WORKSPACE/noise.log" || echo "RESULT PHASE-FAILED $*"; }
+n formats inst r1 head
+for w in inst head; do
+  n write $w $T/$w
+  cp -r $T/$w $T/$w-same;  n try $w $T/$w-same "A. $w store, untouched"
+  cp -r $T/$w $T/$w-raw;   n try main $T/$w-raw "B. $w store, untouched"
+  cp -r $T/$w $T/$w-up;    n try head $T/$w-up "C. $w store, untouched" present; n try head $T/$w-up "C2. the same again"
+  cp -r $T/$w $T/$w-one;   n clear $w $T/$w-one null "main|agents/wren"; n try main $T/$w-one "D. $w store, one slot of four null"; n moves main $T/$w-one "D. $w store, one slot of four null"
+  cp -r $T/$w $T/$w-null;  n clear $w $T/$w-null null; n try main $T/$w-null "E. $w store, all four null"; n moves main $T/$w-null "E. $w store, all four null"
+  n try main $T/$w-null "F. all four null, presenting" present; n try main $T/$w-null "F2. the same again"; n try head $T/$w-null "G. back on head after main" present; n try head $T/$w-null "G2. the same again"
+  cp -r $T/$w $T/$w-v2;    n clear $w $T/$w-v2 v2; n try main $T/$w-v2 "H. $w store, all four rewritten as format 2" present; n try main $T/$w-v2 "H2. the same again"
+done
+n moves head $T/head "I. head store"
+mkdir -p $T/cost; n cost write $T/cost
+for m in stay null v2; do cp -r $T/cost $T/cost-$m; done
+for m in null v2; do for s in $T/cost-$m/stop*[0-9]; do n clear head $s $m >/dev/null; done; done
+n cost run head "stay on #511" $T/cost-stay; n cost run main "null, then main" $T/cost-null; n cost run main "format 2, then main" $T/cost-v2
+export EPS=0; mkdir -p $T/c0; n cost write $T/c0; for m in stay null v2; do cp -r $T/c0 $T/c0-$m; done
+for m in null v2; do for s in $T/c0-$m/stop*[0-9]; do n clear head $s $m >/dev/null; done; done
+n cost run head "adoptEpsilon 0: stay on #511" $T/c0-stay | grep COST; n cost run main "adoptEpsilon 0: null, then main" $T/c0-null | grep COST; n cost run main "adoptEpsilon 0: format 2, then main" $T/c0-v2 | grep COST
+echo NOISE; grep -vE "^\[plan-vs-actual\]|^\[autobiographical\] (compress|merge)" $GITHUB_WORKSPACE/noise.log | cut -c1-260 | sort | uniq -c | sort -rn | head -25
