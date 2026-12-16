@@ -1,0 +1,52 @@
+name: Merges on a large store, main against the change
+
+on:
+  push:
+    branches: [bench/merge-large]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { path: bench, persist-credentials: false }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { repository: anima-research/context-manager, ref: 72f5d9ff66aae1577adda15aeb821b7ae22458b5, path: main, persist-credentials: false }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { repository: anima-research/context-manager, ref: 8b6896d7116afa90d93154d322633d7324846151, path: change, persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22.12.0' }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.3 }
+      - name: Install
+        run: |
+          for build in main change; do
+            (cd $build && npm ci)
+            mkdir $build/tmpbench && cp bench/bench.ts $build/tmpbench/
+          done
+          cp -r change rows && python3 bench/rows.py rows
+      - name: Measure
+        run: |
+          bun main/tmpbench/bench.ts build-plain /tmp/store 2>&1 | grep -E 'BENCH|rror'
+          for round in 1 2 3; do
+            for build in main change rows; do
+              cp -r /tmp/store /tmp/run
+              echo "=== round $round: $build"
+              bun $build/tmpbench/bench.ts run /tmp/run 2>&1 | grep -E 'BENCH run (open|messages view after|merge|after merges)|rror' || true
+              rm -rf /tmp/run
+            done
+          done
+      - name: The merge and lineage tests, with only the rows read
+        if: always()
+        continue-on-error: true
+        run: |
+          cd rows && npm run build && node --test dist/test/held-lists-not-reread.test.js dist/test/retraction-across-instances.test.js \
+            dist/test/kv-unified-strategy-integration.test.js dist/test/merge-disposition.test.js dist/test/knowledge.test.js \
+            dist/test/carry-stranded-summaries.test.js dist/test/compression-debt.test.js 2>&1 | grep -E '^ *✖|^ℹ (tests|pass|fail)|error TS'
