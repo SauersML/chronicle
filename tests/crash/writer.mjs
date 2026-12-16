@@ -2,7 +2,8 @@
 // It picks up where the acknowledgement file stops, so a killed run goes on after a reopen.
 import { closeSync, openSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { apply, canonical, choose, difference, expected, load, observed, run, wide, apart } from './model.mjs';
+import { spawnSync } from 'node:child_process';
+import { apply, canonical, choose, difference, expected, load, observed, run, wide, apart, crowdId, crowdOwn } from './model.mjs';
 import { replay } from './acks.mjs';
 
 const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
@@ -32,6 +33,16 @@ if (config.large && config.create) {
     // Node frees the record that each call returns only between turns of its event loop.
     if (f % 500 === 0) await new Promise(setImmediate);
   }
+  let crowd = 0;
+  if (config.crowd) {
+    const { states, bytes } = config.crowd;
+    for (let k = 0; k < states; k++) { store.registerState({ id: crowdId(k), strategy: 'snapshot' }); store.setStateJson(crowdId(k), { k, n: -1 }); }
+    for (; statSync(join(config.store, 'state.bin')).size < bytes; crowd++) {
+      store.createBranch(`crowd-${crowd}`, 'main');
+      for (const k of crowdOwn(crowd, states)) store.view(`crowd-${crowd}`).setStateJson(crowdId(k), { k, b: crowd });
+      await new Promise(setImmediate);
+    }
+  }
   store.registerState({ id: 'heavy', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
   store.setStateJson('heavy', Array.from({ length: config.heavy }, (_, n) => ({ n: -1, at: n * 7919 % config.heavy, s: wide(n) })));
   store.registerStateFieldIndex('heavy', '/at', 'number');
@@ -39,7 +50,7 @@ if (config.large && config.create) {
   store.registerState({ id: 'busy', strategy: 'append_log', deltaSnapshotEvery: 100, fullSnapshotEvery: 10 });
   store.registerStateFieldIndex('busy', '/k', 'string');
   store.sync();
-  say({ made: store.currentSequence() });
+  say({ made: store.currentSequence(), crowd });
 } else if (config.stage === 'tail') {
   for (let f = config.filler - config.tail; f < config.filler; f++) store.appendJson('filler', { f });
   store.sync();
@@ -68,6 +79,10 @@ for (; next < config.until; next++) {
   try {
     const result = run(store, model, op);
     say({ i: next, ok: { ...result, log: size('records.log'), idx: size('records.idx'), ...((op.kind === 'sync' || config.burst) && { state: saved() }) } });
+    if (config.copies?.[next]) {
+      const { status, stderr } = spawnSync('cp', [...(process.platform === 'darwin' ? ['-c', '-R'] : ['-a', '--reflink=always']), config.store, config.copies[next]], { encoding: 'utf8' });
+      if (status) throw new Error(stderr);
+    }
     if (config.dieAfter === next) process.kill(process.pid, 'SIGKILL');
     model = apply(model, op, result);
     if (config.look && next % config.look === 0) {

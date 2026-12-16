@@ -109,6 +109,37 @@ OPS.busy = { weight: 0, args: (size, i) => ({ n: i, k: `k${i % 5}`, t: `${i}:`.p
   run: (s, a) => { const record = s.appendToStateJson('busy', a); if (a.n % 10 === 0) s.sync(); return record; }, branch: b => edited(b, 'busy', (b.states.busy ?? 0) + 1) };
 export const BURST_FROM = FIRST_SLOTS;
 
+// A store with a `crowd` has many small states on many branches, so that state.bin is large. In its burst every fifth call
+// sets one of those states on main.
+export const crowdId = k => `crowd/${k}`.padEnd(48, '-');
+const tinted = i => i % 5 === 3;
+const tintOf = (i, states) => i * 37 % states;
+OPS.tint = { weight: 0, args: (states, i) => ({ k: tintOf(i, states), n: i }), run: (s, a) => s.setStateJson(crowdId(a.k), a), branch: (b, a) => edited(b, 'tint', a.n) };
+/** The states that crowd branch `b` has set itself. */
+export const crowdOwn = (b, states) => [0, 1, 2].map(j => (b * 13 + j * 301) % states);
+const busyCalls = config => Array.from({ length: config.burst }, (_, j) => BURST_FROM + j).filter(i => !config.crowd || !tinted(i));
+
+/** What is wrong with the crowd's states: all of main's, and a sample of each other branch's. */
+export function crowdFaults(store, { crowd, seed }, model) {
+  if (!crowd) return null;
+  const current = store.currentBranch().name;
+  const on = name => { if ('view' in store) return store.view(name); store.switchBranch(name); return store; };
+  const last = new Map();
+  for (let i = BURST_FROM; i <= (model.branches.main.states.tint ?? -1); i++) if (tinted(i)) last.set(tintOf(i, crowd.states), i);
+  const wrong = (name, k, want) => { const got = on(name).getStateJson(crowdId(k)); return canonical(got ?? null) === canonical(want) ? null : `state ${k} of branch ${name}: expected ${canonical(want)}, found ${canonical(got ?? null)}`; };
+  try {
+    for (let k = 0; k < crowd.states; k++) { const fault = wrong('main', k, { k, n: last.get(k) ?? -1 }); if (fault) return fault; }
+    const names = store.listBranches().map(one => one.name).filter(name => name.startsWith('crowd-'));
+    if (names.length !== crowd.branches) return `${names.length} of ${crowd.branches} crowd branches are listed`;
+    for (let b = 0; b < crowd.branches; b++) {
+      const r = rng(`crowd/${seed}/${b}`, 0);
+      const own = crowdOwn(b, crowd.states);
+      for (const k of [...own, ...Array.from({ length: 12 }, () => r.int(crowd.states))]) { const fault = wrong(`crowd-${b}`, k, own.includes(k) ? { k, b } : { k, n: -1 }); if (fault) return fault; }
+    }
+    return null;
+  } finally { if (!('view' in store)) store.switchBranch(current); }
+}
+
 export const kinds = JsStore => Object.keys(OPS).filter(kind => !OPS[kind].needs || OPS[kind].needs in JsStore.prototype);
 export const views = JsStore => 'view' in JsStore.prototype;
 
@@ -119,7 +150,7 @@ export function choose(config, i, m) {
   // A registration that a kill cut off is made again, as a host does at its next start.
   const missing = FIRST.find(([id]) => !(id in m.strategies));
   if (missing) return { kind: 'register', checkpoint: true, on: m.current, args: { id: missing[0], ...missing[1] } };
-  if (config.burst && i < BURST_FROM + config.burst) return { kind: 'busy', checkpoint: false, on: m.current, args: OPS.busy.args(config.size, i) };
+  if (config.burst && i < BURST_FROM + config.burst) return config.crowd && tinted(i) ? { kind: 'tint', checkpoint: false, on: m.current, args: OPS.tint.args(config.crowd.states, i) } : { kind: 'busy', checkpoint: false, on: m.current, args: OPS.busy.args(config.size, i) };
   const r = rng(config.seed, i);
   const other = config.views && r.int(4) === 0 ? r.pick(Object.keys(m.branches)) : m.current;
   const deck = config.kinds.flatMap(kind => Array(OPS[kind].weight).fill(kind));
@@ -185,13 +216,15 @@ export const wide = n => `${n}/`.padEnd(180, String(n));
 export const rebuilt = new Set();
 
 /** What is wrong with the burst's items and the field indexes of a large store. */
-export function burstFaults(store, { burst, heavy, size }, model) {
+export function burstFaults(store, config, model) {
+  const { burst, heavy, size } = config;
   if (!burst) return null;
+  const calls = busyCalls(config);
   const at = 'view' in store ? store.view('main') : store;
   const items = at.getStateJson('busy') ?? [];
   const count = model.branches.main.states.busy ?? 0;
   if (items.length !== count) return `the busy list holds ${items.length} of ${count} items`;
-  const wrong = items.findIndex((one, i) => canonical(one) !== canonical(OPS.busy.args(size, BURST_FROM + i)));
+  const wrong = items.findIndex((one, i) => canonical(one) !== canonical(OPS.busy.args(size, calls[i])));
   if (wrong !== -1) return `item ${wrong} of the busy list reads as another`;
   // A kill between state.bin and state-indexes.bin leaves no index, and a host registers it again. One that is there must be right.
   const find = (slot, field, value) => {
@@ -222,6 +255,7 @@ export function observed(store, config, masked) {
   const current = store.currentBranch().name;
   const branches = {};
   for (const { name, head } of store.listBranches()) {
+    if (config.crowd && name.startsWith('crowd-')) continue;
     if (!config.views) store.switchBranch(name);
     const at = config.views ? store.view(name) : store;
     const get = slot => at.getStateJson(slot) ?? null;
@@ -243,7 +277,7 @@ export function observed(store, config, masked) {
     branches[name] = { slots, lens: [at.getStateLen('log') ?? null, at.getStateLen('ids') ?? null, config.heavy ? at.getStateLen('heavy') ?? null : null, config.burst ? at.getStateLen('busy') ?? null : null], records, index };
   }
   if (!config.views) store.switchBranch(current);
-  const strategies = Object.fromEntries(store.listStates().filter(({ strategy }) => strategy !== 'unknown').map(({ id, strategy }) => [id, strategy]));
+  const strategies = Object.fromEntries(store.listStates().filter(({ id, strategy }) => strategy !== 'unknown' && !(config.crowd && id.startsWith('crowd/'))).map(({ id, strategy }) => [id, strategy]));
   return { shows: { current, strategies, branches }, heads: Object.fromEntries(store.listBranches().map(({ name, head }) => [name, head])), found };
 }
 
