@@ -14,5 +14,11 @@ await step('switches back to main', () => a.m.switchBranch('main'));
 a.m.branchAt(ids[ids.length - 12], 'cut-old');
 await step('switches to a branch cut at an older message', () => a.m.switchBranch('cut-old'));
 await step('switches back to main', () => a.m.switchBranch('main'));
+const R = 'agents/wren/kvunified:presentation-receipt', cut = store.listBranches().find((b) => b.name === 'cut-old');
+store.switchBranch('cut-old'); out(`${label} | receipt format on the branch cut at an older message`, String(store.getStateJson(R)?.format)); store.setStateJson(R, null); store.switchBranch('main');
+await step('switches to that branch once its own slot is null', () => a.m.switchBranch('cut-old'));
+await step('switches back to main', () => a.m.switchBranch('main'));
+const { strategy } = await import('./lib.mjs');
+try { const c = await a.m.derive({ branch: 'child-old', atSequence: Number(cut.branchPoint), strategy: strategy(L.cm) }); out(`${label} | ${build} derives a child at that older point`, { ok: true, messages: c.getAllMessages().length }); c.close(); } catch (e) { out(`${label} | ${build} derives a child at that older point`, `REFUSED ${e.name}: ${e.message.slice(0, 300)}`); }
 try { const c = await a.m.derive({ branch: 'child-now', strategy: (await import('./lib.mjs')).strategy(L.cm) }); out(`${label} | ${build} derives a child`, { ok: true, messages: c.getAllMessages().length }); c.close(); } catch (e) { out(`${label} | ${build} derives a child`, `REFUSED ${e.name}: ${e.message.slice(0, 300)}`); }
 a.m.close(); store.sync(); store.close();

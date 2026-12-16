@@ -10,7 +10,7 @@ for (const [ns, turns] of Object.entries(NS)) {
   for (let n = 0; n < turns; n++) {
     await turn(a, tag, n);
     if (n === 6) { const ids = a.m.getAllMessages().map((x) => x.id); pin = a.m.pinRange(ids.at(-3), ids.at(-2)); }
-    if (n === 20) { const f = [...a.s.resolutions].find(([, l]) => l > 0); if (f) a.s.lockChunk(f[0]); }
+    if (n === turns - 2) { const f = [...a.s.resolutions].find(([, l]) => l > 0); if (f) a.s.lockChunk(f[0]); }
   }
   a.m.close();
 }
