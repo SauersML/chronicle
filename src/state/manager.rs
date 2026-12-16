@@ -4,7 +4,7 @@
 //! eliminating the need to keep all updates in memory. An LRU cache
 //! stores recently reconstructed states for fast repeated access.
 
-use super::cache::{SharedCache, StateBytes, StateItems};
+use super::cache::{reserialized, Item, SharedCache, StateBytes, StateItems};
 use super::tracked::Tracked;
 use super::field_index::{self, ChunkValues, FieldIndexKind, FieldIndexes};
 use crate::atomic_file::Checkpoint;
@@ -991,10 +991,10 @@ impl StateManager {
     pub fn get_state(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .get_state_shared(branch_id, state_id)?
-            .map(|state| state.data.clone()))
+            .map(|state| Arc::try_unwrap(state).map_or_else(|shared| shared.data.clone(), |own| own.data)))
     }
 
-    /// `get_state` without the final copy: the cached bytes themselves.
+    /// `get_state` without the final copy, for a value that is cached.
     fn get_state_shared(
         &self,
         branch_id: BranchId,
@@ -1016,26 +1016,24 @@ impl StateManager {
             return Ok(Some(cached));
         }
 
-        // The per-item form may be current when the bytes are not (it is
-        // kept across writes, the bytes are dropped). Joining canonical
-        // items yields exactly the bytes a reconstruction would serialize,
-        // without touching the log. Not cached: the items already hold the
-        // data, and a second full copy per branch is what this avoids.
-        if let Some(items) = self.items_cache.read().peek(&cache_key, head.head_offset) {
-            if items.is_canonical() {
-                return Ok(Some(Arc::new(StateBytes {
-                    data: Self::join_items(&items, 0, items.len()),
-                    canonical: true,
-                })));
-            }
-        }
-
-        // Cache miss - reconstruct from disk
+        // A list is read by item, and joined again for each read: its bytes
+        // aren't cached, as a full copy per branch is what this avoids.
         let log = self
             .log
             .as_ref()
             .ok_or_else(|| StoreError::NotInitialized)?;
+        let mut items = self.items_cache.read().peek(&cache_key, head.head_offset);
+        if items.is_none() && matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. })) {
+            items = self.read_logged_items(log, &cache_key, head.head_offset)?;
+        }
+        if let Some(items) = items.filter(|items| items.joins_exactly) {
+            return Ok(Some(Arc::new(StateBytes {
+                data: items.to_json(0, items.len())?,
+                canonical: items.canonical,
+            })));
+        }
 
+        // Cache miss - reconstruct from disk
         let (data, canonical) = self.reconstruct_from_disk(log, head.head_offset)?;
         let value = Arc::new(StateBytes { data, canonical });
 
@@ -1045,21 +1043,6 @@ impl StateManager {
             .put(cache_key, head.head_offset, Arc::clone(&value));
 
         Ok(Some(value))
-    }
-
-    /// Items `start..end` re-joined as a JSON array (item bytes verbatim).
-    pub(crate) fn join_items(items: &StateItems, start: usize, end: usize) -> Vec<u8> {
-        let total: usize = items.range(start, end).map(|i| i.len() + 1).sum();
-        let mut out = Vec::with_capacity(total + 2);
-        out.push(b'[');
-        for (i, item) in items.range(start, end).enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(item);
-        }
-        out.push(b']');
-        out
     }
 
     /// The value the per-item cache holds for the state after `operation`,
@@ -1078,10 +1061,7 @@ impl StateManager {
         operation: &StateOperation,
         content_preserving: bool,
     ) -> Option<Arc<StateItems>> {
-        fn reserialize(item: &[u8]) -> Option<Arc<[u8]>> {
-            let value: serde_json::Value = serde_json::from_slice(item).ok()?;
-            serde_json::to_vec(&value).ok().map(Arc::from)
-        }
+        let reserialize = |item: &[u8]| Some(Item::Held(Arc::from(reserialized(item)?)));
 
         match operation {
             StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_)
@@ -1096,7 +1076,7 @@ impl StateManager {
                 Some(items)
             }
             StateOperation::AppendMany(batch) => {
-                let batch: Vec<Arc<[u8]>> = batch
+                let batch: Vec<Item> = batch
                     .iter()
                     .map(|item| reserialize(item))
                     .collect::<Option<_>>()?;
@@ -1128,7 +1108,7 @@ impl StateManager {
     /// Get the current value of an array-shaped (AppendLog) state as
     /// per-item raw JSON byte spans.
     ///
-    /// The full state is materialized at most once; the split result is
+    /// The chain is read at most once; where the log holds each item is
     /// cached and shared out as `Arc`, so item and slice reads are
     /// O(returned data) instead of O(state size). Validity is governed by
     /// the same head_offset discipline as `get_state`. A write to the state
@@ -1172,6 +1152,29 @@ impl StateManager {
         }
     }
 
+    /// Read where the log holds each item of the list at a head, and cache that.
+    /// `None` as for [`logged_items::read`](super::logged_items::read).
+    fn read_logged_items(
+        &self,
+        log: &Arc<RecordLog>,
+        cache_key: &str,
+        head_offset: u64,
+    ) -> Result<Option<Arc<StateItems>>> {
+        let Some(items) = super::logged_items::read(log, head_offset)? else {
+            return Ok(None);
+        };
+        self.reconstructions.fetch_add(1, Ordering::Relaxed);
+        let items = Arc::new(items);
+        self.items_cache.write().put(cache_key.to_string(), head_offset, Arc::clone(&items));
+        Ok(Some(items))
+    }
+
+    /// The cached items at a head. The cache is unlocked when this returns:
+    /// every state write takes that lock, and reading the items reads the log.
+    fn cached_items(&self, cache_key: &str, head_offset: u64) -> Option<Arc<StateItems>> {
+        self.items_cache.write().get(cache_key, head_offset)
+    }
+
     /// The body of `get_state_items`, which keeps apart a state with no
     /// value and one whose value isn't an array.
     fn lookup_state_items(&self, branch_id: BranchId, state_id: &str) -> Result<ItemsLookup> {
@@ -1185,15 +1188,21 @@ impl StateManager {
         let cache_key = format!("{}:{}", branch_id.0, state_id);
 
         // Check items cache
-        if let Some(cached) = self.items_cache.write().get(&cache_key, head.head_offset) {
+        if let Some(cached) = self.cached_items(&cache_key, head.head_offset) {
             return Ok(ItemsLookup::Items(cached));
         }
 
         #[cfg(test)]
         self.run_test_hook("items lookup: head read");
 
-        // Materialize the full state once (served from the byte cache when
-        // warm), then split into item spans without building a Value tree.
+        if let Some(log) = &self.log {
+            if let Some(items) = self.read_logged_items(log, &cache_key, head.head_offset)? {
+                return Ok(ItemsLookup::Items(items));
+            }
+        }
+
+        // Not a list, or one whose items `logged_items` can't place: split
+        // the value itself.
         let state = match self.get_state_shared(branch_id, state_id)? {
             Some(s) => s,
             None => return Ok(ItemsLookup::NoValue),
@@ -1319,8 +1328,8 @@ impl StateManager {
 
         // Warm cache wins: O(1) and avoids even the head-record read.
         let cache_key = format!("{}:{}", branch_id.0, state_id);
-        if let Some(cached) = self.items_cache.write().get(&cache_key, head.head_offset) {
-            return Ok(cached.get(index).map(|item| item.to_vec()));
+        if let Some(cached) = self.cached_items(&cache_key, head.head_offset) {
+            return cached.get(index);
         }
         #[cfg(test)]
         self.run_test_hook("item lookup: cache missed");
@@ -1334,7 +1343,7 @@ impl StateManager {
 
         // Slow path: full materialization (result cached for later reads).
         match self.state_items_for_lookup(branch_id, state_id)? {
-            Some(items) => Ok(items.get(index).map(|item| item.to_vec())),
+            Some(items) => items.get(index),
             None => Ok(None),
         }
     }
@@ -1377,16 +1386,11 @@ impl StateManager {
             return Ok(vec![None; ordinals.len()]);
         };
         let exact = check.is_some_and(|check| check.exact);
-        let pick = |items: &StateItems| -> Vec<Option<Vec<u8>>> {
-            ordinals
-                .iter()
-                .map(|&i| items.get(i).map(|item| item.to_vec()))
-                .collect()
-        };
+        let pick = |items: &StateItems| ordinals.iter().map(|&i| items.get(i)).collect();
 
         let cache_key = format!("{}:{}", branch_id.0, state_id);
-        if let Some(cached) = self.items_cache.write().get(&cache_key, head.head_offset) {
-            return Ok(pick(&cached));
+        if let Some(cached) = self.cached_items(&cache_key, head.head_offset) {
+            return pick(&cached);
         }
         #[cfg(test)]
         self.run_test_hook("item lookup: cache missed");
@@ -1404,7 +1408,7 @@ impl StateManager {
         }
 
         match self.state_items_for_lookup(branch_id, state_id)? {
-            Some(items) => Ok(pick(&items)),
+            Some(items) => pick(&items),
             None => Ok(vec![None; ordinals.len()]),
         }
     }
@@ -1823,7 +1827,7 @@ impl StateManager {
         let at = head();
         if found.0 != at {
             let values = match self.get_state_items(branch_id, state_id) {
-                Ok(items) => items.unwrap_or_default().field_values(field_path, kind),
+                Ok(items) => items.unwrap_or_default().field_values(field_path, kind)?,
                 // The value isn't a list, or an item of it isn't JSON.
                 Err(StoreError::Deserialization(_)) => return Ok(None),
                 Err(error) => return Err(error),
@@ -3034,7 +3038,7 @@ mod tests {
 
         let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
         assert_eq!(items.len(), 1);
-        let parsed: serde_json::Value = serde_json::from_slice(&items[0]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&items.get(0).unwrap().unwrap()).unwrap();
         assert_eq!(parsed["id"], "a");
 
         // Append again — cached items must be invalidated by head_offset change
@@ -3052,15 +3056,15 @@ mod tests {
 
         let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
         assert_eq!(items.len(), 2);
-        let parsed: serde_json::Value = serde_json::from_slice(&items[1]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&items.get(1).unwrap().unwrap()).unwrap();
         assert_eq!(parsed["id"], "b");
 
         // Item bytes must reparse to exactly what the full state contains
         let full = manager.get_state(TEST_BRANCH, "items").unwrap().unwrap();
         let full_arr: Vec<serde_json::Value> = serde_json::from_slice(&full).unwrap();
-        for (i, item) in items.iter().enumerate() {
-            let v: serde_json::Value = serde_json::from_slice(item).unwrap();
-            assert_eq!(v, full_arr[i]);
+        for (i, expected) in full_arr.iter().enumerate() {
+            let v: serde_json::Value = serde_json::from_slice(&items.get(i).unwrap().unwrap()).unwrap();
+            assert_eq!(v, *expected);
         }
     }
 
@@ -3106,8 +3110,8 @@ mod tests {
 
         let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
         assert_eq!(items.len(), 2);
-        let v0: serde_json::Value = serde_json::from_slice(&items[0]).unwrap();
-        let v1: serde_json::Value = serde_json::from_slice(&items[1]).unwrap();
+        let v0: serde_json::Value = serde_json::from_slice(&items.get(0).unwrap().unwrap()).unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&items.get(1).unwrap().unwrap()).unwrap();
         assert_eq!(v0, serde_json::json!(0));
         assert_eq!(v1, serde_json::json!(3));
     }
