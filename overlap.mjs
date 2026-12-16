@@ -84,9 +84,9 @@ async function look(a) {
 }
 const refusals = (from) => heard.slice(from).filter((l) => l.includes('OVERLAP GUARD')).map((l) => l.match(/(\d+\/\d+) of its/)?.[1] ?? '?');
 
-async function sessions(label, shape, lag, run) {
+async function sessions(label, shape, lag, run, seeds = seedsFor(lag), rounds = ROUNDS) {
   const sum = {}, ratios = {}, firsts = {}, missed = {}; let withRefusals = 0, left = 0, lines = 0, evicting = 0, evictingUnrefused = 0; const failed = []; turnsRefused = {}; fillings = []; missingTurns = 0; missingMost = 0;
-  for (let seed = 1; seed <= seedsFor(lag); seed++) {
+  for (let seed = 1; seed <= seeds; seed++) {
     const from = heard.length;
     try {
       let seen = {}, thrown; try { seen = await run(seed); } catch (e) { thrown = e; }
@@ -102,7 +102,7 @@ async function sessions(label, shape, lag, run) {
     } catch (e) { failed.push(`${seed} at line ${e.stack?.match(/overlap\.mjs:(\d+)/)?.[1]}: ${e.message.slice(0, 60)}`); }
   }
   const top = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([r, n]) => `${r} x${n}`).join(', ');
-  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: seedsFor(lag), withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), missing: top(missed), turns: seedsFor(lag) * ROUNDS, turnsMissingAResult: missingTurns, atMost: missingMost, whenATurnFails: averages(), ...(failed.length ? { failed } : {}) });
+  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: seeds, withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), missing: top(missed), turns: seeds * rounds, turnsMissingAResult: missingTurns, atMost: missingMost, whenATurnFails: averages(), ...(failed.length ? { failed } : {}) });
 }
 let serial = 0;
 const SHAPES = ['one call', 'results together', 'results apart', 'a message in between'];
@@ -114,6 +114,13 @@ if (what === 'run') {
     for (let n = 0; n < ROUNDS; n++) await round(a, shape, rnd, n);
     await settle(a); const seen = await look(a); a.m.close(); return seen;
   });
+  // The same with a parent's budget: connectome-host's smaller default, 300,000, with 16,384 kept for the answer. Long enough to fill it.
+  for (const shape of SHAPES) await sessions(`overlap ${first} | budget 300,000`, shape, 'varied', async (seed) => {
+    const a = await open(L, `${T}/ov-${first}-${serial++}`, 'varied'), rnd = random(seed);
+    a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
+    for (let n = 0; n < ROUNDS * 2; n++) await round(a, shape, rnd, n, { budget: { maxTokens: 300000, reserveForResponse: 16384 } });
+    await settle(a); const seen = await look(a); a.m.close(); return seen;
+  }, 10, ROUNDS * 2);
 } else if (what === 'sizes') {
   // About 300,000 tokens a session whatever the sizes, summaries that take a varying 1 to 5 messages.
   const L = await load(first);
