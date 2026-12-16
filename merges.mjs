@@ -48,7 +48,7 @@ const reads = { compress: 0, merge: 0, other: 0 };
 let during = 0;
 const read = store.getStateJson.bind(store);
 store.getStateJson = (id) => { if (id === SUMMARIES || id === CHUNKS) during++; return read(id); };
-const spent = { compress: 0, merge: 0, other: 0 }, count = { compress: 0, merge: 0, other: 0 };
+const longest = { compress: 0, merge: 0, other: 0 }, spent = { compress: 0, merge: 0, other: 0 }, count = { compress: 0, merge: 0, other: 0 };
 say(manager, 120);
 await drain(manager, async () => {
   const known = strategy.summaries.length;
@@ -58,12 +58,12 @@ await drain(manager, async () => {
   const ms = performance.now() - start;
   const added = strategy.summaries.slice(known);
   const kind = added.some((row) => row.level > 1) ? 'merge' : added.length ? 'compress' : 'other';
-  spent[kind] += ms; count[kind]++; reads[kind] += during;
+  longest[kind] = Math.max(longest[kind], ms); spent[kind] += ms; count[kind]++; reads[kind] += during;
 });
 const each = (total, kind) => (count[kind] ? Number((total[kind] / count[kind]).toFixed(1)) : null);
 console.log(JSON.stringify({
   engine: globalThis.Bun ? `Bun ${Bun.version}` : `Node ${process.versions.node}`, build: pkg, slotMiB, rows, count,
   mergeMs: each(spent, 'merge'), compressMs: each(spent, 'compress'), otherMs: each(spent, 'other'),
-  readsPerMerge: each(reads, 'merge'), readsPerCompress: each(reads, 'compress'),
+  longestMergeMs: Math.round(longest.merge), readsPerMerge: each(reads, 'merge'), readsPerCompress: each(reads, 'compress'),
 }));
 manager.close();

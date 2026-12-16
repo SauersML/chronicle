@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 
 const rows = readFileSync(process.argv[2], 'utf8').trim().split('\n').map((line) => JSON.parse(line));
 const median = (key, all) => all.map((row) => row[key]).sort((a, b) => a - b)[all.length >> 1];
-console.log('| Summaries | Engine | Build | ms per merge | ms per compression | whole-list reads per merge | per compression | runs |');
-console.log('|---|---|---|---|---|---|---|---|');
+console.log('| Summaries | Engine | Build | ms per merge | ms per compression | longest merge, ms | whole-list reads per merge | per compression | runs |');
+console.log('|---|---|---|---|---|---|---|---|---|');
 for (const [name, all] of Map.groupBy(rows, (row) => `${row.slotMiB} MiB, ${row.rows} rows | ${row.engine} | ${row.build}`)) {
-  console.log(`| ${name} | ${['mergeMs', 'compressMs', 'readsPerMerge', 'readsPerCompress'].map((key) => median(key, all)).join(' | ')} | ${all.length} |`);
+  console.log(`| ${name} | ${['mergeMs', 'compressMs', 'longestMergeMs', 'readsPerMerge', 'readsPerCompress'].map((key) => median(key, all)).join(' | ')} | ${all.length} |`);
 }
