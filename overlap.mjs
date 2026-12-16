@@ -2,6 +2,7 @@
 //   overlap.mjs run <build>            whole sessions with one build
 //   overlap.mjs four <build>           instant summaries and ones a message late, screenshots too, with a second count of what a request lacks
 //   overlap.mjs sizes <build>          failed turns by tool-result size, results per round and budget
+//   overlap.mjs lists <build>          results stored as lists of text blocks, summaries instant to three messages late
 //   overlap.mjs late <build>           a run that builds its request at the start and once more after an interruption, at rounds 1 to 160
 //   overlap.mjs live <build>           runs that compile as rarely as a live subagent: how many end in a refusal
 //   (run, sizes and carry compile before every round: a refusal there is a moment at which a compile would be refused, not a live turn that fails)
@@ -81,7 +82,7 @@ async function round(a, shape, rnd, n, { most = 5000, budget, failed, ask = true
   // The request this round answers. A subagent sets no budget, so it gets the default: 100,000 tokens, 4,000 kept for the answer.
   let sent, asked;
   try { if (ask) { asked = (await a.m.compile(budget)).messages; sent = JSON.stringify(asked); } } catch (e) { turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1; try { fillings.push(filling(a)); } catch (x) { out('no breakdown', x.message.slice(0, 120)); } failed?.(e); }
-  if (asked && (what === 'four' || what === 'carry')) walk(a, asked);
+  if (asked && (what === 'four' || what === 'lists' || what === 'carry')) walk(a, asked);
   // Results that are neither in the request just built nor under a summary (the author's count).
   if (sent) {
     const covered = new Set(a.s.summaries.flatMap((x) => x.level === 1 ? x.sourceIds : []));
@@ -144,7 +145,7 @@ async function sessions(label, shape, lag, run, seeds = seedsFor(lag), rounds = 
     } catch (e) { failed.push(`${seed} at line ${e.stack?.match(/overlap\.mjs:(\d+)/)?.[1]}: ${e.message.slice(0, 60)}`); }
   }
   const top = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([r, n]) => `${r} x${n}`).join(', ');
-  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: seeds, withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), messagesDropped: drops(start), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), missing: top(missed), turns: seeds * rounds, turnsMissingAResult: missingTurns, atMost: missingMost, ...(what === 'four' || what === 'carry' ? { lacks } : {}), whenATurnFails: averages(), ...(failed.length ? { failed } : {}) });
+  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: seeds, withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), messagesDropped: drops(start), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), missing: top(missed), turns: seeds * rounds, turnsMissingAResult: missingTurns, atMost: missingMost, ...(what === 'four' || what === 'lists' || what === 'carry' ? { lacks } : {}), whenATurnFails: averages(), ...(failed.length ? { failed } : {}) });
 }
 let serial = 0;
 const SHAPES = ['one call', 'results together', 'results apart', 'a message in between'];
@@ -172,6 +173,14 @@ if (what === 'run') {
       for (let n = 0; n < rounds; n++) await round(a, shape, rnd, n);
       await settle(a); const seen = await look(a); a.m.close(); return seen;
     }, 12, rounds);
+} else if (what === 'lists') {
+  const L = await load(first);
+  for (const shape of ['one call as lists', 'results together as lists']) for (const lag of [0, 1, 2, 3]) await sessions(`lists ${first}`, shape, lag, async (seed) => {
+    const a = await open(L, `${T}/li-${first}-${serial++}`, lag), rnd = random(seed);
+    a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
+    for (let n = 0; n < ROUNDS; n++) await round(a, shape, rnd, n);
+    await settle(a); const seen = await look(a); a.m.close(); return seen;
+  }, 12, ROUNDS);
 } else if (what === 'late') {
   // As most real runs look in the logs: requests are built at the start, and at most once or twice again after something interrupted the run.
   const L = await load(first), LONGEST = 160;
