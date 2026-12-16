@@ -128,7 +128,7 @@ jobs:
         run: |
           df -h
           if [ "$RUNNER_OS" = macOS ]; then echo "STORES=$RUNNER_TEMP" >> "$GITHUB_ENV"; echo "GIB=${{ matrix.target.gib }}" >> "$GITHUB_ENV"; exit; fi
-          if [ ${{ matrix.target.gib }} -gt 12 ]; then sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; fi
+          if [ ${{ matrix.target.gib }} -gt 12 ]; then sudo --preserve-env=GITHUB_ACTIONS python3 harness/tests/crash/free-space.py; fi
           which mkfs.xfs || sudo apt-get install -y xfsprogs
           read -r free where < <(df -BG --output=avail,target / /mnt | tail -n +2 | tr -d G | sort -n | tail -1)
           most=$(( (free - 4) * 85 / 100 )); gib=${{ matrix.target.gib }}; [ $gib -gt $most ] && gib=$most
@@ -142,5 +142,7 @@ jobs:
           (while sleep 20; do df -h "$STORES" / | awk 'NR>1{printf "%s used %s free %s; ", $6, $3, $4}'; [ "$RUNNER_OS" = Linux ] && free -m | awk 'NR==2{print "memory " $3 " MB, cache " $6}'; echo; done) &
           # A limit on its memory, page cache included, keeps the runner itself alive.
           run() { if [ "$RUNNER_OS" = Linux ]; then sudo systemd-run --quiet --scope -p MemoryMax=11G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" "$@"; else "$@"; fi; }
-          run node harness/tests/crash/large.mjs --build "${new:-$(at with-binary)}" --plain "$(at ${{ matrix.target.npm }})" --forgets "$(at 0.4.0)" --dir "$STORES" --gib "$GIB" \
+          runtime=node
+          if [ -n "${{ matrix.target.bun }}" ]; then npm install -g --no-audit --no-fund bun@${{ matrix.target.bun }} && runtime=bun && bun --version; fi
+          run "$(which $runtime)" harness/tests/crash/large.mjs --build "${new:-$(at with-binary)}" --plain "$(at ${{ matrix.target.npm }})" --forgets "$(at 0.4.0)" --dir "$STORES" --gib "$GIB" \
             --size ${{ matrix.target.size || 1200 }} --rounds ${{ matrix.target.large }} --times ${{ matrix.target.times || 1 }} ${{ matrix.target.chain && '--chain' || '' }}
