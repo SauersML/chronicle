@@ -1,0 +1,75 @@
+name: Merges and compressions, main against the change
+
+on:
+  push:
+    branches: [bench/merges]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { path: bench, persist-credentials: false }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { repository: anima-research/context-manager, ref: 72f5d9ff66aae1577adda15aeb821b7ae22458b5, path: main, persist-credentials: false }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { repository: anima-research/context-manager, ref: 3984781cc834137563523d85f29fa582b8aa9485, path: change, persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '24' }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.3 }
+      - name: Build both
+        run: |
+          for build in main change; do (cd $build && npm ci && npm run build); done
+          grep '"version"' main/node_modules/@animalabs/chronicle/package.json
+      - name: Measure
+        run: |
+          for mib in 1 10 100; do
+            for round in 1 2 3; do
+              for engine in node bun; do
+                for build in main change; do
+                  $engine bench/merges.mjs $build "store-$mib-$round-$engine-$build" $mib 2> errors.txt | tee -a results.jsonl || { tail -30 errors.txt; exit 1; }
+                  rm -rf "store-$mib-$round-$engine-$build"
+                done
+              done
+            done
+          done
+          node bench/summary.mjs results.jsonl | tee "$GITHUB_STEP_SUMMARY"
+      - name: Each new test fails without its part of the change
+        if: always()
+        run: |
+          file=src/strategies/autobiographical.ts
+          fails() {
+            echo "== $1: $2 must fail"
+            local ran=0
+            (cd $1 && npm run build > /dev/null && node --test --test-name-pattern="$3" dist/test/$2.test.js) > out.txt 2>&1 || ran=$?
+            grep -E '^ *(✔|✖|ℹ (tests|pass|fail))|AssertionError|error TS' out.txt | head -20
+            if [ $ran = 0 ] || ! grep -q AssertionError out.txt; then echo 'it did not fail as it should'; missed=1; fi
+          }
+          mutate() { # name, text to find, text to put
+            cp -r change $1
+            python3 - "$1/$file" "$2" "$3" <<'PY'
+          import sys
+          path, old, new = sys.argv[1:]
+          text = open(path).read()
+          assert text.count(old) == 1, old
+          open(path, 'w').write(text.replace(old, new))
+          PY
+          }
+          missed=0
+          cp change/test/held-lists-not-reread.test.ts main/test/
+          fails main held-lists-not-reread 'read neither the summaries nor the chunk records'
+          mutate always-held 'return this.stillHeldAsStored(stateId) && this.store!.getStateLen(stateId) === mirror.length;' 'return true;'
+          fails always-held held-lists-not-reread "another writer's summary moves the slot"
+          mutate no-length ' && this.store!.getStateLen(stateId) === mirror.length' ''
+          fails no-length held-lists-not-reread 'the load leaves out shifts no index'
+          mutate stale-mark 'const held = this.summaryById(entry.id) ?? entry;' 'const held = entry;'
+          fails stale-mark retraction-across-instances 'marks the sources it now holds, and none merges twice'
+          exit $missed
