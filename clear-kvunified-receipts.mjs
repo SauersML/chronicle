@@ -26,8 +26,10 @@ try {
   if (apply) {
     writeFileSync(saveTo, JSON.stringify(found), { flag: 'wx' });
     eachReceipt((branch, id, value) => { if (value?.format === 3) store.setStateJson(id, null); });
-    let left = 0; eachReceipt((branch, id, value) => { if (value?.format === 3) left++; });
-    store.sync(); console.log(`cleared; ${left} format-3 receipts left`);
+    store.sync();
+    console.log('cleared; the store read again:');
+    let left = 0; eachReceipt((branch, id, value) => { console.log(`${branch}  ${id}  format ${formatOf(value)}`); if (value?.format === 3) left++; });
+    console.log(`${left} format-3 receipts left on ${store.listBranches().length} branches`);
     if (left) process.exitCode = 1;
   }
 } finally { store.close(); }

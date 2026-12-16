@@ -4,7 +4,7 @@ const [build, dir, label, present] = process.argv.slice(2);
 const L = await load(build);
 const store = L.JsStore.openOrCreate({ path: dir });
 const before = slots(store), cur = store.currentBranch().name;
-for (const branch of ['main', 'side']) for (const ns of ['agents/wren', 'agents/robin']) {
+for (const branch of store.listBranches().map((b) => b.name).filter((b) => !/^(fork-now|cut-old|child-now|child-old)$/.test(b))) for (const ns of ['agents/wren', 'agents/robin']) {
   store.switchBranch(branch);
   const name = `${label} | ${build} opens ${branch} ${ns}`;
   try {

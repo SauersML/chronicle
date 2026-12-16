@@ -1,5 +1,5 @@
 // write.mjs <build> <dir>: two namespaces on two branches, all presented with <build>.
-import { load, openOn, turn, memory, out, slots, RECEIPT } from './lib.mjs';
+import { load, openOn, turn, memory, out, slots, strategy, RECEIPT } from './lib.mjs';
 const [build, dir] = process.argv.slice(2);
 const L = await load(build);
 const store = L.JsStore.openOrCreate({ path: dir });
@@ -15,6 +15,13 @@ for (const [ns, turns] of Object.entries(NS)) {
   a.m.close();
 }
 store.createBranch('side', 'main');
+// Forks as context-manager makes them: one spoken on, a fork of that fork, one never spoken on, and a derived child.
+{ const a = await openOn(L, store, 'agents/wren');
+  await a.m.fork('fork-a'); for (let n = 90; n < 92; n++) await turn(a, 'fa', n);
+  await a.m.fork('fork-b'); await turn(a, 'fb', 90);
+  await a.m.switchBranch('main'); await a.m.fork('fork-silent'); await a.m.switchBranch('main');
+  try { const c = await a.m.derive({ branch: 'child-a', strategy: strategy(L.cm) }); c.close(); } catch (e) { out(`written ${build} child-a`, `not derived: ${e.message.slice(0, 200)}`); }
+  a.m.close(); store.switchBranch('main'); }
 for (const branch of ['side', 'main']) {
   store.switchBranch(branch);
   for (const ns of Object.keys(NS)) {
