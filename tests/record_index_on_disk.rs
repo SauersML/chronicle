@@ -127,11 +127,22 @@ fn a_sync_that_leaves_the_state_files_still_saves_the_index() {
     assert!(saved() > before);
 
     // After a crash here, `state.bin` lacks a change that the index covers.
-    let crashed = dir.path().join("crashed");
+    let (crashed, damaged) = (dir.path().join("crashed"), dir.path().join("damaged"));
     copy(&path, &crashed);
+    copy(&path, &damaged);
     let reopened = open(&crashed);
     assert!(reopened.stats().unwrap().log_checked_from > 0);
     assert_eq!(reopened.get_state("late").unwrap(), Some(b"2".to_vec()));
+
+    // The change isn't dropped if its record names a branch that doesn't
+    // exist. In a record, the branch is at byte 22 and the type at 40.
+    let log = damaged.join("records.log");
+    let mut bytes = fs::read(&log).unwrap();
+    let late = bytes.windows(4).position(|window| window == b"late").unwrap();
+    let kind = bytes[..late].windows(12).rposition(|window| window == b"state_update").unwrap();
+    bytes[kind - 40 + 23] ^= 1;
+    fs::write(&log, bytes).unwrap();
+    assert!(matches!(Store::open(config(&damaged)), Err(StoreError::Corruption(_))));
 }
 
 #[test]

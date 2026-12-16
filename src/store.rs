@@ -574,6 +574,10 @@ impl Store {
         let mut replayed_features = 0u64;
         for offset in index.offsets_of_type_after("state_update", checkpoint) {
             let record = log.read_at(offset)?;
+            // With a damaged branch, the update would be skipped below. An
+            // earlier release could use a sequence twice; the index has the later.
+            let is_expected = index.get_offset(record.branch, record.sequence).is_some_and(|at| at >= offset);
+            let record = Self::expect_record(record, is_expected)?;
             // Earlier releases let any append use this type, so a record
             // may not be a state update at all, whatever branch it names.
             // It stays in the log as an ordinary record.
