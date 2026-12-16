@@ -3496,8 +3496,10 @@ impl Store {
 
     fn sync_with(&self, checkpoint: bool) -> Result<()> {
         let mut write = self.write_lock.lock();
-        if checkpoint
-            || write.checkpoint_required
+        if checkpoint {
+            write.checkpoint_due = 0;
+        }
+        if write.checkpoint_required
             || self.log.size() >= write.checkpoint_due
             || write.unsaved_updates >= MAX_UNSAVED_UPDATES
             || self.state.saved_len().is_none()
