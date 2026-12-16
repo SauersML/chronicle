@@ -57,7 +57,7 @@ jobs:
     if: ${{ !cancelled() && contains(github.event.head_commit.message, '[overlap]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy: { fail-fast: false, max-parallel: 3, matrix: { go: [ 'run p538a', 'run p538a530', 'run p538', 'sizes p538a', 'sizes p538', 'sizes main' ] } }
+    strategy: { fail-fast: false, max-parallel: 3, matrix: { go: [ 'sizes p538', 'sizes main' ] } }
     env: { GIT_AUTHOR_NAME: probe, GIT_AUTHOR_EMAIL: probe@example.invalid, GIT_COMMITTER_NAME: probe, GIT_COMMITTER_EMAIL: probe@example.invalid }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
