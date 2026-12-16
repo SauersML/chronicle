@@ -1,8 +1,7 @@
 // The system prompt slot of #518: replaced, cleared, changed under a call in flight, and after a reopen.
-import { rmSync } from 'node:fs';
 import { load, out, say, drain } from './lib.mjs';
 const L = await load('p518');
-const dir = `${process.env.RUNNER_TEMP}/prompt`;
+let dir, cases = 0;
 const kind = (r) => r.messages.some((m) => m.content.some((b) => b.type === 'text' && b.text.includes('You will soon form a new memory'))) ? 'L1' : 'merge';
 async function open(path, during, store) {
   const calls = [], strategy = new L.cm.AutobiographicalStrategy({ compressionModel: 'stub', targetChunkTokens: 80, headWindowTokens: 0, recentWindowTokens: 200, mergeThreshold: 2, autoTickOnNewMessage: false, minChunkCharsForLLM: 0, compressionSourceOnlyFallback: true, compressionRefusalCurveFallbacks: 0, compressionSplitFallback: true });
@@ -18,7 +17,7 @@ async function open(path, during, store) {
 }
 async function talk(m, from, to) { for (let n = from; n < to; n++) { m.addMessage(n % 2 ? 'Claude' : 'User', say('p', n)); await drain(m); } }
 const tally = (calls) => calls.reduce((o, c) => { const k = `${c.kind} sent ${JSON.stringify(c.system)}`; o[k] = (o[k] ?? 0) + 1; return o; }, {});
-const fresh = () => rmSync(dir, { recursive: true, force: true });
+const fresh = () => { dir = `${process.env.RUNNER_TEMP}/prompt${++cases}`; }; // a new folder for each case, nothing is deleted
 { fresh(); const a = await open(dir); a.m.setSystemPrompt('one'); await talk(a.m, 0, 14); const i = a.calls.length; a.m.replaceSystemPrompt('two'); await talk(a.m, 14, 28); const j = a.calls.length; a.m.replaceSystemPrompt(''); await talk(a.m, 28, 42); const k = a.calls.length; a.m.replaceSystemPrompt('three'); a.m.replaceSystemPrompt(undefined); a.m.setSystemPrompt(''); await talk(a.m, 42, 56);
   out('prompt | set one', tally(a.calls.slice(0, i))); out('prompt | replaced by two', tally(a.calls.slice(i, j))); out('prompt | cleared with an empty text', tally(a.calls.slice(j, k))); out('prompt | cleared with undefined, then an empty set', tally(a.calls.slice(k)));
   a.m.replaceSystemPrompt('kept?'); a.m.close();
