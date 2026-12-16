@@ -1,7 +1,7 @@
 name: Breaker
 on:
   push:
-    branches: [breaker]
+    branches: [breaker-intel]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [{"name": "with all before it: kills, late saves, a power cut", "os": "macos-latest", "builds": "small plain", "tests": "step \"blocks of 16 records\" node harness/tests/crash/index-kill.mjs --new \"$(built small)\" --others \"$(at 0.6.0)\" --others \"$(at 0.8.1)\" --seeds 1-10 --cycles 30\nstep \"blocks as they ship\" node harness/tests/crash/index-kill.mjs --new \"$(built plain)\" --others \"$(at 0.6.0)\" --others \"$(at 0.8.1)\" --seeds 11-13 --cycles 30\nstep \"kills and damage around a late save\" node harness/tests/crash/large.mjs --build \"$(built plain)\" --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir \"$RUNNER_TEMP\" --sets 5 --batches --gib 1 --rounds gap,index,after,early,ops --chain --damage 20 --main \"$(at 0.8.1)\"\nstep \"power cut in a save\" node harness/tests/crash/save.mjs --build \"$(built plain)\" --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir \"$RUNNER_TEMP\" --sets --batches --seed 1"}]
+        target: [{"name": "with all before it: kills, late saves, a power cut", "os": "macos-26-intel", "builds": "small plain", "tests": "step \"blocks of 16 records\" node harness/tests/crash/index-kill.mjs --new \"$(built small)\" --others \"$(at 0.6.0)\" --others \"$(at 0.8.1)\" --seeds 1-10 --cycles 30\nstep \"blocks as they ship\" node harness/tests/crash/index-kill.mjs --new \"$(built plain)\" --others \"$(at 0.6.0)\" --others \"$(at 0.8.1)\" --seeds 11-13 --cycles 30\nstep \"kills and damage around a late save\" node harness/tests/crash/large.mjs --build \"$(built plain)\" --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir \"$RUNNER_TEMP\" --sets 5 --batches --gib 1 --rounds gap,index,after,early,ops --chain --damage 20 --main \"$(at 0.8.1)\"\nstep \"power cut in a save\" node harness/tests/crash/save.mjs --build \"$(built plain)\" --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir \"$RUNNER_TEMP\" --sets --batches --seed 1"}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { path: harness, persist-credentials: false }
