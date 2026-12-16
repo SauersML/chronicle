@@ -10,8 +10,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: night-102, ref: 35bbc0dfa5dcc43d4d4b7a48b41efb69154b9c78}
-          - {name: night-joined, ref: d8bc8d5c862e1b9f187fa55aae5b36cb4ff87fde}
+          - {name: night-99, ref: cc6ef51081928c7a60cb3c56881ff315a93a6336}
+          - {name: night-joined, ref: 07c03dd7d275a990d0ab8195f9d69b7d5648563b}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

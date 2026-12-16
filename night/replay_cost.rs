@@ -1,7 +1,8 @@
 //! Times an open that replays what earlier syncs left to the log. Made-up data.
 //! `build DIR`: 276,000 messages of about 1.7 KB, 14 branches, three fields each.
 //! `tail DIR MIX N`: updates, a sync each 50, until N came after the last save, then exits without a drop.
-//! `open DIR`: opens, asks the first lengths, exits without a drop.
+//! `steady DIR MIX N EVERY`: N updates, a sync each EVERY, then exits without a drop.
+//! `open DIR [read]`: opens, asks the first lengths (after reading a slice of the messages), exits without a drop.
 //! `close DIR`: opens and drops, which saves everything.
 
 use chronicle::{FieldIndexKind, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig};
@@ -25,6 +26,12 @@ fn rss_mb() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|line| line.starts_with("VmRSS")).unwrap();
     line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
+}
+
+fn written_mb() -> u64 {
+    let io = std::fs::read_to_string("/proc/self/io").unwrap();
+    let line = io.lines().find(|line| line.starts_with("write_bytes")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1_000_000
 }
 
 fn sizes(path: &Path) -> String {
@@ -69,13 +76,16 @@ fn main() {
             drop(store);
             println!("built: {}", sizes(path));
         }
-        "tail" => {
+        mode @ ("tail" | "steady") => {
+            let steady = mode == "steady";
             let count: usize = args[4].parse().unwrap();
+            let every: usize = if steady { args[5].parse().unwrap() } else { 50 };
             let store = Store::open(config(path)).unwrap();
             store.sync().unwrap();
             let encodes = store.checkpoint_encode_count();
             let log = std::fs::metadata(path.join("records.log")).unwrap().len();
             let started = Instant::now();
+            let written = written_mb();
             let (mut unsaved, mut saves, mut seen) = (0, 0, store.checkpoint_encode_count());
             for n in 0.. {
                 let len = || store.get_state_len("messages").unwrap().unwrap();
@@ -98,20 +108,21 @@ fn main() {
                 };
                 store.update_state(state, operation).unwrap();
                 unsaved += 1;
-                if n % 50 == 49 {
+                if n % every == every - 1 {
                     store.sync().unwrap();
                     if store.checkpoint_encode_count() != seen {
                         (unsaved, saves, seen) = (0, saves + 1, store.checkpoint_encode_count());
                     }
-                    if unsaved == count {
+                    if if steady { n + 1 >= count } else { unsaved == count } {
                         break;
                     }
                     assert!(n < 10 * count + 1000, "never {count} updates without a save");
                 }
             }
             println!(
-                "tail {}: {count} updates since the last of {saves} saves, written in {} ms, log grew {:.1} MB, {} encodes",
+                "{mode} {}: {count} updates, a sync each {every}, {saves} saves and {unsaved} updates since, {} MB written in {} ms, log grew {:.1} MB, {} encodes",
                 args[3],
+                written_mb() - written,
                 started.elapsed().as_millis(),
                 (std::fs::metadata(path.join("records.log")).unwrap().len() - log) as f64 / 1e6,
                 store.checkpoint_encode_count() - encodes,
@@ -124,6 +135,11 @@ fn main() {
             let opened = started.elapsed();
             let after_open = rss_mb();
             let mut line = format!("open {} ms, {after_open} MB", opened.as_millis());
+            if args.get(3).is_some() {
+                let started = Instant::now();
+                let slice = store.get_state_slice("messages", 0, 10).unwrap().unwrap();
+                line += &format!("; a slice of {} bytes {} ms, {} MB", slice.len(), started.elapsed().as_millis(), rss_mb());
+            }
             for id in ["messages", "inference-log"] {
                 let (started, rebuilt) = (Instant::now(), store.state_reconstruction_count());
                 let len = store.get_state_len(id).unwrap().unwrap();

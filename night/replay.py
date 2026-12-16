@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path.cwd()
 REPO = ROOT / "tools"
-BUILDS = {"after": "3da25dcf11ebc47b3de50dd8db0cb9d3f6d5379d"}
+BUILDS = {"after": "3da25dcf11ebc47b3de50dd8db0cb9d3f6d5379d", "delta": "cc6ef51081928c7a60cb3c56881ff315a93a6336", "joined": "07c03dd7d275a990d0ab8195f9d69b7d5648563b"}
 
 
 def run(*args, cwd=None):
@@ -31,20 +31,23 @@ def tool(build, *args):
 base = ROOT / "base"
 print(tool("after", "build", base), flush=True)
 print(run("df", "-h", ROOT), run("free", "-m"), sep="\n", flush=True)
-def opens(store, title):
-    print("  " + title, flush=True)
-    for _ in range(3):
-        print("    ", tool("after", "open", store), flush=True)
-
-
-for mix, count in [("host", 9_500), ("messages", 100), ("redacts", 1_000), ("redacts", 9_500)]:
+def fresh(build):
     store = ROOT / "store"
     if store.exists():
         shutil.rmtree(store)
     shutil.copytree(base, store)
-    tool("after", "close", store)
-    print("==", tool("after", "tail", store, mix, count), flush=True)
-    opens(store, "after the crash")
-    tool("after", "close", store)
-    opens(store, "the same store after a close")
+    tool(build, "close", store)
+    return store
+
+
+for build in BUILDS:
+    print("=====", build, flush=True)
+    store = fresh(build)
+    print("==", tool(build, "steady", store, "messages", 130, 5), flush=True)
+    for _ in range(3):
+        print("    ", tool(build, "open", store), flush=True)
+    for _ in range(3):
+        print("     read first:", tool(build, "open", store, "read"), flush=True)
+    for mix, count in [("host", 4_000), ("messages", 1_000)]:
+        print("==", tool(build, "steady", fresh(build), mix, count, 5), flush=True)
 print("cpus", os.cpu_count())

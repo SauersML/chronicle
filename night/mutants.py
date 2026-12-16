@@ -12,7 +12,9 @@ LIMIT = ("src/store.rs", "MAX_UNSAVED_UPDATES: u32 = 10_000", "MAX_UNSAVED_UPDAT
          ["--test", "sync_skips_unchanged_metadata", "ten_thousand_updates"])
 DROP = ("src/store.rs", "if let Err(error) = self.checkpoint() {", "if let Err(error) = self.sync() {",
         ["--test", "sync_skips_unchanged_metadata", "a_drop_saves_what_a_sync_left"])
-SETS = {"102": [NAN, LENGTH], "99": [LIMIT, DROP], "joined": [LIMIT, DROP]}
+DELTA = ("src/store.rs", "if matches!(operation, StateOperation::DeltaSnapshot(_)) {", "if false {",
+         ["--test", "sync_skips_unchanged_metadata", "a_list_with_a_new_delta_snapshot"])
+SETS = {"102": [NAN, LENGTH], "99": [LIMIT, DROP, DELTA], "joined": [LIMIT, DROP, DELTA]}
 
 survived = []
 for path, old, new, test in SETS[sys.argv[1].rsplit("-", 1)[1]]:
