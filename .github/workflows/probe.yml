@@ -23,10 +23,14 @@ jobs:
           git worktree add -q --detach ../b/main 72f5d9ff66aae1577adda15aeb821b7ae22458b5
           for b in inst r1 head main; do (cd ../b/$b && npm ci --no-audit --no-fund >/dev/null 2>&1 && test -f dist/src/index.js && echo "RESULT build $b cm $(node -p 'require("./package.json").version') chronicle $(node -p 'require("@animalabs/chronicle/package.json").version')"); done
           git clone -q https://github.com/anima-research/agent-framework.git ../af-src
-          for b in head main; do git -C ../af-src worktree add -q --detach ../b/af-$b da58b431; (cd ../b/af-$b && npm ci --no-audit --no-fund >/dev/null 2>&1; mv node_modules/@animalabs/context-manager/dist ../dist-before-$b && cp -r ../$b/dist node_modules/@animalabs/context-manager/dist && test -f dist/src/index.js && echo "RESULT build af-$b framework $(node -p 'require("./package.json").version') with context-manager $(node -p 'require("./node_modules/@animalabs/context-manager/package.json").version') from $b"); done
+          for b in head main; do
+            git -C ../af-src worktree add -q --detach ../b/af-$b da58b431
+            (cd ../b/af-$b && { npm install --no-audit --no-fund && npm run build; } >../af-$b.log 2>&1 && mv node_modules/@animalabs/context-manager/dist ../dist-before-$b && cp -r ../$b/dist node_modules/@animalabs/context-manager/dist && test -f dist/src/index.js && echo "RESULT build af-$b framework $(node -p 'require("./package.json").version') with context-manager $(node -p 'require("./node_modules/@animalabs/context-manager/package.json").version') from $b") || { echo "RESULT PHASE-FAILED af-$b"; tail -20 ../b/af-$b.log; }
+          done
       - name: probe
         run: bash probe/run.sh
       - name: the tests against broken copies
+        if: ${{ !cancelled() }}
         run: cd b/head && python3 ../../probe/mutate.py
   prompt:
     runs-on: ubuntu-latest
