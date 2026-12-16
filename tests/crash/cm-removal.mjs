@@ -238,6 +238,8 @@ async function steps() {
   const builds = [['this build', own], ['the build to go back to', back]];
   const mode = 'presented, retractRows';
   const cutsOnly = process.argv.includes('--cuts');
+  // The control starts with the repairs off (report, audit-only), so what a kill left stays, and the test must say so.
+  const control = process.argv.includes('--control');
   const copyOf = (from, name) => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(from, copy, { recursive: true }); return copy; };
   const plainly = async (path, work) => { const cm = await ContextManager.open({ path, namespace: 'agent', strategy: new PassthroughStrategy() }); try { work(cm); } finally { cm.close(); } };
 
@@ -291,36 +293,46 @@ async function steps() {
     const listsOf = states => JSON.stringify([...states].filter(([id]) => LISTS.test(id)).sort());
     const ends = [listsOf(everything(copyOf(from, 'origin'))), listsOf(wholeStates)];
 
-    const judge = async (copy, build, where) => {
+    const judge = async (copy, build, where, { config, say = note } = {}) => {
       try {
-        const after = await look(copy, gone, { host: false, build });
+        const after = await look(copy, gone, { host: false, build, config });
         const none = before && same(after.memories, before.memories) && after.removed === 0;
-        if (after.faults.length) note('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
-        if (after.rows !== (none ? before : whole).rows) note('BAD rows are missing', `${where}: ${after.rows} of ${whole.rows}`);
-        if (none) note('ok, as before the let-go', where);
-        else if (!same(after.memories, whole.memories) || after.removed !== gone.length) { note('BAD other memories than a let-go that never stopped', `${where}: ${after.removed} of ${gone.length} rows out, ${after.memories.summaries.length} of ${whole.memories.summaries.length} summaries, ${after.memories.chunks.length} of ${whole.memories.chunks.length} records`); return; }
+        if (after.faults.length) say('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
+        if (after.rows !== (none ? before : whole).rows) say('BAD rows are missing', `${where}: ${after.rows} of ${whole.rows}`);
+        if (none) say('ok, as before the let-go', where);
+        else if (!same(after.memories, whole.memories) || after.removed !== gone.length) { say('BAD other memories than a let-go that never stopped', `${where}: ${after.removed} of ${gone.length} rows out, ${after.memories.summaries.length} of ${whole.memories.summaries.length} summaries, ${after.memories.chunks.length} of ${whole.memories.chunks.length} records`); return; }
         else {
           const states = everything(copy);
           const differ = [...new Set([...wholeStates.keys(), ...states.keys()])].filter(id => states.get(id) !== wholeStates.get(id));
-          if (differ.some(id => LISTS.test(id))) note('BAD a list differs from the store that never stopped', `${where}: ${differ}`);
-          else note(differ.length ? `ok, as if never stopped, but for ${differ.join(' ')}` : 'ok, every state as if never stopped', where);
+          if (differ.some(id => LISTS.test(id))) say('BAD a list differs from the store that never stopped', `${where}: ${differ}`);
+          else say(differ.length ? `ok, as if never stopped, but for ${differ.join(' ')}` : 'ok, every state as if never stopped', where);
         }
         // The next start has nothing left to repair, by either build, and folding goes on without a fault.
         for (const [i, [who, next]] of builds.entries()) {
           const repairs = await repairsOf(copyOf(copy, 'further'), next);
-          if (repairs !== usual[i]) note('BAD a further start repairs again', `${where}, then ${who}: ${repairs || 'nothing'}`);
+          if (repairs !== usual[i]) say('BAD a further start repairs again', `${where}, then ${who}: ${repairs || 'nothing'}`);
         }
         const done = await look(copy, gone, { host: false, build, settle: true });
-        if (done.faults.length) note('BAD folding on from there leaves faults', `${where}: ${done.faults.slice(0, 3).join('; ')}`);
-      } catch (error) { note('BAD the store does not open or fold', `${where}: ${error.message.slice(0, 300)}`); }
+        if (done.faults.length) say('BAD folding on from there leaves faults', `${where}: ${done.faults.slice(0, 3).join('; ')}`);
+      } catch (error) { say('BAD the store does not open or fold', `${where}: ${error.message.slice(0, 300)}`); }
     };
 
+    let caught = 0;
     for (let n = 0; n <= made; n++) {
       const stopped = copyOf(from, `stopped-${n}`);
       const here = `${label}, killed ${n === made ? `after its ${made} writes` : `before write ${n} of ${made} (${order[n]})`}`;
       if (!child(stopped, { mode, rows: gone, at: n, during, toTheEnd: true }).killed) { note('BAD the kill never came', here); continue; }
       // Read without a start, which would repair it: the kill proves something only where the lists are neither old nor new.
-      note(ends.includes(listsOf(everything(copyOf(stopped, 'as-left')))) ? 'kills that left the lists old or new' : 'kills that left a let-go half written', here);
+      const half = !ends.includes(listsOf(everything(copyOf(stopped, 'as-left'))));
+      note(half ? 'kills that left a let-go half written' : 'kills that left the lists old or new', here);
+      if (control) {
+        const heard = [];
+        await judge(copyOf(stopped, 'unrepaired'), own, here, { config: { topologyPolicy: 'report', auditOnly: true }, say: name => heard.push(name) });
+        const bad = heard.filter(name => name.startsWith('BAD'));
+        note(`control, ${label}, ${half ? 'half written' : 'old or new'}: ${bad.length ? `the test says ${bad[0]}` : 'the test finds nothing'}`);
+        if (half && bad.length) caught++;
+        continue;
+      }
       if (cutsOnly) continue;
       for (const [who, build] of builds) {
         await judge(copyOf(stopped, 'next'), build, `${here}, then started by ${who}`);
@@ -341,6 +353,8 @@ async function steps() {
       }
     }
 
+    if (control) { if (!caught) note('BAD the control finds nothing, so this test proves nothing', label); continue; }
+
     // A power loss can end the log inside any of these writes. The first ones register states, which saves the store's
     // other files, so the cuts begin where those files are what they are at the end.
     const at = n => join(base, `stopped-${n}`);
@@ -360,7 +374,7 @@ async function steps() {
     note(`${label}: the log cut at ${cuts + 1} places in the ${high - low} bytes from write ${begin} (${order[begin]}) on`, '');
   }
 
-  if (!cutsOnly) await besideAnother(builds, folded, ids[4], copyOf);
+  if (!cutsOnly && !control) await besideAnother(builds, folded, ids[4], copyOf);
 }
 
 /** Two writers: the first one's merges after the second moved the list, killed before each write, by both builds. */
