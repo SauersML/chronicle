@@ -21,7 +21,7 @@ if (existsSync(path + '/MANIFEST')) st = JsStore.open({ path })
 else { st = JsStore.create({ path }); st.registerState({ id: 'm', strategy: 'append_log' }); st.appendManyToStateJson('m', Array.from({ length: N }, (_, i) => item(i))) }
 for (let f = 0; f < F; f++) st.registerStateFieldIndex('m', '/f' + f, 'string')
 st.sync(); let i = st.getStateLen('m')
-const last = JSON.parse(st.getStateItemJson('m', i - 1)).i
+const last = st.getStateItemJson('m', i - 1).i
 appendFileSync(acks, JSON.stringify({ up: process.pid, n: i, last }) + '\n')
 setInterval(() => { st.appendToStateJson('m', item(i)); st.sync(); i++; appendFileSync(acks, JSON.stringify({ n: i, ino: statSync(path + '/state-indexes.bin').ino }) + '\n') }, 20)
 process.on('SIGTERM', () => { st.close(); process.exit(0) })
@@ -175,17 +175,62 @@ ok("a new file that isn't the tested one", run("in", bad) != 0 and swap.sha(LIVE
 shutil.copyfile(LIVE, f"{T}/good-old")
 shutil.copyfile(bad, LIVE)
 ok("another version in the folder: in", run("in") != 0 and swap.sha(LIVE) == swap.sha(bad))
-ok("another version in the folder: out", run("out") != 0 and swap.sha(LIVE) == swap.sha(bad))
+was, pj = open(f"{PKG}/package.json").read(), f"{PKG}/package.json"
+with open(pj, "w") as f:
+    f.write(was.replace('"version": "0.6.0"', '"version": "0.8.1"'))
+ok("another version of the package: out refuses", '"0.8.1"' in open(pj).read() and run("out") != 0 and swap.sha(LIVE) == swap.sha(bad))
+with open(pj, "w") as f:
+    f.write(was)
 os.replace(f"{T}/good-old", LIVE)
 ok("no bun, so it can't be tried", run("in", PATH="/usr/bin:/bin") != 0 and swap.sha(LIVE) == swap.OLD)
 run("in")
 os.replace(LIVE + swap.KEPT, f"{T}/kept-aside")
-ok("no kept copy: out", run("out") != 0 and swap.sha(LIVE) == swap.NEW)
+ok("no kept copy: out refuses", run("out") != 0 and swap.sha(LIVE) == swap.NEW)
 os.replace(f"{T}/kept-aside", LIVE + swap.KEPT)
 os.replace(LIVE, f"{T}/gone")
 ok("the file is gone altogether: out brings it back", run("out") == 0 and swap.sha(LIVE) == swap.OLD)
 
-print("== 5 the check on the made-up store catches a build that doesn't do what it should")
+
+print("== 5 the way back when something else is wrong too")
+run("in")
+shutil.copyfile(bad, LIVE)
+aside = f"{LIVE}.unknown-{swap.sha(bad)[:12]}"
+ok("a damaged file in place: out brings the released one back and keeps the other", run("out") == 0 and swap.sha(LIVE) == swap.OLD and swap.sha(aside) == swap.sha(bad))
+run("in")
+os.replace(LIVE + swap.KEPT, f"{T}/kept-aside")
+shutil.copyfile(f"{T}/kept-aside", LIVE + swap.KEPT2)
+ok("only the copy from the first trial is there: out", run("out") == 0 and swap.sha(LIVE) == swap.OLD)
+os.replace(f"{T}/kept-aside", LIVE + swap.KEPT)
+img, vol = f"{T}/small.dmg", f"{T}/small"
+subprocess.run(["hdiutil", "create", "-quiet", "-size", "90m", "-fs", "APFS", "-volname", "small", img], check=True)
+os.makedirs(vol)
+subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", vol, img], check=True)
+small = f"{vol}/chronicle"
+os.makedirs(small)
+for n in ("index.js", "package.json"):
+    shutil.copyfile(f"{PKG}/{n}", f"{small}/{n}")
+shutil.copyfile(NEWFILE, f"{small}/{swap.NAME}")
+shutil.copyfile(LIVE, f"{small}/{swap.NAME}{swap.KEPT}")
+
+
+def fill_up():
+    with open(f"{vol}/filler", "ab", buffering=0) as f:
+        for size in (1 << 20, 1 << 14, 4096):
+            try:
+                while True:
+                    f.write(os.urandom(size))
+            except OSError:
+                pass
+
+
+fill_up()
+free = shutil.disk_usage(vol).free
+r = subprocess.run([sys.executable, "-I", f"{HERE}/swap.py", "out", small, NEWFILE], capture_output=True, text=True)
+print("   ", (r.stdout + r.stderr).strip().replace("\n", "\n    "))
+ok("a full disk: out brings the released file back all the same", r.returncode == 0 and swap.sha(f"{small}/{swap.NAME}") == swap.OLD, f"{free / 1e6:.1f} MB free before")
+subprocess.run(["hdiutil", "detach", "-quiet", vol])
+
+print("== 6 the check on the made-up store catches a build that doesn't do what it should")
 say = []
 swap.NEW, keep = swap.OLD, swap.NEW
 try:

@@ -7,11 +7,11 @@ in    the tested build (0.6.0 that saves large state files only as the log grows
 out   the released 0.6.0 is back, whatever happened before. Needs nothing running, and works after a crash, a kill or a broken-off `in`.
 Neither starts or stops anything: a process keeps the file it has loaded until its own next start. The file is replaced in one move, so
 the old or the new one always lies there whole. The store's format is the same in both. Nothing here deletes a file it didn't make."""
-import hashlib, json, os, shutil, signal, subprocess, sys, tempfile, time
+import fcntl, hashlib, json, os, shutil, signal, subprocess, sys, tempfile, time
 NAME = "chronicle.darwin-arm64.node"
 OLD = "d6cd60607b2a8d1cacad26ce857d29ac141b59c76000f063a7d3b10713b62c0e"      # as released in 0.6.0
 NEW = "d461d321bf41a165e0d734d582e9b9754b11ef5500126352e78851d8b32c70d6"      # host/0.6-sync, built by run 49674578954
-KEPT = ".bak-released-0.6.0"
+KEPT, KEPT2 = ".bak-released-0.6.0", ".bak-1215-060"      # the second one is from the first trial, the same file
 ROOM = 300 * 10**6
 NAMES = {OLD: "the released 0.6.0", NEW: "the new build", None: "missing"}
 
@@ -20,16 +20,20 @@ import { createRequire } from 'node:module'
 import { writeSync } from 'node:fs'
 const [, , pkg, what, store] = process.argv, { JsStore } = createRequire(import.meta.url)(pkg)
 const N = 10000, F = 6
+const item = (i) => { const o = { i }; for (let f = 0; f < F; f++) o['f' + f] = `v-${f}-${i}-abcdefghijklmnop`; return o }
 if (what === 'write') {
   const st = JsStore.create({ path: store }); st.registerState({ id: 'm', strategy: 'append_log' })
-  const item = (i) => { const o = { i }; for (let f = 0; f < F; f++) o['f' + f] = `v-${f}-${i}-abcdefghijklmnop`; return o }
   st.appendManyToStateJson('m', Array.from({ length: N }, (_, i) => item(i)))
   for (let f = 0; f < F; f++) st.registerStateFieldIndex('m', '/f' + f, 'string')
   st.sync()
   for (let i = N; ; i++) { st.appendToStateJson('m', item(i)); st.sync(); writeSync(1, i + 1 + '\n') }   // until it is killed
 } else {
-  const st = JsStore.open({ path: store }), n = st.getStateLen('m'), last = JSON.parse(st.getStateItemJson('m', n - 1) ?? 'null')
-  console.log(JSON.stringify({ n, last: last?.i })); st.close()
+  // every entry since the big first one has to be the one that was written, and the field index has to find the last one
+  const st = JsStore.open({ path: store }), n = st.getStateLen('m')
+  for (let f = 0; f < F; f++) st.registerStateFieldIndex('m', '/f' + f, 'string')      // as the hosts do at every start
+  let wrong = 0; for (let i = N - 5; i < n; i++) { const g = st.getStateItemJson('m', i), w = item(i); if (!g || Object.keys(w).some((k) => g[k] !== w[k])) wrong++ }
+  const at = st.queryStateIndexEq('m', '/f3', item(n - 1).f3, {})
+  console.log(JSON.stringify({ n, wrong, found: at?.length === 1 && at[0] === n - 1 })); st.close()
 }
 """
 
@@ -56,6 +60,10 @@ def put(src, want, live):
         shutil.copyfileobj(a, b)
         b.flush()
         os.fsync(b.fileno())
+        try:
+            fcntl.fcntl(b.fileno(), getattr(fcntl, "F_FULLFSYNC", 51))      # on macOS only this empties the drive's own cache
+        except OSError:
+            pass                                                            # a volume that can't do it
     os.chmod(tmp, 0o644)
     if sha(tmp) != want:
         raise Stop("the copy didn't arrive whole; nothing changed")
@@ -79,7 +87,7 @@ def package(at, folder, native):
 
 
 def try_both(folder, new, old, bun):
-    """The new file on a made-up store, killed twice in the middle; then both files must find everything that was acknowledged."""
+    """The new file on a made-up store, killed in the middle; then both files must find everything that was acknowledged, unchanged."""
     with tempfile.TemporaryDirectory(prefix="swap-try-") as t:
         with open(f"{t}/try.mjs", "w") as f:
             f.write(TRY)
@@ -105,7 +113,7 @@ def try_both(folder, new, old, bun):
             shutil.copytree(f"{t}/s", f"{t}/s-{who}")
             r = subprocess.run([bun, f"{t}/try.mjs", pk[who] + "/index.js", "read", f"{t}/s-{who}"], capture_output=True, text=True, timeout=60)
             got = json.loads(r.stdout) if r.returncode == 0 else None
-            if not got or got["n"] < acked or got["last"] != got["n"] - 1:
+            if not got or got["n"] < acked or got["wrong"] or not got["found"]:
                 raise Stop(f"after a kill {NAMES[NEW if who == 'new' else OLD]} doesn't find everything: {acked} acknowledged, found {got or r.stderr.strip()[-300:]}")
         return acked - first[0]
 
@@ -160,16 +168,32 @@ def go(folder, new, bun, say=print):
 
 
 def back(folder, say=print):
-    live, kept = f"{folder}/{NAME}", f"{folder}/{NAME}{KEPT}"
-    now = sha(live)
+    live = f"{folder}/{NAME}"
+    now, good = sha(live), [p for p in (live + KEPT, live + KEPT2) if sha(p) == OLD]
     if now == OLD:
         say("the released 0.6.0 is already there, nothing done")
         return tell(folder, say)
+    if not good:
+        raise Stop("nothing done: there is no whole copy of the released file beside it")
     if now not in (NEW, None):
-        raise Stop(f"nothing done: in the folder is {named(now)}. Somebody has installed another version since; ask them first")
-    if sha(kept) != OLD:
-        raise Stop(f"nothing done: the kept copy is {named(sha(kept))}")
-    put(kept, OLD, live)
+        with open(f"{folder}/package.json") as f:
+            version = json.load(f)["version"]
+        if version != "0.6.0":
+            raise Stop(f"nothing done: the package is {version} now. Somebody has installed another version since; ask them first")
+        aside = f"{live}.unknown-{now[:12]}"               # damaged, or a build of somebody else's: kept under another name, takes no room
+        try:
+            if not os.path.exists(aside):
+                os.link(live, aside)
+            say(f"there was {named(now)}; it is kept as {os.path.basename(aside)}")
+        except OSError as e:
+            say(f"there was {named(now)}; it could not be kept ({e})")
+    try:
+        put(good[0], OLD, live)
+    except OSError as e:                                   # no room for a copy: the kept file itself takes its place, which needs none
+        say(f"no copy possible ({e}), so the kept file itself goes in")
+        os.replace(good[-1], live)
+        if sha(live) != OLD:
+            raise Stop("the file in place is not the released one")
     say("DONE. The released 0.6.0 is back. A process that has the new file loaded keeps it until its own next start")
     tell(folder, say)
 
