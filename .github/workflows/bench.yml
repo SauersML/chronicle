@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { repository: anima-research/context-manager, ref: 72f5d9ff66aae1577adda15aeb821b7ae22458b5, path: main, persist-credentials: false }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with: { repository: anima-research/context-manager, ref: a757c02ce8049eeb47a2760856b02b18fbb06116, path: change, persist-credentials: false }
+        with: { repository: anima-research/context-manager, ref: 2fec7e502ca10e9349023504b186fd5d0ae49aa5, path: change, persist-credentials: false }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { repository: anima-research/context-manager, ref: 3984781cc834137563523d85f29fa582b8aa9485, path: self-check, persist-credentials: false }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
