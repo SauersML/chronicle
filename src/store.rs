@@ -3515,6 +3515,7 @@ impl Store {
             self.sync_locked(&mut write)?;
         } else {
             self.log.sync()?;
+            self.index.save(RecordIndex::BLOCK_LOG_BYTES);
         }
         let in_sync = |error: std::io::Error| std::io::Error::new(error.kind(), format!("sync: {error}"));
         if !write.names_synced {

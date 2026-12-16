@@ -106,6 +106,26 @@ fn a_crash_after_the_index_was_saved_loses_nothing() {
     assert_eq!(store.append(RecordInput::raw("message", vec![2])).unwrap().id, whole);
 }
 
+/// With more than 1 MiB of state files, most syncs flush only the log.
+#[test]
+fn a_sync_that_leaves_the_state_files_still_saves_the_index() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = open(&path);
+    for n in 0..1100 {
+        store.update_state(&format!("{n:01000}"), StateOperation::Set(b"1".to_vec())).unwrap();
+    }
+    store.sync().unwrap();
+    let saved = || fs::metadata(path.join("records.idx")).map_or(0, |index| index.len());
+    let (before, encodes) = (saved(), store.checkpoint_encode_count());
+    for _ in 0..8_200 {
+        store.append(RecordInput::raw("event", vec![7])).unwrap();
+    }
+    store.sync().unwrap();
+    assert_eq!(store.checkpoint_encode_count(), encodes, "setup: this sync leaves the state files");
+    assert!(saved() > before);
+}
+
 #[test]
 fn an_index_beside_an_older_copy_of_the_log_is_not_believed() {
     let dir = TempDir::new().unwrap();
