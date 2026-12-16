@@ -82,7 +82,9 @@ if (String(savesOf(said)) !== String(SAVE) || grows(said)[0] !== IDX) throw new 
 const logAfter = i => said.find(line => line.ok && line.i === i).ok.log;
 for (const [copy, i] of [[before, SAVE - 1], [after, SAVE], [later, SAVE + 9]]) if (size(join(copy, LOG)) !== logAfter(i)) throw new Error(`the copy after call ${i} holds another log than the call left`);
 const same = (one, two) => readFileSync(one).equals(readFileSync(two));
-for (const name of [STATE, INDEX, BRANCHES]) if (same(join(before, name), join(after, name))) throw new Error(`${name} did not change in the save`);
+for (const name of [STATE, BRANCHES]) if (same(join(before, name), join(after, name))) throw new Error(`${name} did not change in the save`);
+// Since #102 this file holds only which fields are registered, so most saves leave it alone.
+if (same(join(before, INDEX), join(after, INDEX))) say(`${INDEX} is the same before and after the save, ${size(join(after, INDEX))} bytes`);
 for (const name of [STATE, INDEX]) if (!same(join(after, name), join(later, name))) throw new Error(`${name} changed without a save`);
 say(`the build saved ${SAVE - BURST_FROM + 1} updates after its last save; before: ${sizes(before)}; after: ${sizes(after)}`);
 
