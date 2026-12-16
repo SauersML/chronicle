@@ -3,6 +3,7 @@
 // removal itself was not yet recorded, those from before it: node cm-removal.mjs <built context-manager>
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -110,6 +111,9 @@ async function look(path, gone, { settle = false, lets = true } = {}) {
   } finally { cm.close(); }
 }
 
+/** The same for two builds that fold the same rows into the same memories. */
+const mark = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 12);
+
 /** How many summaries a merged one is made of without naming it as their parent. */
 const unmarked = ({ summaries }) => { const parent = new Map(summaries.map(([id, , , up]) => [id, up])); return summaries.filter(([, level]) => level > 1).flatMap(([id, , from]) => from.filter(one => parent.get(one) !== id)).length; };
 
@@ -127,7 +131,7 @@ async function merges() {
   const merged = whole.memories.summaries.filter(([, level]) => level > 1).length;
   if (!merged) throw new Error('premise: the folding merges');
   if (whole.faults.length) note('BAD folding that nothing stops leaves faults', String(whole.faults.slice(0, 3)));
-  note(`folding 60 rows: ${made} store writes, ${merged} merged summaries, ${unmarked(whole.memories)} sources without their mark`, '');
+  note(`folding 60 rows: ${made} store writes, ${merged} merged summaries, ${unmarked(whole.memories)} sources without their mark, memories ${mark(whole.memories)}`, '');
   const step = Math.max(1, made / 250);
   for (let n = 0; n < made; n += step) for (const again of [null, 0, 2]) {
     const at = Math.floor(n);
@@ -160,6 +164,7 @@ else for (const [mode, { presented, lets = false, single = false, count = 60 }] 
     if (presented) cm.presentRows([ids[i]]);
   }
   await drain(cm);
+  note(`${mode}: ${count} rows folded, memories ${mark(memories(cm))}`, '');
   const under = list(cm, 'summaries').find(one => one.level === 1 && one.sourceIds.includes(ids[4]));
   const deep = under && (under.parentId ?? under.mergedInto);
   cm.close();
