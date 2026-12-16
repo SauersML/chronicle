@@ -2,7 +2,7 @@
 // It picks up where the acknowledgement file stops, so a killed run goes on after a reopen.
 import { closeSync, openSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { apply, canonical, choose, difference, expected, load, observed, run } from './model.mjs';
+import { apply, canonical, choose, difference, expected, load, observed, run, wide } from './model.mjs';
 import { replay } from './acks.mjs';
 
 const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
@@ -29,7 +29,7 @@ if (config.large && config.create) {
   const pad = 'x'.repeat(config.pad);
   for (let f = 0; f < config.filler; f++) store.appendJson('filler', { f, pad });
   store.registerState({ id: 'heavy', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
-  store.setStateJson('heavy', Array.from({ length: config.heavy }, (_, n) => ({ n: -1, at: n * 7919 % config.heavy, s: `${n}/`.padEnd(180, String(n)) })));
+  store.setStateJson('heavy', Array.from({ length: config.heavy }, (_, n) => ({ n: -1, at: n * 7919 % config.heavy, s: wide(n) })));
   store.registerStateFieldIndex('heavy', '/at', 'number');
   store.registerStateFieldIndex('heavy', '/s', 'string');
   store.registerState({ id: 'busy', strategy: 'append_log', deltaSnapshotEvery: 100, fullSnapshotEvery: 10 });
@@ -65,7 +65,13 @@ for (; next < config.until; next++) {
     say({ i: next, failed: `${op.kind}: ${error.code ?? ''} ${error.message}`.slice(0, 200) });
     if (config.full.dieAtFailure) process.kill(process.pid, 'SIGKILL');
     // A call that failed must have changed nothing that the open store shows.
-    const wrong = difference(expected(model), observed(store, { ...config, kinds: config.kinds.filter(kind => kind !== 'index') }).shows);
+    const live = observed(store, { ...config, kinds: config.kinds.filter(kind => kind !== 'index') }).shows;
+    const wrong = difference(expected(model), live);
+    if (wrong && op.checkpoint && !difference(expected(apply(model, op, {})), live)) {
+      say({ i: next, despite: op.kind, ok: {} });
+      model = apply(model, op, {});
+      continue;
+    }
     if (wrong) say({ i: next, live: `after a failed ${op.kind}, ${wrong}` });
   }
 }

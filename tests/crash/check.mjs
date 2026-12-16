@@ -1,7 +1,7 @@
 // Opens one damaged copy of a store and prints what it shows as JSON: node check.mjs <config.json>. It is a process of
 // its own because damage can abort the process that opens the store.
 import { readFileSync } from 'node:fs';
-import { canonical, difference, expected, fillerFaults, hash, load, observed } from './model.mjs';
+import { canonical, difference, expected, fillerFaults, hash, load, observed, rebuilt } from './model.mjs';
 import { replay } from './acks.mjs';
 import { judge } from './judge.mjs';
 
@@ -15,6 +15,7 @@ said.openMs = Date.now() - start;
 if (store && config.killed) {
   try { Object.assign(said, judge(store, config)); } catch (error) { said.readError = `${error.code ?? ''} ${error.message}`.slice(0, 240); }
   try { store.close(); } catch (error) { said.closeError = error.message.slice(0, 240); }
+  if (rebuilt.size) said.rebuilt = [...rebuilt];
   said.peakMiB = Math.round(process.resourceUsage().maxRSS / 1024);
 } else if (store) {
   try {

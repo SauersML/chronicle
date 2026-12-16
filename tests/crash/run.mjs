@@ -20,6 +20,7 @@ const { values: options } = parseArgs({ options: {
 const NEW = realpathSync(options.new);
 const OLD = options.old.map(path => realpathSync(path));
 const OPS = Number(options.ops);
+const { version: VERSION } = JSON.parse(readFileSync(join(NEW, 'package.json'), 'utf8'));
 const [first, last = first] = options.seeds.split('-').map(Number);
 const WRITER = fileURLToPath(new URL('./writer.mjs', import.meta.url));
 const CHECK = fileURLToPath(new URL('./check.mjs', import.meta.url));
@@ -308,6 +309,8 @@ const SCENARIOS = {
       write(dir, { ...config, full });
       const failures = lines(config).filter(one => one.failed);
       const scenario = `full disk, ${ending}`;
+      // 0.6.0 documents that a branch call whose save failed stays in memory and is saved by the next one.
+      for (const one of lines(config).filter(said => said.despite)) outcome(scenario, `${VERSION.startsWith('0.6.') ? 'as 0.6.0 documents' : 'BAD'}, a ${one.despite} that threw took effect`, { seed, op: one.i });
       for (const one of lines(config).filter(said => said.live)) outcome(scenario, 'BAD a failed call changed the open store', { seed, op: one.i, wrong: one.live });
       if (index) {
         const wrote = indexed(config).some(one => one.i >= full.from && one.i < full.to && one.by === part.by);

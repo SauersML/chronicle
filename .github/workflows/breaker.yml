@@ -132,12 +132,15 @@ jobs:
           which mkfs.xfs || sudo apt-get install -y xfsprogs
           read -r free where < <(df -BG --output=avail,target / /mnt | tail -n +2 | tr -d G | sort -n | tail -1)
           most=$(( (free - 4) * 85 / 100 )); gib=${{ matrix.target.gib }}; [ $gib -gt $most ] && gib=$most
-          sudo truncate -s $((free - 3))G "$where/stores.img" && sudo mkfs.xfs -q -m reflink=1 "$where/stores.img"
+          sudo truncate -s $((gib + 14))G "$where/stores.img" && sudo mkfs.xfs -q -m reflink=1 "$where/stores.img"
           sudo mkdir -p /stores && sudo mount -o loop "$where/stores.img" /stores && sudo chown "$(id -u)" /stores
           echo "STORES=/stores" >> "$GITHUB_ENV"; echo "GIB=$gib" >> "$GITHUB_ENV"; echo "$free GB free on $where, store of $gib GiB"; free -m
       - name: Kill it
         run: |
           at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
           new=${{ matrix.target.ref && 'target' || '' }}
-          node harness/tests/crash/large.mjs --build "${new:-$(at with-binary)}" --plain "$(at ${{ matrix.target.npm }})" --forgets "$(at 0.4.0)" --dir "$STORES" --gib "$GIB" \
+          (while sleep 20; do df -h "$STORES" / | awk 'NR>1{printf "%s used %s free %s; ", $6, $3, $4}'; [ "$RUNNER_OS" = Linux ] && free -m | awk 'NR==2{print "memory " $3 " MB, cache " $6}'; echo; done) &
+          # A limit on its memory, page cache included, keeps the runner itself alive.
+          run() { if [ "$RUNNER_OS" = Linux ]; then sudo systemd-run --quiet --scope -p MemoryMax=11G -p MemorySwapMax=0 --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" "$@"; else "$@"; fi; }
+          run node harness/tests/crash/large.mjs --build "${new:-$(at with-binary)}" --plain "$(at ${{ matrix.target.npm }})" --forgets "$(at 0.4.0)" --dir "$STORES" --gib "$GIB" \
             --size ${{ matrix.target.size || 1200 }} --rounds ${{ matrix.target.large }} --times ${{ matrix.target.times || 1 }} ${{ matrix.target.chain && '--chain' || '' }}

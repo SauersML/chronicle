@@ -24,6 +24,8 @@ const MODES = {
   'presented, removeMessage': { presented: true, lets: true, single: true, out: (cm, rows) => { for (const row of rows) cm.removeMessage(row); } },
   'legacy, retractRows': { lets: true, out: (cm, rows) => cm.retractRows(rows) },
   'legacy, removeMessage': { single: true, out: (cm, rows) => { for (const row of rows) cm.removeMessage(row); } },
+  // Hosts take out hundreds of rows in one call, which drops many summaries at once.
+  'large, presented, retractRows': { presented: true, lets: true, count: 900, out: (cm, rows) => cm.retractRows(rows) },
 };
 
 /** From here on, every call that changes the store counts, and the one numbered `at` never happens: the process dies first. */
@@ -103,12 +105,12 @@ async function look(path, gone, { settle = false, lets = true } = {}) {
 }
 
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
-for (const [mode, { presented, lets = false, single = false }] of Object.entries(MODES)) {
+for (const [mode, { presented, lets = false, single = false, count = 60 }] of Object.entries(MODES)) {
   const folded = join(base, mode.replaceAll(/\W+/g, '-'));
   const cm = await open(folded);
   if (presented) cm.presentRows([]);
   const ids = [];
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < count; i++) {
     ids.push(cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ${'word '.repeat(60)}`)]));
     if (presented) cm.presentRows([ids[i]]);
   }
@@ -150,7 +152,9 @@ for (const [mode, { presented, lets = false, single = false }] of Object.entries
     }
   } catch (error) { note('BAD the split case itself failed', error.stack.slice(0, 500)); }
 
-  for (const [how, rows] of [['one row', [ids[4]]], ['four rows, two chunks apart', [ids[4], ids[5], ids[12], ids[30]]], ['a run of rows', ids.slice(3, 15)]]) {
+  const cases = count > 60 ? [['600 rows in a run', ids.slice(100, 700)], ['600 rows, two of each three', ids.filter((_, i) => i % 3)]]
+    : [['one row', [ids[4]]], ['four rows, two chunks apart', [ids[4], ids[5], ids[12], ids[30]]], ['a run of rows', ids.slice(3, 15)]];
+  for (const [how, rows] of cases) {
     const label = `${mode}, ${how}`;
     const fresh = name => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(folded, copy, { recursive: true }); return copy; };
     const path = fresh('whole');

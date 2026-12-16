@@ -116,8 +116,8 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
     const copy = join(dir, `by-${who}`);
     clone(store, copy);
     const got = check(config, module, copy);
-    say(`${name}: opened by ${who} in ${got.openMs} ms, peak ${got.peakMiB} MiB: ${fault(got) ?? 'every acknowledged call is there'}`);
-    note(fault(got) ? `BAD ${round}, opened by ${who}` : `ok, ${round}, opened by ${who}`, { name, hit, gap, ...got });
+    say(`${name}: opened by ${who} in ${got.openMs} ms, peak ${got.peakMiB} MiB: ${fault(got) ?? 'every acknowledged call is there'}${got.rebuilt ? `; indexes registered again: ${got.rebuilt}` : ''}`);
+    note(fault(got) ? `BAD ${round}, opened by ${who}` : `ok, ${round}, opened by ${who}${got.rebuilt ? ', an index had to be registered again' : ''}`, { name, hit, gap, ...got });
     if (fault(got) || !options.chain) continue;
     // The other one takes over what this one opened and closed, works on it, and hands it back.
     const other = who === 'build' ? PLAIN : BUILD;

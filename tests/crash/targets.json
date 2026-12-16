@@ -1,10 +1,17 @@
 [
   {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "large": "gap,index,between,after,early,ops", "os": "ubuntu-latest", "gib": 6, "times": 3, "chain": true},
   {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "large": "gap,index,between,after,early,ops", "os": "macos-latest", "gib": 6, "times": 2, "chain": true},
-  {"name": "0.6 build, 6 KB items", "npm": "0.6.0", "run": 49674578954, "large": "gap,index,between", "os": "ubuntu-latest", "gib": 6, "times": 2, "size": 6000},
-  {"name": "0.6 build, largest", "npm": "0.6.0", "run": 49674578954, "large": "gap", "os": "ubuntu-latest", "gib": 100},
-  {"name": "0.6 build, largest", "npm": "0.6.0", "run": 49674578954, "large": "index,between", "os": "ubuntu-latest", "gib": 100},
-  {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "only": "kill,versions", "seeds": "1-3", "ops": 300, "heavy": 80000, "filler": 65400},
-  {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "only": "boundary,power", "seeds": "1-1", "ops": 150, "heavy": 80000, "filler": 65400},
-  {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "only": "full", "seeds": "1-4", "ops": 200, "heavy": 80000, "filler": 65400}
+  {"name": "0.6 build, 6 KB items", "npm": "0.6.0", "run": 49674578954, "large": "gap,index,between", "os": "ubuntu-latest", "gib": 6, "times": 2, "size": 6000, "chain": true},
+  {"name": "0.6 build, 78 GB", "npm": "0.6.0", "run": 49674578954, "large": "gap", "os": "ubuntu-latest", "gib": 73},
+  {"name": "0.6 build, 78 GB", "npm": "0.6.0", "run": 49674578954, "large": "index", "os": "ubuntu-latest", "gib": 73},
+  {"name": "0.6 build", "npm": "0.6.0", "run": 49674578954, "only": "full", "seeds": "1-6", "ops": 200, "heavy": 80000, "filler": 65400},
+  {"name": "plain 0.6.0", "npm": "0.6.0", "only": "full", "seeds": "1-6", "ops": 200, "heavy": 80000, "filler": 65400},
+  {"name": "#99", "npm": "0.8.1", "ref": "037fcf37d8aa3bfcbaf8f83557ff6b78fbc1cc1f", "large": "gap,index,between,after,early,ops", "os": "ubuntu-latest", "gib": 6, "size": 6000, "times": 2, "chain": true},
+  {"name": "#99, largest", "npm": "0.8.1", "ref": "037fcf37d8aa3bfcbaf8f83557ff6b78fbc1cc1f", "large": "gap,index", "os": "ubuntu-latest", "gib": 73, "size": 6000},
+  {"name": "#99", "npm": "0.8.1", "ref": "037fcf37d8aa3bfcbaf8f83557ff6b78fbc1cc1f", "only": "kill,versions", "seeds": "1-3", "ops": 300, "heavy": 80000, "filler": 65400},
+  {"name": "#99", "npm": "0.8.1", "ref": "037fcf37d8aa3bfcbaf8f83557ff6b78fbc1cc1f", "only": "boundary,power", "seeds": "1-1", "ops": 150, "heavy": 80000, "filler": 65400},
+  {"name": "#99", "npm": "0.8.1", "ref": "037fcf37d8aa3bfcbaf8f83557ff6b78fbc1cc1f", "only": "full,cut,stale", "seeds": "1-3", "ops": 200, "heavy": 80000, "filler": 65400},
+  {"name": "#99", "npm": "0.8.1", "ref": "037fcf37d8aa3bfcbaf8f83557ff6b78fbc1cc1f", "only": "kill,boundary,power,two", "seeds": "1-2", "ops": 200},
+  {"name": "context-manager main, host repair", "cm": "main", "host": true},
+  {"name": "context-manager #532 with #531, host repair", "cm": "11a4b7542b427c8c314837dcdbf823f371103aa0", "host": true}
 ]

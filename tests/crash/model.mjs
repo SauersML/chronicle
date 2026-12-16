@@ -168,10 +168,13 @@ export function fillerFaults(store, { heavy, filler }) {
   const ids = store.getRecordIdsByType('filler');
   if (ids.length !== filler) return `${ids.length} of ${filler} filler records are listed`;
   const some = [0, filler - 1, ...Array.from({ length: 60 }, (_, i) => (i * 7919) % filler)];
-  const read = store.getRecords(some.map(at => ids[at]));
+  const read = store.getRecords ? store.getRecords(some.map(at => ids[at])) : some.map(at => store.getRecord(ids[at]));
   const wrong = some.find((at, i) => JSON.parse(read[i]?.payload.toString() ?? 'null')?.f !== at);
   return wrong === undefined ? null : `filler record ${wrong} reads as another or as nothing`;
 }
+
+export const wide = n => `${n}/`.padEnd(180, String(n));
+export const rebuilt = new Set();
 
 /** What is wrong with the burst's items and the field indexes of a large store. */
 export function burstFaults(store, { burst, heavy, size }, model) {
@@ -182,11 +185,19 @@ export function burstFaults(store, { burst, heavy, size }, model) {
   if (items.length !== count) return `the busy list holds ${items.length} of ${count} items`;
   const wrong = items.findIndex((one, i) => canonical(one) !== canonical(OPS.busy.args(size, BURST_FROM + i)));
   if (wrong !== -1) return `item ${wrong} of the busy list reads as another`;
-  const found = at.queryStateIndexEq('busy', '/k', 'k0', {})?.length;
+  // A kill between state.bin and state-indexes.bin leaves no index, and a host registers it again. One that is there must be right.
+  const find = (slot, field, value) => {
+    const hits = at.queryStateIndexEq(slot, field, value, {});
+    if (hits) return hits;
+    rebuilt.add(`${slot}${field}`);
+    at.registerStateFieldIndex(slot, field, 'string');
+    return at.queryStateIndexEq(slot, field, value, {});
+  };
+  const found = find('busy', '/k', 'k0')?.length;
   const want = items.filter(one => one.k === 'k0').length;
   if (found !== want) return `the busy list's index finds ${found} of ${want} items`;
   for (const n of [0, 1, heavy >> 1, heavy - 1]) {
-    const hits = at.queryStateIndexEq('heavy', '/at', (n * 7919) % heavy, {});
+    const hits = find('heavy', '/s', wide(n));
     if (String(hits) !== String(n)) return `the large list's index finds ${hits} for item ${n}`;
   }
   return null;
