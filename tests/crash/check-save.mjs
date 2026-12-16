@@ -20,8 +20,14 @@ function look(store, moments) {
     return !wrong;
   });
   if (!at) return { wrong: `it shows no moment that it may show; the latest differs by ${why}` };
-  const low = Object.entries(at.branches).find(([name, { head }]) => !(heads[name] >= head));
+  // A call can write its change and then a snapshot of the list, each with a sequence of its own. If neither was synced, a power
+  // cut can take the snapshot alone: the change is there, and the branch ends one record earlier.
+  const k = models.indexOf(at);
+  const least = (name, head) => { const was = k > config.from ? models[k - 1]?.branches[name]?.head : undefined; return was === undefined || was >= head ? head : was + 1; };
+  const low = Object.entries(at.branches).find(([name, { head }]) => !(heads[name] >= least(name, head)));
   if (low) return { wrong: `branch ${low[0]} went back from sequence ${low[1].head} to ${heads[low[0]]}` };
+  const torn = Object.entries(at.branches).find(([name, { head }]) => heads[name] < head);
+  if (torn) said.torn = `a snapshot after call ${k} is gone, the call is there`;
   const wrong = burstFaults(store, config, at) ?? fillerFaults(store, config);
   return wrong ? { wrong } : { at };
 }

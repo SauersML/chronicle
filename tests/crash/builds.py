@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-HEAD = 'c324729acc87db35e39237627cc15a8c623a2ea8'
+HEAD = '45e824bc32952df7edd67542dc0272334425fd9e'
 INDEX, LOG = 'src/records/index.rs', 'src/records/log.rs'
 SMALL = (INDEX, 'const BLOCK_ROWS: usize = 8 * 1024;', 'const BLOCK_ROWS: usize = 16;')
 BUILDS = {

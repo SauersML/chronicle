@@ -204,7 +204,7 @@ for (const [n, one] of images.entries()) {
     clone(source, target);
     const got = check(module, target, one, one.turns ? { turns: who === 'build' ? [PLAIN, BUILD] : [BUILD, PLAIN] } : {});
     const [short, detail] = verdict(got);
-    say(`${one.group}: ${one.name}${how ? ` (${how})` : ''}, opened by ${who}: ${short}${detail ? `: ${detail}` : ''}; calls ${got.shows ?? '?'} of ${one.from} to ${one.to}; ${got.openMs} ms, ${got.peakMiB} MiB${got.rebuilt ? `; indexes registered again: ${got.rebuilt}` : ''}`);
+    say(`${one.group}: ${one.name}${how ? ` (${how})` : ''}, opened by ${who}: ${short}${detail ? `: ${detail}` : ''}; calls ${got.shows ?? '?'} of ${one.from} to ${one.to}; ${got.openMs} ms, ${got.peakMiB} MiB${got.rebuilt ? `; indexes registered again: ${got.rebuilt}` : ''}${got.torn ? `; ${got.torn}` : ''}`);
     count(`${one.group}${one.strict ? '' : `, ${one.name}`}, opened by ${who}: ${short}${got.rebuilt ? ', an index had to be registered again' : ''}`);
     return { who, short, detail };
   });

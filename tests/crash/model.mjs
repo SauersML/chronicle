@@ -195,7 +195,7 @@ export function expected(m, masked) {
   const branches = Object.fromEntries(Object.entries(m.branches).map(([name, b]) => {
     const slots = Object.fromEntries(Object.keys(SLOTS).map(slot => [slot,
       slot === 'files' ? b.states.files ?? {} : Array.isArray(b.states[slot]) ? b.states[slot].map(mask) : b.states[slot] ?? null]));
-    return [name, { slots, lens: [b.states.log?.length ?? null, b.states.ids?.length ?? null, b.states.heavy ?? null, b.states.busy ?? null], records: b.records.map(mask),
+    return [name, { slots, parts: 'as the whole lists', lens: [b.states.log?.length ?? null, b.states.ids?.length ?? null, b.states.heavy ?? null, b.states.busy ?? null], records: b.records.map(mask),
       index: Object.fromEntries([0, 1, 2, 3, 4].map(k => [`k${k}`, (b.states.log ?? []).flatMap((one, at) => one.k === `k${k}` ? [at] : [])])) }];
   }));
   return { current: m.current, strategies: m.strategies, branches };
@@ -220,8 +220,24 @@ export function fillerFaults(store, { heavy, filler, spread }) {
 }
 
 export const apart = n => ({ s: n, t: `${n}/`.padEnd(200, 's') });
+const heavyItem = (n, { heavy, large }) => ({ n: -1, at: n * 7919 % heavy, ...(large && { s: wide(n) }) });
 export const wide = n => `${n}/`.padEnd(180, String(n));
 export const rebuilt = new Set();
+
+/** Parts of a list, read before anything reads it whole, each with what the whole list must hold there. */
+export function partsOf(at, slot) {
+  if (!('getStateSlice' in at)) return [];
+  const len = at.getStateLen(slot);
+  if (!len) return [];
+  const r = rng(`parts/${slot}/${len}`, 0);
+  const json = bytes => JSON.parse(bytes?.toString() ?? 'null');
+  const [from, one, count] = [r.int(len), r.int(len), 1 + r.int(9)];
+  const parts = [[`tail of 5 of ${len}`, json(at.getStateTail(slot, 5)), list => list.slice(-5)], [`${count} from ${from} of ${len}`, json(at.getStateSlice(slot, from, count)), list => list.slice(from, from + count)]];
+  if ('getStateItemJson' in at) parts.push([`item ${one} of ${len}`, at.getStateItemJson(slot, one), list => list[one]]);
+  if ('getStateItemsJson' in at) parts.push([`items ${len - 1}, 0 and ${one} of ${len}`, at.getStateItemsJson(slot, [len - 1, 0, one]), list => [list[len - 1], list[0], list[one]]]);
+  return parts.map(([what, got, want]) => ({ what: `${slot}, ${what}`, got, want }));
+}
+export const partsFault = (parts, list) => { const bad = parts.find(({ got, want }) => canonical(got ?? null) !== canonical(want(list) ?? null)); return bad ? `${bad.what}: a read in parts differs from the whole list` : null; };
 
 /** What is wrong with the burst's items and the field indexes of a large store. */
 export function burstFaults(store, config, model) {
@@ -229,7 +245,10 @@ export function burstFaults(store, config, model) {
   if (!burst) return null;
   const calls = busyCalls(config);
   const at = 'view' in store ? store.view('main') : store;
+  const parts = partsOf(at, 'busy');
   const items = at.getStateJson('busy') ?? [];
+  const apartFrom = partsFault(parts, items);
+  if (apartFrom) return apartFrom;
   const count = model.branches.main.states.busy ?? 0;
   if (items.length !== count) return `the busy list holds ${items.length} of ${count} items`;
   const wrong = items.findIndex((one, i) => canonical(one) !== canonical(OPS.busy.args(size, calls[i])));
@@ -266,8 +285,14 @@ export function observed(store, config, masked) {
     if (config.crowd && name.startsWith('crowd-')) continue;
     if (!config.views) store.switchBranch(name);
     const at = config.views ? store.view(name) : store;
+    // The large list is never read whole here: what it holds follows from each item's place.
+    const early = ['log', 'ids', ...(config.heavy ? ['heavy'] : [])].map(slot => [slot, partsOf(at, slot)]);
+    const large = { length: config.heavy, slice: (from, to = config.heavy) => Array.from({ length: Math.min(to, config.heavy) - (from < 0 ? config.heavy + from : from) }, (_, i) => heavyItem((from < 0 ? config.heavy + from : from) + i, config)) };
+    const largeList = new Proxy(large, { get: (all, key) => (typeof key === 'string' && /^\d+$/.test(key) ? heavyItem(Number(key), config) : all[key]) });
     const get = slot => at.getStateJson(slot) ?? null;
-    const slots = { log: get('log'), ids: get('ids')?.map(mask) ?? null, cfg: get('cfg'),
+    const whole = { log: get('log'), ids: get('ids'), heavy: largeList };
+    const parts = early.map(([slot, taken]) => partsFault(taken, whole[slot] ?? [])).find(Boolean) ?? 'as the whole lists';
+    const slots = { log: whole.log, ids: whole.ids?.map(mask) ?? null, cfg: get('cfg'),
       files: Object.fromEntries((at.getStateLen('files') === null ? [] : at.treeList('files')).map(({ path: file, ...rest }) => [file, rest])) };
     // A query by type gives up after reading four times its limit, so one on a large store starts past the filler.
     const past = config.heavy && head > config.filler ? { fromSequence: config.filler } : {};
@@ -282,7 +307,7 @@ export function observed(store, config, masked) {
         ? at.queryStateIndexEq(INDEXED.slot, INDEXED.field, `k${k}`, {}).toSorted((a, b) => a - b)
         : (slots.log ?? []).flatMap((one, i) => one.k === `k${k}` ? [i] : []);
     }
-    branches[name] = { slots, lens: [at.getStateLen('log') ?? null, at.getStateLen('ids') ?? null, config.heavy ? at.getStateLen('heavy') ?? null : null, config.burst ? at.getStateLen('busy') ?? null : null], records, index };
+    branches[name] = { slots, parts, lens: [at.getStateLen('log') ?? null, at.getStateLen('ids') ?? null, config.heavy ? at.getStateLen('heavy') ?? null : null, config.burst ? at.getStateLen('busy') ?? null : null], records, index };
   }
   if (!config.views) store.switchBranch(current);
   const strategies = Object.fromEntries(store.listStates().filter(({ id, strategy }) => strategy !== 'unknown' && !(config.crowd && id.startsWith('crowd/'))).map(({ id, strategy }) => [id, strategy]));

@@ -14,6 +14,7 @@ try { store = load(config.module).open({ path: config.copy }); } catch (error) {
 said.openMs = Date.now() - start;
 if (store && config.killed) {
   try { Object.assign(said, judge(store, config)); } catch (error) { said.readError = `${error.code ?? ''} ${error.message}`.slice(0, 240); }
+  if (said.wrong) said.recovery = store.recovery?.() ?? null;
   try { store.close(); } catch (error) { said.closeError = error.message.slice(0, 240); }
   if (rebuilt.size) said.rebuilt = [...rebuilt];
   said.peakMiB = Math.round(process.resourceUsage().maxRSS / 1024);
