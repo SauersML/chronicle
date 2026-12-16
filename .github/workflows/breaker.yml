@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [{"name": "0.25.1 port, every write", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "back": "v0.25.1", "host": true, "args": "--steps --back=cm-back --by-entry", "chronicle": "0.6.0"}, {"name": "0.25.1 port, every write, bun", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "back": "v0.25.1", "host": true, "args": "--steps --back=cm-back --by-entry", "chronicle": "0.6.0", "bun": "1.4.4"}, {"name": "0.25.1 port, every write, 0.6 build", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "back": "v0.25.1", "host": true, "args": "--steps --back=cm-back --by-entry", "chronicle": "0.6.0", "run": 49674578954}, {"name": "stock 0.25.1, every write", "repo": "anima-research/context-manager", "cm": "v0.25.1", "back": "v0.25.1", "host": true, "args": "--steps --back=cm-back", "chronicle": "0.6.0"}, {"name": "context-manager #532 with #531, every write", "repo": "anima-research/context-manager", "cm": "4df88257ebf11dd88a7f631ca827553223658ce3", "back": "72f5d9ff66aae1577adda15aeb821b7ae22458b5", "host": true, "args": "--steps --back=cm-back --by-entry", "chronicle": "0.8.0"}]
+        target: [{"name": "0.25.1 merge fix, merges, bun, 0.6 build", "repo": "anima-research/context-manager", "cm": "0b00ce9e37cfa772270d258cd3a291516aab6cfd", "host": true, "args": "--merges", "chronicle": "0.6.0", "bun": "1.4.4", "run": 49674578954}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { path: harness, persist-credentials: false }
@@ -22,13 +22,6 @@ jobs:
       - uses: actions/download-artifact@v4
         if: matrix.target.run
         with: { name: bindings-x86_64-unknown-linux-gnu, path: bindings, run-id: '${{ matrix.target.run }}', github-token: '${{ github.token }}' }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: matrix.target.back
-        with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.back }}', path: cm-back, persist-credentials: false }
-      - name: Build what a host would go back to
-        if: matrix.target.back
-        run: |
-          cd cm-back && git log -1 --format='%H %s' && npm ci && npm install --no-save --no-audit --no-fund @animalabs/chronicle@${{ matrix.target.chronicle }} && npm run build
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: matrix.target.cm
         with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.cm }}', path: cm, persist-credentials: false }

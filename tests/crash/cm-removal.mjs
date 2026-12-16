@@ -69,7 +69,11 @@ const base = mkdtempSync(join(tmpdir(), 'cm-crash-'));
 process.on('exit', () => rmSync(base, { recursive: true, force: true }));
 const problems = [];
 const tally = {};
-const note = (name, detail) => { tally[name] = (tally[name] ?? 0) + 1; if (name.startsWith('BAD') && problems.length < 40) problems.push(`${name}: ${detail}`); };
+// A job that runs out of time has at least printed what it found by then.
+let told = Date.now();
+const note = (name, detail) => {
+  if (Date.now() - told > 300_000) { told = Date.now(); console.log(`so far, ${new Date().toISOString().slice(11, 19)}: ${JSON.stringify(Object.fromEntries(Object.entries(tally).filter(([one]) => /^(ok|BAD)/.test(one))))}${problems.length ? ` ${problems.at(-1)}` : ''}`); }
+  tally[name] = (tally[name] ?? 0) + 1; if (name.startsWith('BAD') && problems.length < 40) problems.push(`${name}: ${detail}`); };
 
 function child(path, { build = own, ...options }) {
   const count = join(base, 'count');
@@ -189,6 +193,10 @@ async function merges() {
   }
   note(`what each kill left on the disk, as one fingerprint: ${left.digest('hex').slice(0, 12)}`, '');
 }
+
+// --only=small or --only=large takes the cases of 60 or of 900 rows, and --part=2/4 every fourth kill from the second on.
+const only = process.argv.find(one => one.startsWith('--only='))?.slice(7);
+const [part, parts] = (process.argv.find(one => one.startsWith('--part='))?.slice(7) ?? '1/1').split('/').map(Number);
 
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
 const LISTS = /autobio:(summaries|chunks|mergeQueue)$/;
@@ -375,6 +383,7 @@ async function besideAnother(builds, folded, row, copyOf) {
 if (process.argv.includes('--merges')) await merges();
 else if (process.argv.includes('--steps')) { try { await steps(); } catch (error) { note('BAD the steps themselves stopped', error.stack.slice(0, 700)); } }
 else for (const [mode, { presented, lets = false, single = false, count = 60 }] of Object.entries(MODES)) {
+  if (only && only !== (count > 60 ? 'large' : 'small')) continue;
   const folded = join(base, mode.replaceAll(/\W+/g, '-'));
   const cm = await open(folded);
   if (presented) cm.presentRows([]);
@@ -435,7 +444,7 @@ else for (const [mode, { presented, lets = false, single = false, count = 60 }] 
     if (whole.faults.length) note('BAD an uninterrupted removal leaves faults', `${label}: ${whole.faults.slice(0, 3)}`);
     note(`${label}: ${made} store writes: ${inOrder(order)}`, '');
     const wholeStates = everything(path);
-    for (let at = 0; at < made; at++) for (const again of [null, 0, 1, 3]) {
+    for (let at = part - 1; at < made; at += parts) for (const again of [null, 0, 1, 3]) {
       const copy = fresh('stopped');
       if (!child(copy, { mode, rows, at, during: 'removal' }).killed) { note('BAD the kill never came', `${label} ${at}`); continue; }
       if (again === null && at % 2) { const log = join(copy, 'records.log'); const extra = readFileSync(log).subarray(0, 40); writeFileSync(log, extra, { flag: 'a' }); }
