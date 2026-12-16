@@ -22,12 +22,12 @@ jobs:
           git worktree add -q --detach ../b/head 9eab97871d64b150a2317a7df6c6786a232d8095
           git worktree add -q --detach ../b/main 72f5d9ff66aae1577adda15aeb821b7ae22458b5
           for b in inst r1 head main; do (cd ../b/$b && npm ci --no-audit --no-fund >/dev/null 2>&1 && test -f dist/src/index.js && echo "RESULT build $b cm $(node -p 'require("./package.json").version') chronicle $(node -p 'require("@animalabs/chronicle/package.json").version')"); done
+          git clone -q https://github.com/anima-research/agent-framework.git ../af-src
+          for b in head main; do git -C ../af-src worktree add -q --detach ../b/af-$b da58b431; (cd ../b/af-$b && npm ci --no-audit --no-fund >/dev/null 2>&1; rm -r node_modules/@animalabs/context-manager/dist && cp -r ../$b/dist node_modules/@animalabs/context-manager/dist && test -f dist/src/index.js && echo "RESULT build af-$b framework $(node -p 'require("./package.json").version') with context-manager $(node -p 'require("./node_modules/@animalabs/context-manager/package.json").version') from $b"); done
       - name: probe
         run: bash probe/run.sh
-      - name: a child without the new slot
-        run: |
-          cd b/head && sed -i '/kvunified:presentation-leaf-base`,$/d' src/strategies/autobiographical.ts && git diff --stat | tail -1 && npx tsc
-          node --test dist/test/derive.test.js 2>&1 | grep -E "^# (pass|fail)|^    not ok|^not ok" | sed 's/^/RESULT derivationManifest without the base slot: /' || true
+      - name: the tests against broken copies
+        run: cd b/head && python3 ../../probe/mutate.py
   prompt:
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -10,12 +10,18 @@ for w in inst r1 head; do
   cp -r $T/$w $T/$w-null;  n digest $w $T/$w-null before; K=$P/clear-kvunified-receipts.mjs
   for c in "" "--apply $T/$w-old.json"; do node $K $GITHUB_WORKSPACE/b/$w $T/$w-null $c 2>&1 | sed "s/^/RESULT recipe ($w store${c:+, --apply}): /"; n digest $w $T/$w-null "after${c:+ --apply}"; done
   node $K $GITHUB_WORKSPACE/b/$w $T/$w-null --apply $T/$w-old2.json 2>&1 | sed "s/^/RESULT recipe ($w store, --apply again): /"; node $K $GITHUB_WORKSPACE/b/$w $T/nowhere 2>&1 | grep -m1 Error | sed "s/^/RESULT recipe (no such store): /"
+  cp -r $T/$w $T/$w-held; node $P/hold.mjs $w $T/$w-held 2>/dev/null & while [ ! -e $T/$w-held.held ]; do sleep 0.2; done
+  node $K $GITHUB_WORKSPACE/b/$w $T/$w-held --apply $T/$w-held.json 2>&1 | grep -E "Error|cleared|to clear" | head -3 | sed "s/^/RESULT recipe ($w store, held open by another process): /"; wait
   n try main $T/$w-null "E. $w store, all four null"; n moves main $T/$w-null "E. $w store, all four null"
   n try main $T/$w-null "F. $w store, all four null, presenting" present; n try main $T/$w-null "F2. the same again"
   for r in inst r1 head; do cp -r $T/$w-null $T/$w-back-$r; n try $r $T/$w-back-$r "G. $w store, null, main wrote, back on $r" present; n try $r $T/$w-back-$r "G2. the same again"; n try head $T/$w-back-$r "G3. and then on head"; done
   cp -r $T/$w $T/$w-v2;    n clear $w $T/$w-v2 v2; n try main $T/$w-v2 "H. $w store, all four rewritten as format 2" present; n try main $T/$w-v2 "H2. the same again"
 done
 n moves head $T/head "I. head store"
+n af af-head $T/af write "J. framework on #511 writes"
+cp -r $T/af $T/af-1; cp $T/af.ids $T/af-1.ids; n af af-head $T/af-1 open "J1. framework on #511"
+cp -r $T/af $T/af-2; cp $T/af.ids $T/af-2.ids; n af af-main $T/af-2 open "J2. framework on main, not cleared"
+cp -r $T/af $T/af-3; cp $T/af.ids $T/af-3.ids; node $P/clear-kvunified-receipts.mjs $GITHUB_WORKSPACE/b/main $T/af-3 --apply $T/af-3.json | sed "s/^/RESULT J3 recipe: /"; n af af-main $T/af-3 open "J3. framework on main, cleared"
 mkdir -p $T/cost; n cost write $T/cost
 for m in stay null v2; do cp -r $T/cost $T/cost-$m; done
 for m in null v2; do for s in $T/cost-$m/stop*[0-9]; do n clear head $s $m >/dev/null; done; done

@@ -34,7 +34,7 @@ export const strategy = (cm) => new cm.AutobiographicalStrategy({
     adoptEpsilon: Number(process.env.EPS ?? 3000), treeifyNonContiguousSummaries: false, preserveGapBearingSummaries: false,
   },
 });
-let minted = 0;
+export let minted = 0;
 export const membrane = () => ({ complete: async (r) => {
   const n = sha([r.messages.length, r.messages.at(-2), minted++]);
   const text = `Memory ${n}: ` + Array.from({ length: 45 }, (_, i) => `m${n.slice(0, 4)}${i}`).join(' ');
