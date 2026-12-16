@@ -92,7 +92,7 @@ if (process.argv[3] === '--child') {
   if (during === 'removal') { made = dieBefore(at, count); if (watch) watchLog(path, watch, () => made() === at); if (early) release = holdSummaries(); MODES[mode].out(cm, rows); }
   release();
   // The last kill comes after every write, before the close.
-  if (toTheEnd && at === made()) process.kill(process.pid, 'SIGKILL');
+  if (toTheEnd && during !== 'folding' && at === made()) process.kill(process.pid, 'SIGKILL');
   if (during === 'folding') {
     made = dieBefore(at, count);
     if (astray) {
@@ -225,7 +225,7 @@ async function merges() {
       const copy = fresh();
       if (!child(copy, { mode: 'presented, retractRows', rows: [], at, during: 'folding', astray: true, toTheEnd: true }).killed) { note('BAD the kill never came', `marks astray ${at}`); continue; }
       const found = overwritten(stored(copy), end);
-      note(at === mark1 ? `marks astray, killed before the first: ${found ? 'BAD reported too early' : 'nothing found, as it should be'}` : `marks astray, killed after the first: ${found ? 'caught' : 'not caught'}`);
+      note(at === mark1 ? (found ? 'BAD a fault was reported before any mark went astray' : 'marks astray, killed before the first: nothing found, as it should be') : `marks astray, killed after the first: ${found ? 'caught' : 'not caught'}`, found);
       if (at > mark1 && !found) missed++;
     }
     if (missed || mark1 < 0) note('BAD marks astray were not caught, so this test proves too little', `${missed} of ${made - mark1}`);
