@@ -114,6 +114,15 @@ async function look(path, gone, { settle = false, lets = true } = {}) {
 /** The same for two builds that fold the same rows into the same memories. */
 const mark = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 12);
 
+/** The stored summaries as they are on the disk, read from a copy so that nothing repairs them first. */
+function stored(path) {
+  const copy = join(base, 'as-left');
+  rmSync(copy, { recursive: true, force: true });
+  cpSync(path, copy, { recursive: true });
+  const store = JsStore.open({ path: copy });
+  try { return (store.getStateJson('agent/autobio:summaries') ?? []).map(one => ({ id: one.id, holds: mark([one.level, one.sourceIds, one.content]), parent: one.parentId ?? one.mergedInto ?? null })); } finally { store.close(); }
+}
+
 /** How many summaries a merged one is made of without naming it as their parent. */
 const unmarked = ({ summaries }) => { const parent = new Map(summaries.map(([id, , , up]) => [id, up])); return summaries.filter(([, level]) => level > 1).flatMap(([id, , from]) => from.filter(one => parent.get(one) !== id)).length; };
 
@@ -127,6 +136,8 @@ async function merges() {
   const fresh = () => { const copy = join(base, 'folding'); rmSync(copy, { recursive: true, force: true }); cpSync(start, copy, { recursive: true }); return copy; };
   const path = fresh();
   const { made } = child(path, { mode: 'presented, retractRows', rows: [], at: -1, during: 'folding' });
+  const end = new Map(stored(path).map(one => [one.id, one]));
+  const left = createHash('sha256');
   const whole = await look(path, []);
   const merged = whole.memories.summaries.filter(([, level]) => level > 1).length;
   if (!merged) throw new Error('premise: the folding merges');
@@ -137,9 +148,16 @@ async function merges() {
     const at = Math.floor(n);
     const copy = fresh();
     if (!child(copy, { mode: 'presented, retractRows', rows: [], at, during: 'folding' }).killed) { note('BAD the kill never came', `folding ${at}`); continue; }
-    const left = again === null ? 0 : 1;
-    if (left && !child(copy, { mode: 'presented, retractRows', rows: [], at: again, during: 'repair' }).killed) continue;
-    const where = `folding, killed before write ${at} of ${made}${left ? ` and again before write ${again} of the next open` : ''}`;
+    if (again === null) {
+      // Each entry must already be what it is at the end, but for a mark still to come: a mark at a wrong place would replace a neighbour.
+      const now = stored(copy);
+      left.update(JSON.stringify([at, now]));
+      const wrong = now.find(one => { const last = end.get(one.id); return !last || last.holds !== one.holds || (one.parent && one.parent !== last.parent); });
+      if (wrong || new Set(now.map(one => one.id)).size !== now.length) note('BAD a stored summary was overwritten', `folding, killed before write ${at}: ${wrong?.id ?? 'one is there twice'}`);
+      else if (now.some(one => one.parent) && unmarked({ summaries: now.map(one => [one.id, 0, [], one.parent]) }) === 0) note('kills with some marks made', '');
+    }
+    if (again !== null && !child(copy, { mode: 'presented, retractRows', rows: [], at: again, during: 'repair' }).killed) continue;
+    const where = `folding, killed before write ${at} of ${made}${again !== null ? ` and again before write ${again} of the next open` : ''}`;
     try {
       const after = await look(copy, []);
       if (after.faults.length) note('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
@@ -150,6 +168,7 @@ async function merges() {
       else note(same(done.memories, whole.memories) ? 'ok, folded on to the same memories' : 'ok, folded on to other summaries over the same rows', where);
     } catch (error) { note('BAD the store does not open or fold', `${where}: ${error.message.slice(0, 300)}`); }
   }
+  note(`what each kill left on the disk, as one fingerprint: ${left.digest('hex').slice(0, 12)}`, '');
 }
 
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
