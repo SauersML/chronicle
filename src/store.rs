@@ -115,6 +115,14 @@ const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY;
 /// every MANIFEST holds.
 const MANIFEST_HEADER_LEN: u64 = STORE_MAGIC.len() as u64 + 1;
 
+/// The size of `state.bin` and `state-indexes.bin` together up to which every
+/// `sync` saves them.
+const MIN_AMORTIZED_CHECKPOINT: u64 = 1 << 20;
+
+/// The state updates since the last save from which `sync` saves both files
+/// however little the log has grown, as an open replays each of them.
+const MAX_UNSAVED_UPDATES: u32 = 10_000;
+
 /// Admission state protected by the store's write mutex.
 #[derive(Default)]
 struct WriteState {
@@ -124,6 +132,13 @@ struct WriteState {
     /// registration or metadata mutation saves the checkpoint again before
     /// it changes anything.
     checkpoint_required: bool,
+
+    /// The log length from which `sync` saves the checkpoint again. Until
+    /// then it only fsyncs the log, whose tail the next open replays.
+    checkpoint_due: u64,
+
+    /// State updates recorded since the last save.
+    unsaved_updates: u32,
 
     /// The branch creation or deletion whose own checkpoint is running.
     /// Subscribers hear of it once that checkpoint succeeds.
@@ -1614,6 +1629,7 @@ impl Store {
             &operation,
             content_preserving,
         )?;
+        write.unsaved_updates = write.unsaved_updates.saturating_add(1);
 
         // Update indices
         self.index.add(
@@ -1975,8 +1991,8 @@ impl Store {
     /// batched append does, and the head keeps that count: a count that a
     /// release before 0.5.0 stored, one that a `DeltaSnapshot` the caller
     /// wrote left, and one on a branch an earlier release damaged can be
-    /// off. The store saves its checks at each sync, in `state.bin`, so a
-    /// list counted before a sync isn't counted again after an open, unless a
+    /// off. The store saves its checks with `state.bin`, so a
+    /// list counted before a save isn't counted again after an open, unless a
     /// later write left its head unchecked. A value that
     /// doesn't materialize as a JSON array has no items to count, and the
     /// stored count is returned. An error reading the log for the count (an
@@ -2674,8 +2690,13 @@ impl Store {
         let mut write = self.write_lock.lock();
         self.retry_metadata_checkpoint(&mut write)?;
         self.branch_by_id(branch_id)?;
-        self.state
-            .register_field_index(branch_id, state_id, field_path, kind)
+        let before = self.state.field_index_generation();
+        let registered = self.state.register_field_index(branch_id, state_id, field_path, kind);
+        // The log holds no registration to replay: the next sync saves it.
+        if self.state.field_index_generation() != before {
+            write.checkpoint_due = 0;
+        }
+        registered
     }
 
     /// Query ordinals of a registered `Number` field index within
@@ -3369,7 +3390,14 @@ impl Store {
     /// Sync all data to disk.
     ///
     /// Flushes the record log and publishes the metadata checkpoints
-    /// (`state.bin`, `state-indexes.bin` and `branches.bin`). A failure to
+    /// (`state.bin`, `state-indexes.bin` and `branches.bin`). Every save
+    /// rewrites them whole, so once the first two pass 1 MiB together, a call
+    /// publishes the three only when the log has grown by the size of those
+    /// two, or by 10,000 state updates, since the last time. Until then an
+    /// open replays the updates from the log. What the log doesn't hold is
+    /// published by the next call all the same: a new field index, a deleted
+    /// branch's heads leaving `state.bin`, and a file that is gone or
+    /// replaced. [`Store::checkpoint`] and a drop always publish. A failure to
     /// save `state-indexes.bin` is only logged: it says which fields are
     /// registered for searches, and `register_state_field_index` registers a
     /// missing one again.
@@ -3457,8 +3485,28 @@ impl Store {
     /// and the parents that `create` made, even after a registration or a
     /// branch change has saved its checkpoint.
     pub fn sync(&self) -> Result<()> {
+        self.sync_with(false)
+    }
+
+    /// `sync`, publishing the metadata checkpoints however little the log has
+    /// grown.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.sync_with(true)
+    }
+
+    fn sync_with(&self, checkpoint: bool) -> Result<()> {
         let mut write = self.write_lock.lock();
-        self.sync_locked(&mut write)?;
+        if checkpoint
+            || write.checkpoint_required
+            || self.log.size() >= write.checkpoint_due
+            || write.unsaved_updates >= MAX_UNSAVED_UPDATES
+            || self.state.saved_len().is_none()
+            || !self.branches.is_saved()
+        {
+            self.sync_locked(&mut write)?;
+        } else {
+            self.log.sync()?;
+        }
         let in_sync = |error: std::io::Error| std::io::Error::new(error.kind(), format!("sync: {error}"));
         if !write.names_synced {
             let mut devices = crate::atomic_file::Devices::default();
@@ -3563,8 +3611,15 @@ impl Store {
         // Deleted branches are now gone from branches.bin, so their chain
         // heads can go too (see `StateManager::retire_branch` for why not
         // before). They drop out of state.bin at the next sync.
-        self.state.purge_retired_branches();
+        let purged = self.state.purge_retired_branches();
         write.checkpoint_required = false;
+        write.unsaved_updates = 0;
+        let saved = self.state.saved_len().unwrap_or(0);
+        write.checkpoint_due = if purged == 0 && saved > MIN_AMORTIZED_CHECKPOINT {
+            self.log.size() + saved
+        } else {
+            0
+        };
         match write.pending_branch_event.take() {
             Some(BranchEvent::Created { branch, parent }) => {
                 self.subscriptions.broadcast_branch_created(&branch, parent)
@@ -4180,7 +4235,7 @@ fn lock_error(error: std::io::Error) -> StoreError {
 impl Drop for Store {
     fn drop(&mut self) {
         // Best-effort sync on drop. Nothing else would report its failure.
-        if let Err(error) = self.sync() {
+        if let Err(error) = self.checkpoint() {
             tracing::warn!(
                 %error,
                 path = %self.config.path.display(),
