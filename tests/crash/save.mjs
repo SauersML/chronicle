@@ -162,7 +162,7 @@ for (const mode of ['whole', 'lost', ...Array(2).fill(['cut', 'zeros', 'hole']).
 }
 if (IDX) {
   const idx = (name, make) => image('records.idx just extended', name, IDX, IDX, (target, r) => { clone(idxAfter, target); return make(join(target, RECORDS), r); }, true, true);
-  for (const shape of ['absent', 'empty', 'whole']) idx(shape, to => part(join(idxAfter, RECORDS), to, shape));
+  for (const shape of ['absent', 'empty', 'whole']) idx(shape, (to, r) => part(join(idxAfter, RECORDS), to, shape, r));
   idx('as it was before', to => { rmSync(to); copyFileSync(join(idxBefore, RECORDS), to); });
   for (const shape of ['cut', 'short', 'zeros', 'hole', 'hole']) idx(`its newest part, ${shape}`, (to, r) => part(join(idxAfter, RECORDS), to, shape, r, idxAt(IDX - 1)));
   for (const shape of ['cut', 'zeros', 'hole', 'hole']) idx(`anywhere, ${shape}`, (to, r) => part(join(idxAfter, RECORDS), to, shape, r));
