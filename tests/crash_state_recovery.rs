@@ -264,6 +264,8 @@ fn crash_writer() {
         "deferred" => {
             // Names of 1,000 bytes make state.bin pass 1 MiB, so the syncs
             // after the first leave it, and the open replays both branches.
+            // A delta snapshot would make them save.
+            store.set_auto_snapshot(false);
             for n in 0..10 {
                 append(&store, "items", json!({"n": n}));
             }

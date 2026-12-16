@@ -308,6 +308,30 @@ fn ten_thousand_updates_are_saved_however_little_the_log_grew() {
     assert!(store.checkpoint_encode_count() > saved);
 }
 
+/// An open can't tell whether a delta snapshot left the list as it was, so
+/// replaying one would cost a read of the whole list at its next length read.
+#[test]
+fn a_list_with_a_new_delta_snapshot_keeps_its_count_through_a_crash() {
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir, 100);
+    add_long_names(&store, 1100);
+    store.sync().unwrap();
+    let saved = store.checkpoint_encode_count();
+    for i in 100..160 {
+        append_one(&store, i);
+        store.sync().unwrap();
+    }
+    let encodes = store.checkpoint_encode_count() - saved;
+
+    let crashed = dir.path().join("crashed");
+    copy_store(&dir.path().join("store"), &crashed);
+    let reopened = Store::open(StoreConfig { path: crashed, blob_cache_size: 100, create_if_missing: false }).unwrap();
+    let rebuilds = reopened.state_reconstruction_count();
+    assert_eq!(reopened.get_state_len("messages").unwrap(), Some(160));
+    assert_eq!(reopened.state_reconstruction_count(), rebuilds, "the length read counted the list again");
+    assert!(encodes <= 4, "60 syncs saved for more than the delta snapshots: {encodes} encodes");
+}
+
 #[test]
 fn a_drop_saves_what_a_sync_left() {
     let dir = TempDir::new().unwrap();
