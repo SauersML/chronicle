@@ -1630,6 +1630,11 @@ impl Store {
             content_preserving,
         )?;
         write.unsaved_updates = write.unsaved_updates.saturating_add(1);
+        // A replayed delta snapshot leaves the list's count unchecked, and the
+        // next length read would read the whole list. So the next sync saves.
+        if matches!(operation, StateOperation::DeltaSnapshot(_)) {
+            write.checkpoint_due = 0;
+        }
 
         // Update indices
         self.index.add(
@@ -3406,12 +3411,12 @@ impl Store {
     /// Flushes the record log and publishes the metadata checkpoints
     /// (`state.bin`, `state-indexes.bin` and `branches.bin`). Every save
     /// rewrites them whole, so once the first two pass 1 MiB together, a call
-    /// publishes the three only when the log has grown by the size of those
-    /// two, or by 10,000 state updates, since the last time. Until then an
-    /// open replays the updates from the log. What the log doesn't hold is
-    /// published by the next call all the same: a new field index, a deleted
-    /// branch's heads leaving `state.bin`, and a file that is gone or
-    /// replaced. [`Store::checkpoint`] and a drop always publish. A failure to
+    /// publishes the three only when, since the last time, the log has grown by
+    /// the size of those two or by 10,000 state updates, or a list got a delta
+    /// snapshot. Until then an open replays the updates from the log. What the
+    /// log doesn't hold is published by the next call all the same: a new field
+    /// index, a deleted branch's heads leaving `state.bin`, and a file that is
+    /// gone or replaced. [`Store::checkpoint`] and a drop always publish. A failure to
     /// save `state-indexes.bin` is only logged: field indexes are derived, and
     /// `register_state_field_index` rebuilds a missing or stale one.
     ///
