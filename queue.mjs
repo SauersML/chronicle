@@ -46,7 +46,8 @@ function judge(was, now, did) {
   }
   const owner = new Map();
   for (const x of now.summaries) for (const id of x.sources) { const k = `${x.level} ${id}`; if (owner.has(k)) bad.push(`${id} is under both ${owner.get(k)} and ${x.id}`); owner.set(k, x.id); }
-  for (const c of was.queued) for (const id of c) if (!owner.has(`1 ${id}`)) bad.push(`waiting message ${id} has no summary`);
+  // A prompt can ask for the newest chunk, which is otherwise held back; no build remembers that over a restart.
+  for (const c of was.queued) if (!was.askedFor?.includes(c.at(-1))) for (const id of c) if (!owner.has(`1 ${id}`)) bad.push(`waiting message ${id} has no summary`);
   for (const [id, h] of Object.entries(was.messages)) if (now.messages[id] !== h) bad.push(`message ${id} changed or gone`);
   if (Object.keys(now.messages).length !== Object.keys(was.messages).length) bad.push('the number of messages changed');
   for (const x of was.summaries) {
@@ -99,11 +100,14 @@ if (what === 'stop') {
       for (let i = 0; i < 60 && (refused ? !m.isReady() && !tried() : s.compressionQueue.length > 0) && !enough(round < 5 ? 2 : 1); i++) await m.tick();
     }
     if (robin) await speak();
-    const { queued } = read(a, store, ns);
+    const mergeOut = robin && branch === 'fork-silent'; // here the call that is out when it stops is a merge's
+    if (mergeOut) for (let i = 0; i < 80 && s.compressionQueue.length > 0; i++) await m.tick();
+    const { queued } = read(a, store, ns), held = s.heldBackChunks(1);
+    const askedFor = s.compressionQueue.filter((i) => held.has(i)).map((i) => s.chunks[i].messages.at(-1).id).filter((id) => s._demandedL1Chunks.has(id));
     if (robin) { mode.hang = true; m.tick().catch(() => {}); await new Promise((r) => setTimeout(r, 50)); } // stopped while a call is out
-    const r = left[`${branch} ${ns}`] = { ...read(a, store, ns), queued };
-    if (!r.stored.length || !r.queued.length || (refused && !tried())) empty++;
-    out(`stopped by ${build} | ${branch} ${ns}`, { mergesWaiting: r.stored.length, levels: r.stored.map((x) => x.level).join(','), triedBefore: r.stored.filter((x) => x.attempts > 0).length, storedAsInMemory: same(r.queue, r.stored), chunksWaiting: r.queued.length, callOut: mode.hung, receiptFormat: store.getStateJson(ns + RECEIPT)?.format ?? null });
+    const r = left[`${branch} ${ns}`] = { ...read(a, store, ns), queued, askedFor };
+    if (!r.stored.length || (mergeOut ? mode.hung !== 'merge' : !r.queued.length) || (refused && !tried())) empty++;
+    out(`stopped by ${build} | ${branch} ${ns}`, { mergesWaiting: r.stored.length, levels: r.stored.map((x) => x.level).join(','), triedBefore: r.stored.filter((x) => x.attempts > 0).length, storedAsInMemory: same(r.queue, r.stored), chunksWaiting: r.queued.length, onlyBecauseAPromptAsked: askedFor.length, callOut: mode.hung, receiptFormat: store.getStateJson(ns + RECEIPT)?.format ?? null });
     m.close();
   }
   // A branch made while merges wait carries them too.
@@ -122,7 +126,7 @@ for (const [branch, ns] of pairs(store)) {
   store.switchBranch(branch); const key = `${branch} ${ns}`, w = was[key]; t.pairs++;
   try { const a = await open(L, store, ns), r = read(a, store, ns); a.m.close();
     if (same(r.queue, w.stored)) t.queueReadTheSame++; else queueDiffers.push(`${key}: ${JSON.stringify(group(w.stored))} -> ${JSON.stringify(group(r.queue))}`);
-    if (same(r.queued, w.queued)) t.chunksReadTheSame++; if (same([r.messages, r.summaries], [w.messages, w.summaries])) t.olderReadTheSame++;
+    if (same(r.queued, w.queued)) t.chunksReadTheSame++; else if (same(r.queued, w.queued.filter((c) => !w.askedFor.includes(c.at(-1))))) t.chunksTheSameButTheOneAskedFor = (t.chunksTheSameButTheOneAskedFor ?? 0) + 1; if (same([r.messages, r.summaries], [w.messages, w.summaries])) t.olderReadTheSame++;
   } catch (e) { bad[key] = [`REFUSED ${e.name}: ${e.message.slice(0, 300)}`]; }
 }
 store.switchBranch(home);
