@@ -3,21 +3,21 @@
 //   overlap.mjs carry <from> <to>      half a session with one build, stopped as it stands, the rest with the other
 import { load, heard, out } from './lib.mjs';
 const [what, first, second] = process.argv.slice(2);
-const SEEDS = 12, ROUNDS = 90, T = process.env.RUNNER_TEMP;
+const SEEDS = 20, LAGS = [2, 'varied'], ROUNDS = 90, T = process.env.RUNNER_TEMP;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // The host's settings for a subagent.
 const settings = { headWindowTokens: 2000, recentWindowTokens: 80000, compressionModel: 'stub', autoTickOnNewMessage: true, maxMessageTokens: 10000, summaryParticipant: 'scout' };
 const TOOLS = ['files:read', 'web:search', 'mcpl:query', 'lessons:create'].map((name) => ({ name, description: name, inputSchema: { type: 'object', properties: {} } }));
 const random = (seed) => () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
 
-/** A summarizer whose answer comes `lag` messages after it was asked; at 0 it answers at once. */
+/** A summarizer whose answer comes `lag` messages after it was asked; at 0 it answers at once. 'varied': 1 to 5, about 2 on average. */
 function summarizer(lag) {
-  let now = 0, n = 0; const waiting = [];
+  let now = 0, n = 0; const waiting = [], rnd = random(77), takes = () => lag !== 'varied' ? lag : [1, 1, 1, 1, 2, 2, 2, 3, 3, 5][Math.floor(rnd() * 10)];
   const answer = () => { const text = `Memory ${++n}: ` + 'we looked and found a thing worth keeping. '.repeat(20); return { content: [{ type: 'text', text }], rawAssistantText: text, toolCalls: [], toolResults: [], stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 100 }, details: {}, raw: { response: {} } }; };
   return {
     waiting, calls: () => n,
-    membrane: { complete: async () => lag === 0 ? answer() : new Promise((go) => waiting.push({ at: now, go: () => go(answer()) })) },
-    step(all = false) { now++; for (const w of waiting.splice(0)) if (all || now - w.at >= lag) w.go(); else waiting.push(w); },
+    membrane: { complete: async () => lag === 0 ? answer() : new Promise((go) => waiting.push({ due: now + takes(), go: () => go(answer()) })) },
+    step(all = false) { now++; for (const w of waiting.splice(0)) if (all || now >= w.due) w.go(); else waiting.push(w); },
   };
 }
 async function open(L, path, lag) {
@@ -62,14 +62,16 @@ async function sessions(label, shape, lag, run) {
   for (let seed = 1; seed <= SEEDS; seed++) {
     const from = heard.length;
     try {
-      const seen = await run(seed), said = refusals(from);
+      let seen = {}, thrown; try { seen = await run(seed); } catch (e) { thrown = e; }
+      const said = refusals(from);
       const evicted = heard.slice(from).some((l) => l.includes('recent-window eviction dropped'));
       if (evicted) { evicting++; if (!said.length) evictingUnrefused++; }
       if (said.length) firsts[said[0]] = (firsts[said[0]] ?? 0) + 1;
       lines += said.length; if (said.length) withRefusals++; if (seen.refusedChunks) left++;
       for (const r of said) ratios[r] = (ratios[r] ?? 0) + 1;
       for (const [k, v] of Object.entries(seen)) sum[k] = (sum[k] ?? 0) + v;
-    } catch (e) { failed.push(`${seed}: ${e.message.slice(0, 160)}`); }
+      if (thrown) throw thrown;
+    } catch (e) { failed.push(`${seed} at line ${e.stack?.match(/overlap\.mjs:(\d+)/)?.[1]}: ${e.message.slice(0, 60)}`); }
   }
   const top = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([r, n]) => `${r} x${n}`).join(', ');
   out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: SEEDS, withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), ...(failed.length ? { failed } : {}) });
@@ -78,7 +80,7 @@ let serial = 0;
 const SHAPES = ['one call', 'results together', 'results apart', 'a message in between'];
 if (what === 'run') {
   const L = await load(first);
-  for (const shape of SHAPES) for (const lag of [0, 1, 3]) await sessions(`overlap ${first}`, shape, lag, async (seed) => {
+  for (const shape of SHAPES) for (const lag of LAGS) await sessions(`overlap ${first}`, shape, lag, async (seed) => {
     const a = await open(L, `${T}/ov-${first}-${serial++}`, lag), rnd = random(seed);
     a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
     for (let n = 0; n < ROUNDS; n++) await round(a, shape, rnd, n);
@@ -86,7 +88,7 @@ if (what === 'run') {
   });
 } else {
   const [A, B] = [await load(first), await load(second)];
-  for (const shape of SHAPES) for (const lag of [0, 1, 3]) await sessions(`overlap ${first} then ${second}`, shape, lag, async (seed) => {
+  for (const shape of SHAPES) for (const lag of LAGS) await sessions(`overlap ${first} then ${second}`, shape, lag, async (seed) => {
     const path = `${T}/ov-${first}-${second}-${serial++}`, rnd = random(seed); let a = await open(A, path, lag);
     a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
     for (let n = 0; n < ROUNDS / 2; n++) await round(a, shape, rnd, n);
