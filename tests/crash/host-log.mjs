@@ -204,7 +204,8 @@ for (const who of ['patched', 'stock']) for (let round = 0; round < 10; round++)
   const next = await start(roots[who], data);
   const more = await next.turn(false);
   await next.kill();
-  if (late.length === 0) judge(`${who}, killed near its write, round ${round}`, roots[who], data, [...calls, cut, ...more], cut);
+  if (late.length) note('a round near the write not judged: the host called again before the kill');
+  else judge(`${who}, killed near its write, round ${round}`, roots[who], data, [...calls, cut, ...more], cut);
 } catch (error) { onRefused = null; note('BAD a round near the write failed', `${who} ${round}: ${error.message.slice(0, 600)}`); }
 
 // The wrapper alone, killed at random while it writes lines of about 6 MB, so that many kills land inside one.

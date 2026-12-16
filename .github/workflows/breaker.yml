@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [{"name": "0.25.1 port, control without repairs, bun", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "back": "v0.25.1", "host": true, "args": "--steps --back=cm-back --by-entry --control", "chronicle": "0.6.0", "bun": "1.4.4"}]
+        target: [{"name": "0.25.1 port, broken on purpose, bun", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "back": "v0.25.1", "host": true, "args": "--steps --back=cm-back --by-entry --control", "chronicle": "0.6.0", "bun": "1.4.4"}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { path: harness, persist-credentials: false }

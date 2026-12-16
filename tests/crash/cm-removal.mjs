@@ -49,15 +49,32 @@ function dieBefore(at, countFile) {
   return () => made;
 }
 
+/** Broken on purpose: the writes to the summaries wait until the chunk records are written, so the records say too early that it is done. */
+function holdSummaries() {
+  const waiting = [];
+  const release = () => { for (const write of waiting.splice(0)) write(); };
+  for (const name of writesOf(JsStore)) {
+    const real = JsStore.prototype[name];
+    JsStore.prototype[name] = function (...args) {
+      if (/autobio:summaries$/.test(String(args[0])) && /^(set|edit|redact)/.test(name)) { waiting.push(() => real.apply(this, args)); return undefined; }
+      if (/autobio:mergeQueue$/.test(String(args[0]))) release();
+      return real.apply(this, args);
+    };
+  }
+  return release;
+}
+
 const HOST = process.argv.includes('--host');
 console.error = console.warn = () => {};
 if (process.argv[3] === '--child') {
-  const { path, mode, rows, at, during, count, toTheEnd } = JSON.parse(process.argv[4]);
+  const { path, mode, rows, at, during, count, toTheEnd, early } = JSON.parse(process.argv[4]);
   if (during === 'two writers') await twoWriters(path, rows, at, count);
   let made;
-  if (during === 'repair') made = dieBefore(at, count);
+  let release = () => {};
+  if (during === 'repair') { made = dieBefore(at, count); if (early) release = holdSummaries(); }
   const cm = await open(path);
-  if (during === 'removal') { made = dieBefore(at, count); MODES[mode].out(cm, rows); }
+  if (during === 'removal') { made = dieBefore(at, count); if (early) release = holdSummaries(); MODES[mode].out(cm, rows); }
+  release();
   // The last kill comes after every write, before the close.
   if (toTheEnd && at === made()) process.kill(process.pid, 'SIGKILL');
   if (during === 'folding') { dieBefore(at, count); await drain(cm); }
@@ -201,14 +218,28 @@ const [part, parts] = (process.argv.find(one => one.startsWith('--part='))?.slic
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
 const LISTS = /autobio:(summaries|chunks|mergeQueue)$/;
 
-/** The writes one start makes to the lists, by either build. */
-async function repairsOf(path, build) {
+/** Runs `work` while `each` stands in for every write to the lists, by its name, its number and the real call. */
+async function between(build, each, work) {
   const proto = build.JsStore.prototype;
-  const wrote = [];
   const real = Object.fromEntries(writesOf(build.JsStore).map(name => [name, proto[name]]));
-  for (const [name, call] of Object.entries(real)) proto[name] = function (...args) { if (LISTS.test(String(args[0]))) wrote.push(`${name} ${args[0]}`); return call.apply(this, args); };
-  try { (await open(path, { build })).close(); } finally { Object.assign(proto, real); }
-  return inOrder(wrote);
+  let n = 0;
+  for (const [name, call] of Object.entries(real)) proto[name] = function (...args) { return LISTS.test(String(args[0])) ? each(`${name} ${args[0]}`, n++, () => call.apply(this, args)) : call.apply(this, args); };
+  try { return await work(); } finally { Object.assign(proto, real); }
+}
+/** The writes one start makes to the lists, by either build. */
+async function writesAtStart(path, build) {
+  const wrote = [];
+  await between(build, (name, _, write) => { wrote.push(name); return write(); }, async () => (await open(path, { build })).close());
+  return wrote;
+}
+const repairsOf = async (path, build) => inOrder(await writesAtStart(path, build));
+/** Broken on purpose: the start doesn't look for a removal that was recorded and not finished. */
+async function unfinished(work) {
+  const proto = AutobiographicalStrategy.prototype;
+  const real = ['releaseRowsThatLeft', 'demoteSplitSummaries'].map(name => [name, proto[name]]);
+  if (real.some(([, call]) => typeof call !== 'function')) throw new Error('premise: the start has the two steps that finish a let-go');
+  for (const [name] of real) proto[name] = () => {};
+  try { return await work(); } finally { for (const [name, call] of real) proto[name] = call; }
 }
 
 /**
@@ -293,9 +324,9 @@ async function steps() {
     const listsOf = states => JSON.stringify([...states].filter(([id]) => LISTS.test(id)).sort());
     const ends = [listsOf(everything(copyOf(from, 'origin'))), listsOf(wholeStates)];
 
-    const judge = async (copy, build, where, { config, say = note } = {}) => {
+    const judge = async (copy, build, where, { config, say = note, around = work => work() } = {}) => {
       try {
-        const after = await look(copy, gone, { host: false, build, config });
+        const after = await around(() => look(copy, gone, { host: false, build, config }));
         const none = before && same(after.memories, before.memories) && after.removed === 0;
         if (after.faults.length) say('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
         if (after.rows !== (none ? before : whole).rows) say('BAD rows are missing', `${where}: ${after.rows} of ${whole.rows}`);
@@ -317,7 +348,7 @@ async function steps() {
       } catch (error) { say('BAD the store does not open or fold', `${where}: ${error.message.slice(0, 300)}`); }
     };
 
-    let caught = 0;
+    const caught = new Set();
     for (let n = 0; n <= made; n++) {
       const stopped = copyOf(from, `stopped-${n}`);
       const here = `${label}, killed ${n === made ? `after its ${made} writes` : `before write ${n} of ${made} (${order[n]})`}`;
@@ -326,11 +357,23 @@ async function steps() {
       const half = !ends.includes(listsOf(everything(copyOf(stopped, 'as-left'))));
       note(half ? 'kills that left a let-go half written' : 'kills that left the lists old or new', here);
       if (control) {
-        const heard = [];
-        await judge(copyOf(stopped, 'unrepaired'), own, here, { config: { topologyPolicy: 'report', auditOnly: true }, say: name => heard.push(name) });
-        const bad = heard.filter(name => name.startsWith('BAD'));
-        note(`control, ${label}, ${half ? 'half written' : 'old or new'}: ${bad.length ? `the test says ${bad[0]}` : 'the test finds nothing'}`);
-        if (half && bad.length) caught++;
+        const hears = async (what, store, options) => {
+          const heard = [];
+          await judge(copyOf(store, 'broken'), own, here, { ...options, say: name => heard.push(name) });
+          const bad = heard.find(name => name.startsWith('BAD'));
+          note(`${label}, ${what}: ${bad ? `caught, "${bad}"` : 'not caught'}`);
+          if (bad) caught.add(what);
+        };
+        const state = half ? 'kill left it half written' : 'kill left it old or new';
+        await hears(`next start audit-only, ${state}`, stopped, { config: { topologyPolicy: 'report', auditOnly: true } });
+        await hears(`removal recorded, next start doesn't finish it, ${state}`, stopped, { around: unfinished });
+        const writes = await writesAtStart(copyOf(stopped, 'counted'), own);
+        for (const [k, name] of writes.entries()) {
+          await hears(`next start misses one write to ${name.split(':').at(-1)}`, stopped, { around: work => between(own, (_, one, write) => (one === k ? undefined : write()), work) });
+        }
+        const wrongOrder = copyOf(from, 'wrong-order');
+        if (!child(wrongOrder, { mode, rows: gone, at: n, during, toTheEnd: true, early: true }).killed) note(`${label}, records freed first: it makes fewer writes then, so no kill`);
+        else await hears('records freed before their summaries are dropped, next start whole', wrongOrder, {});
         continue;
       }
       if (cutsOnly) continue;
@@ -353,7 +396,12 @@ async function steps() {
       }
     }
 
-    if (control) { if (!caught) note('BAD the control finds nothing, so this test proves nothing', label); continue; }
+    if (control) {
+      for (const what of [/^removal recorded, .*half written$/, /^next start misses one write to summaries$/, /^next start misses one write to chunks$/]) {
+        if (![...caught].some(one => what.test(one))) note('BAD a broken version was never caught, so this test proves too little', `${label}: ${what}`);
+      }
+      continue;
+    }
 
     // A power loss can end the log inside any of these writes. The first ones register states, which saves the store's
     // other files, so the cuts begin where those files are what they are at the end.
