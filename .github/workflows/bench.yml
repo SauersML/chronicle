@@ -10,7 +10,7 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -31,22 +31,32 @@ jobs:
             (cd $build && npm ci)
             mkdir $build/tmpbench && cp bench/bench.ts $build/tmpbench/
           done
-          cp -r change rows && python3 bench/rows.py rows
-      - name: Measure
+          for kind in plain latest; do cp -r change $kind && python3 bench/candidate.py $kind $kind; done
+          for build in main change plain latest; do (cd $build && npm run build); done
+      - name: Merges and let-gos, about 270 MB of summaries
         run: |
           bun main/tmpbench/bench.ts build-plain /tmp/store 2>&1 | grep -E 'BENCH|rror'
-          for round in 1 2 3; do
-            for build in main change rows; do
-              cp -r /tmp/store /tmp/run
-              echo "=== round $round: $build"
-              bun $build/tmpbench/bench.ts run /tmp/run 2>&1 | grep -E 'BENCH run (open|messages view after|merge|after merges)|rror' || true
-              rm -rf /tmp/run
+          for round in 1 2; do
+            for phase in run letgo; do
+              for build in main change plain latest; do
+                cp -r /tmp/store /tmp/run
+                echo "=== round $round: $phase, $build"
+                bun $build/tmpbench/bench.ts $phase /tmp/run 2>&1 | grep -E 'BENCH run (open|merge|after merges)|BENCH letgo|rror' || true
+                rm -rf /tmp/run
+              done
             done
           done
-      - name: The merge and lineage tests, with only the rows read
+      - name: Whole ticks, 98 MiB of summaries
+        if: always()
+        run: |
+          for round in 1 2; do
+            for build in main change plain latest; do
+              bun bench/merges.mjs $build store 100 2> errors.txt || { echo "FAILED: $build"; grep -v '^\[autobiographical\]' errors.txt | tail -8; }
+              rm -rf store
+            done
+          done
+      - name: The full suite on both candidates
         if: always()
         continue-on-error: true
         run: |
-          cd rows && npm run build && node --test dist/test/held-lists-not-reread.test.js dist/test/retraction-across-instances.test.js \
-            dist/test/kv-unified-strategy-integration.test.js dist/test/merge-disposition.test.js dist/test/knowledge.test.js \
-            dist/test/carry-stranded-summaries.test.js dist/test/compression-debt.test.js 2>&1 | grep -E '^ *✖|^ℹ (tests|pass|fail)|error TS'
+          for build in plain latest; do echo "=== suite: $build"; (cd $build && npm test 2>&1 | grep -E '^ *✖|^ℹ (tests|pass|fail)|error TS') || true; done

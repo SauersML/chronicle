@@ -7,6 +7,9 @@ const mb = (n: number) => Math.round(n / 1e6);
 const peak = () => mb(process.resourceUsage().maxRSS * (process.platform === 'linux' ? 1024 : 1));
 const say = (label: string, t0?: number) => console.log(`BENCH ${phase} ${label}: ${t0 === undefined ? '' : Math.round(performance.now() - t0) + ' ms, '}rss ${mb(process.memoryUsage().rss)} MB, js heap ${mb(heapStats().heapSize)} MB, peak ${peak()} MB`);
 const strategy = new AutobiographicalStrategy({ autoTickOnNewMessage: false, hierarchical: true } as never) as any;
+const status = (key: string) => mb(Number(readFileSync('/proc/self/status', 'utf8').match(new RegExp(`${key}:\\s+(\\d+)`))![1]) * 1024);
+/** The peak counts from here. */
+const fromHere = () => { Bun.gc(true); writeFileSync('/proc/self/clear_refs', '5'); return status('VmRSS'); };
 let t = performance.now();
 const manager = await ContextManager.open({ path, strategy });
 const store = manager.getStore() as any;
@@ -40,11 +43,15 @@ if (phase.startsWith('build')) {
 } else if (phase === 'letgo') {
   say('open', t);
   const log = () => { store.sync(); return statSync(`${path}/records.log`).size; };
+  const start = fromHere();
   const n = Number(process.env.N ?? 10), held = strategy.summaries.length, from = log();
   t = performance.now();
   if (process.env.BULK) { const seeds = new Set<string>(); for (let k = 0; k < n; k++) seeds.add(`L1-${1000 + k}`); strategy.unfold(seeds, () => undefined); }
   else for (let r = 0; r < n; r++) strategy.unfold(new Set([`L1-${1000 + r * 20}`]), () => undefined);
   say(`${n} let-gos`, t);
+  console.log(`BENCH letgo peak: ${status('VmHWM') - start} MB above ${start} MB at the start`);
+  Bun.gc(true); say('let-gos after gc, same job');
+  await new Promise((resolve) => setTimeout(resolve, 0)); Bun.gc(true); say('let-gos after gc, next job');
   console.log(`BENCH letgo log grew ${((log() - from) / 1e6).toFixed(3)} MB, summaries ${held} -> ${strategy.summaries.length}, stored ${store.getStateLen(strategy.summariesStateId)}`);
   store.close();
 } else {
@@ -53,9 +60,7 @@ if (phase.startsWith('build')) {
   t = performance.now(); manager.queryMessages({}); say('messages view', t);
   Bun.gc(true); say('messages view after gc');
   const held = strategy.summaries;
-  const status = (key: string) => mb(Number(readFileSync('/proc/self/status', 'utf8').match(new RegExp(`${key}:\\s+(\\d+)`))![1]) * 1024);
-  writeFileSync('/proc/self/clear_refs', '5'); // the peak counts from here
-  const start = status('VmRSS');
+  const start = fromHere();
   for (let r = 0; r < 5; r++) {
     t = performance.now();
     const sources = held.slice(r * 6 + 1, r * 6 + 7);
@@ -65,6 +70,7 @@ if (phase.startsWith('build')) {
     strategy.parentedMergeSources(sources);
     for (const s of sources) strategy.setMergedInto(s, `L2-${r}`);
     say(`merge ${r}`, t);
+    await new Promise((resolve) => setTimeout(resolve, 0)); // a real merge waits for the model, so each is its own job
   }
   console.log(`BENCH run merges peak: ${status('VmHWM') - start} MB above ${start} MB at the start`);
   Bun.gc(true); say('after merges gc');
