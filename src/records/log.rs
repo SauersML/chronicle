@@ -357,7 +357,8 @@ impl RecordLog {
         }
         let mut file = self.file.write();
         file.seek(SeekFrom::Start(offset))?;
-        Self::read_record(&mut *file)
+        // An open no longer reads every record, so this one's lengths may be damaged.
+        Self::read_record_bounded(&mut file, self.size().saturating_sub(offset))
     }
 
     /// Read the records at several offsets, in the order given, taking the
@@ -369,7 +370,7 @@ impl RecordLog {
             .iter()
             .map(|&offset| {
                 file.seek(SeekFrom::Start(offset))?;
-                Self::read_record(&mut *file)
+                Self::read_record_bounded(&mut file, self.size().saturating_sub(offset))
             })
             .collect()
     }
@@ -1038,6 +1039,22 @@ mod tests {
             "{:?}",
             results[2]
         );
+    }
+
+    // Without the limit, the read allocates 4 GiB before it fails.
+    #[test]
+    fn a_read_refuses_a_payload_longer_than_the_log() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log.bin");
+        let log = RecordLog::open(&path).unwrap();
+        let input = RecordInput::raw("test", b"record".to_vec());
+        let (_, offset) = log.append(input, BranchId(1), Sequence(1)).unwrap();
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(offset + payload_offset(4) - 4)).unwrap();
+        file.write_all(&u32::MAX.to_le_bytes()).unwrap();
+
+        assert!(matches!(log.read_at(offset), Err(StoreError::InvalidFormat(_))));
+        assert!(matches!(log.read_many_at(&[offset]), Err(StoreError::InvalidFormat(_))));
     }
 
     /// Byte offset of the payload within a record, given its type-string length.
