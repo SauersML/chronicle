@@ -23,8 +23,13 @@ M={'511':[('as it is',None,None,None),
 ('replaceSystemPrompt does nothing',C,"this.systemPrompt = text && text.length > 0 ? text : undefined;","void text;"),
 ('setSystemPrompt clears on an empty value',C,"if (text && text.length > 0) this.systemPrompt = text;","this.systemPrompt = text || undefined;"),
 ('split-stitch pieces read the live prompt',A,"...(request.system ? { system: request.system } : {}),","...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),"),
+],'518k':[('as it is',None,None,None),
+('L1: the key stays when the prompt is cleared',A,'      ...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),\n      // EXPLICIT image-loss opt-in','      system: ctx.systemPrompt,\n      // EXPLICIT image-loss opt-in'),
+('L1: no key at all',A,'      ...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),\n      // EXPLICIT image-loss opt-in','      \n      // EXPLICIT image-loss opt-in'),
+('source-only fallback: the key stays when the prompt is cleared',A,'      sourceOnlyFallbackRequest = {\n        ...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),\n','      sourceOnlyFallbackRequest = {\n        system: ctx.systemPrompt,\n'),
+('source-only fallback: no key at all',A,'      sourceOnlyFallbackRequest = {\n        ...(ctx.systemPrompt ? { system: ctx.systemPrompt } : {}),\n','      sourceOnlyFallbackRequest = {\n        \n'),
 ]}[sys.argv[1]]
-T={'511':['adaptive/kv-unified-receipts','kv-unified-strategy-integration','state-registration-errors','derive'],'518':['mint-system-prompt','source-only-l1','split-stitch-l1']}[sys.argv[1]]
+T={'511':['adaptive/kv-unified-receipts','kv-unified-strategy-integration','state-registration-errors','derive'],'518':['mint-system-prompt','source-only-l1','split-stitch-l1'],'518k':['mint-system-prompt','source-only-l1','split-stitch-l1']}[sys.argv[1]]
 for name,f,a,b in M:
     if f:
         s=open(f).read()
