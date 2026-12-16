@@ -1907,7 +1907,6 @@ impl StateManager {
         self.cache.write().clear();
         self.items_cache.write().clear();
         self.tree_cache.write().clear();
-        self.field_indexes.read().forget_values();
     }
 
     /// How many times a state value has been rebuilt from the log since this

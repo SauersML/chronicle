@@ -191,13 +191,6 @@ impl FieldIndexes {
         self.by_branch.remove(&branch);
     }
 
-    /// Forget the values that searches found, and keep the registrations.
-    pub(super) fn forget_values(&self) {
-        for index in self.by_branch.values().flat_map(HashMap::values) {
-            *index.found.lock() = Default::default();
-        }
-    }
-
     /// Save which fields are registered, unless the file already holds them
     /// at `version`. Returns whether it encoded them.
     ///

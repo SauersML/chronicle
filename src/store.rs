@@ -3650,10 +3650,10 @@ impl Store {
         self.state.checkpoint_encode_count()
     }
 
-    /// Drop every cached materialized state value, and the field values that
-    /// searches found. The next read of each state rebuilds it from the log.
-    /// For tests and memory pressure; never
-    /// needed for correctness.
+    /// Drop every cached materialized state value. The next read of each
+    /// state rebuilds it from the log. The field values that searches found
+    /// stay, so a search of an unchanged list still reads nothing. For tests
+    /// and memory pressure; never needed for correctness.
     pub fn clear_state_caches(&self) {
         self.state.clear_cache()
     }
@@ -4681,15 +4681,13 @@ mod tests {
         );
         assert!(decodes() > 0, "the counter sees the first search read the slot");
 
-        let last_two = || {
-            RECORD_DECODES.with(|decodes| decodes.set(0));
-            let found = store.query_state_index_range("messages", "/v", Some(62.0), None, None, None, false);
-            assert_eq!(found.unwrap(), Some(vec![62, 63]));
-            decodes()
-        };
-        assert_eq!(last_two(), 0, "a second search reads nothing");
         store.clear_state_caches();
-        assert!(last_two() > 0, "clearing the caches forgets the field's values too");
+        RECORD_DECODES.with(|decodes| decodes.set(0));
+        assert_eq!(
+            store.query_state_index_range("messages", "/v", Some(62.0), None, None, None, false).unwrap(),
+            Some(vec![62, 63])
+        );
+        assert_eq!(decodes(), 0);
     }
 
     #[test]
