@@ -1,0 +1,47 @@
+name: night
+on:
+  push:
+    branches: [tmp/night-run]
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [tmp/night-102, tmp/night-99, tmp/night-joined]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: tools
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - run: rustup show && npm ci
+        working-directory: src
+      - run: cargo test --no-fail-fast
+        working-directory: src
+      - run: npx napi build --platform --features napi-bindings && npm test
+        if: ${{ !cancelled() }}
+        working-directory: src
+      - run: python3 ../tools/night/mutants.py ${{ matrix.ref }}
+        if: ${{ !cancelled() }}
+        working-directory: src
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          path: tools
+          persist-credentials: false
+      - run: python3 tools/night/replay.py
