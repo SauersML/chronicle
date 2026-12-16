@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { repository: anima-research/context-manager, ref: 72f5d9ff66aae1577adda15aeb821b7ae22458b5, path: main, persist-credentials: false }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with: { repository: anima-research/context-manager, ref: 8b6896d7116afa90d93154d322633d7324846151, path: change, persist-credentials: false }
+        with: { repository: anima-research/context-manager, ref: 2fec7e502ca10e9349023504b186fd5d0ae49aa5, path: change, persist-credentials: false }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '22.12.0' }
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -31,14 +31,12 @@ jobs:
             (cd $build && npm ci)
             mkdir $build/tmpbench && cp bench/bench.ts $build/tmpbench/
           done
-          for kind in plain latest; do cp -r change $kind && python3 bench/candidate.py $kind $kind; done
-          for build in main change plain latest; do (cd $build && npm run build); done
       - name: Merges and let-gos, about 270 MB of summaries
         run: |
           bun main/tmpbench/bench.ts build-plain /tmp/store 2>&1 | grep -E 'BENCH|rror'
-          for round in 1 2; do
+          for round in 1 2 3; do
             for phase in run letgo; do
-              for build in main change plain latest; do
+              for build in main change; do
                 cp -r /tmp/store /tmp/run
                 echo "=== round $round: $phase, $build"
                 bun $build/tmpbench/bench.ts $phase /tmp/run 2>&1 | grep -E 'BENCH run (open|merge|after merges)|BENCH letgo|rror' || true
@@ -46,17 +44,3 @@ jobs:
               done
             done
           done
-      - name: Whole ticks, 98 MiB of summaries
-        if: always()
-        run: |
-          for round in 1 2; do
-            for build in main change plain latest; do
-              bun bench/merges.mjs $build store 100 2> errors.txt || { echo "FAILED: $build"; grep -v '^\[autobiographical\]' errors.txt | tail -8; }
-              rm -rf store
-            done
-          done
-      - name: The full suite on both candidates
-        if: always()
-        continue-on-error: true
-        run: |
-          for build in plain latest; do echo "=== suite: $build"; (cd $build && npm test 2>&1 | grep -E '^ *✖|^ℹ (tests|pass|fail)|error TS') || true; done
