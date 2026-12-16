@@ -13,7 +13,7 @@ const answers = (s) => {
       hash.update(JSON.stringify([r.id, r.sequence, r.recordType, r.payload.toString(), r.timestamp, r.causedBy, r.linkedTo]));
     }
   }
-  for (const id of ids.slice(-300)) hash.update(JSON.stringify([s.getEffects(id), s.getLinksTo(id)]));
+  for (const id of ids.filter((_, i) => i % 97 === 0)) hash.update(JSON.stringify([s.getEffects(id), s.getLinksTo(id)]));
   for (const reverse of [false, true]) hash.update(JSON.stringify(s.query({ limit: 3000, reverse }).map((r) => [r.id, r.recordType])));
   hash.update(JSON.stringify(s.getStateJson('items')));
   hash.update(JSON.stringify(s.listBranches().map((b) => [b.name, b.head]).sort()));
