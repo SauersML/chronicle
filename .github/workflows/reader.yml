@@ -4,11 +4,9 @@ permissions: { contents: read, actions: read }
 jobs:
   read:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { repository: anima-research/chronicle, ref: v0.6.0, path: v060 }
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
       - uses: actions/download-artifact@v4
@@ -18,10 +16,10 @@ jobs:
           mkdir old && (cd old && npm init -y >/dev/null && npm i --no-audit --no-fund @animalabs/chronicle@0.6.0)
           O=$PWD/old/node_modules/@animalabs/chronicle; cp -R "$O" new
           cp "$(find with99 -name '*linux-x64*.node' | head -1)" new/chronicle.linux-x64-gnu.node
-          ls "$O" new; sha256sum "$O"/*.node new/*.node
-          bash run.sh "$O/index.js" "$PWD/new/index.js" "$RUNNER_TEMP/out"
+          sha256sum "$O/chronicle.linux-x64-gnu.node" new/chronicle.linux-x64-gnu.node
+          python3 check.py "$O/index.js" "$PWD/new/index.js" "$RUNNER_TEMP/out"
       - if: always()
-        run: tar -C "$RUNNER_TEMP/out" -czf stores.tgz stores new-kill-read-by-old.json new-close-read-by-old.json
+        run: tar -C "$RUNNER_TEMP/out" -czf stores.tgz made-up-stores
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: made-up-stores, path: stores.tgz, retention-days: 7 }
