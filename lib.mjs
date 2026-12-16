@@ -62,7 +62,7 @@ export async function turn({ m, s }, tag, n, hooks = {}) {
   s.reportKvUnifiedAccepted({ submissionId: id, acceptedAt: Date.now(), wireReceipt: { requestHash: `wire-${id}`,
     markers: s.kvUnifiedPendingMarkerUnitIndices.map((_, ordinal) => ({ ordinal, prefixHash: `p-${ordinal}`, estimatedOffset: ordinal + 1 })) } });
   m.addMessage('Claude', say(tag + 'r', n));
-  await drain(m);
+  if (!hooks.noDrain) await drain(m);
   return text;
 }
 export const memory = ({ m, s }) => ({
