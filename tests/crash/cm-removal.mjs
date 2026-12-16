@@ -67,7 +67,7 @@ function holdSummaries() {
 const HOST = process.argv.includes('--host');
 console.error = console.warn = () => {};
 if (process.argv[3] === '--child') {
-  const { path, mode, rows, at, during, count, toTheEnd, early } = JSON.parse(process.argv[4]);
+  const { path, mode, rows, at, during, count, toTheEnd, early, astray } = JSON.parse(process.argv[4]);
   if (during === 'two writers') await twoWriters(path, rows, at, count);
   let made;
   let release = () => {};
@@ -77,7 +77,16 @@ if (process.argv[3] === '--child') {
   release();
   // The last kill comes after every write, before the close.
   if (toTheEnd && at === made()) process.kill(process.pid, 'SIGKILL');
-  if (during === 'folding') { dieBefore(at, count); await drain(cm); }
+  if (during === 'folding') {
+    made = dieBefore(at, count);
+    if (astray) {
+      // Broken on purpose: each mark lands one place beside its summary, as with a position from a list that has moved.
+      const real = JsStore.prototype.editStateItem;
+      JsStore.prototype.editStateItem = function (id, place, ...rest) { return real.call(this, id, /autobio:summaries$/.test(id) ? (place ? place - 1 : 1) : place, ...rest); };
+    }
+    try { await drain(cm); } catch (error) { if (!astray) throw error; }
+    if (toTheEnd && at >= made()) process.kill(process.pid, 'SIGKILL');
+  }
   cm.close();
   process.exit(0);
 }
@@ -166,6 +175,16 @@ const inOrder = order => order.reduce((all, one) => { const last = all.at(-1); i
 /** How many summaries a merged one is made of without naming it as their parent. */
 const unmarked = ({ summaries }) => { const parent = new Map(summaries.map(([id, , , up]) => [id, up])); return summaries.filter(([, level]) => level > 1).flatMap(([id, , from]) => from.filter(one => parent.get(one) !== id)).length; };
 
+/** The first stored summary that isn't what it is at the end, but for a mark still to come, or null. */
+function overwritten(now, end) {
+  const wrong = now.find(one => { const last = end.get(one.id); return !last || last.holds !== one.holds || (one.parent && one.parent !== last.parent); });
+  if (wrong) return wrong.id;
+  if (new Set(now.map(one => one.id)).size !== now.length) return 'one is there twice';
+  // Folding only adds at the end, so what is there must be the first part of the final list, in its order.
+  const order = [...end.keys()];
+  return now.find((one, i) => one.id !== order[i])?.id ?? null;
+}
+
 // Folding writes a merged summary first and then marks each of its sources, so it is killed before each of its writes too.
 async function merges() {
   const start = join(base, 'unfolded');
@@ -175,7 +194,7 @@ async function merges() {
   cm.close();
   const fresh = () => { const copy = join(base, 'folding'); rmSync(copy, { recursive: true, force: true }); cpSync(start, copy, { recursive: true }); return copy; };
   const path = fresh();
-  const { made } = child(path, { mode: 'presented, retractRows', rows: [], at: -1, during: 'folding' });
+  const { made, order } = child(path, { mode: 'presented, retractRows', rows: [], at: -1, during: 'folding' });
   const end = new Map(stored(path).map(one => [one.id, one]));
   const left = createHash('sha256');
   const whole = await look(path, []);
@@ -183,6 +202,19 @@ async function merges() {
   if (!merged) throw new Error('premise: the folding merges');
   if (whole.faults.length) note('BAD folding that nothing stops leaves faults', String(whole.faults.slice(0, 3)));
   note(`folding 60 rows: ${made} store writes, ${merged} merged summaries, ${unmarked(whole.memories)} sources without their mark, memories ${mark(whole.memories)}`, '');
+  if (process.argv.includes('--control')) {
+    const mark1 = order.indexOf('editStateItem autobio:summaries');
+    let missed = 0;
+    for (let at = mark1; at <= made; at++) {
+      const copy = fresh();
+      if (!child(copy, { mode: 'presented, retractRows', rows: [], at, during: 'folding', astray: true, toTheEnd: true }).killed) { note('BAD the kill never came', `marks astray ${at}`); continue; }
+      const found = overwritten(stored(copy), end);
+      note(at === mark1 ? `marks astray, killed before the first: ${found ? 'BAD reported too early' : 'nothing found, as it should be'}` : `marks astray, killed after the first: ${found ? 'caught' : 'not caught'}`);
+      if (at > mark1 && !found) missed++;
+    }
+    if (missed || mark1 < 0) note('BAD marks astray were not caught, so this test proves too little', `${missed} of ${made - mark1}`);
+    return;
+  }
   const step = Math.max(1, made / 250);
   for (let n = 0; n < made; n += step) for (const again of [null, 0, 2]) {
     const at = Math.floor(n);
@@ -192,8 +224,8 @@ async function merges() {
       // Each entry must already be what it is at the end, but for a mark still to come: a mark at a wrong place would replace a neighbour.
       const now = stored(copy);
       left.update(JSON.stringify([at, now]));
-      const wrong = now.find(one => { const last = end.get(one.id); return !last || last.holds !== one.holds || (one.parent && one.parent !== last.parent); });
-      if (wrong || new Set(now.map(one => one.id)).size !== now.length) note('BAD a stored summary was overwritten', `folding, killed before write ${at}: ${wrong?.id ?? 'one is there twice'}`);
+      const wrong = overwritten(now, end);
+      if (wrong) note('BAD a stored summary was overwritten', `folding, killed before write ${at}: ${wrong}`);
       else if (now.some(one => one.parent) && unmarked({ summaries: now.map(one => [one.id, 0, [], one.parent]) }) === 0) note('kills with some marks made', '');
     }
     if (again !== null && !child(copy, { mode: 'presented, retractRows', rows: [], at: again, during: 'repair' }).killed) continue;
