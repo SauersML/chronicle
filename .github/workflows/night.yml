@@ -9,7 +9,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [tmp/night-102, tmp/night-99, tmp/night-joined]
+        include:
+          - {name: night-102, ref: 35bbc0dfa5dcc43d4d4b7a48b41efb69154b9c78}
+          - {name: night-joined, ref: d8bc8d5c862e1b9f187fa55aae5b36cb4ff87fde}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -32,7 +34,7 @@ jobs:
       - run: npx napi build --platform --features napi-bindings && npm test
         if: ${{ !cancelled() }}
         working-directory: src
-      - run: python3 ../tools/night/mutants.py ${{ matrix.ref }}
+      - run: python3 ../tools/night/mutants.py ${{ matrix.name }}
         if: ${{ !cancelled() }}
         working-directory: src
   replay:

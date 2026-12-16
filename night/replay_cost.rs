@@ -1,6 +1,6 @@
 //! Times an open that replays what earlier syncs left to the log. Made-up data.
 //! `build DIR`: 276,000 messages of about 1.7 KB, 14 branches, three fields each.
-//! `tail DIR MIX N`: N updates, a sync each 50, then exits without a drop.
+//! `tail DIR MIX N`: updates, a sync each 50, until N came after the last save, then exits without a drop.
 //! `open DIR`: opens, asks the first lengths, exits without a drop.
 //! `close DIR`: opens and drops, which saves everything.
 
@@ -76,13 +76,15 @@ fn main() {
             let encodes = store.checkpoint_encode_count();
             let log = std::fs::metadata(path.join("records.log")).unwrap().len();
             let started = Instant::now();
-            for n in 0..count {
+            let (mut unsaved, mut saves, mut seen) = (0, 0, store.checkpoint_encode_count());
+            for n in 0.. {
                 let len = || store.get_state_len("messages").unwrap().unwrap();
                 let (state, operation) = match (args[3].as_str(), n % 100) {
                     ("redacts", _) => {
                         let at = len() - 10;
                         ("messages", StateOperation::Redact { start: at, end: at + 1 })
                     }
+                    ("messages", _) => ("messages", StateOperation::Append(message(MESSAGES + n))),
                     ("log", _) | (_, 60..=84) => {
                         ("inference-log", StateOperation::Append(format!("{{\"n\":{n},\"tokens\":\"{}\"}}", "x".repeat(600)).into_bytes()))
                     }
@@ -95,13 +97,20 @@ fn main() {
                     _ => ("messages", StateOperation::Append(message(MESSAGES + n))),
                 };
                 store.update_state(state, operation).unwrap();
+                unsaved += 1;
                 if n % 50 == 49 {
                     store.sync().unwrap();
+                    if store.checkpoint_encode_count() != seen {
+                        (unsaved, saves, seen) = (0, saves + 1, store.checkpoint_encode_count());
+                    }
+                    if unsaved == count {
+                        break;
+                    }
+                    assert!(n < 10 * count + 1000, "never {count} updates without a save");
                 }
             }
-            store.sync().unwrap();
             println!(
-                "tail {} {count}: written in {} ms, log grew {:.1} MB, {} encodes",
+                "tail {}: {count} updates since the last of {saves} saves, written in {} ms, log grew {:.1} MB, {} encodes",
                 args[3],
                 started.elapsed().as_millis(),
                 (std::fs::metadata(path.join("records.log")).unwrap().len() - log) as f64 / 1e6,

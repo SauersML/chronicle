@@ -6,11 +6,7 @@ from pathlib import Path
 
 ROOT = Path.cwd()
 REPO = ROOT / "tools"
-BUILDS = {
-    "before": "c0f5e823a7b3bb4cfbbcea64d1e86cd1c2f1afc6",
-    "after": "origin/tmp/night-99",
-    "joined": "origin/tmp/night-joined",
-}
+BUILDS = {"after": "3da25dcf11ebc47b3de50dd8db0cb9d3f6d5379d"}
 
 
 def run(*args, cwd=None):
@@ -35,23 +31,20 @@ def tool(build, *args):
 base = ROOT / "base"
 print(tool("after", "build", base), flush=True)
 print(run("df", "-h", ROOT), run("free", "-m"), sep="\n", flush=True)
-CASES = [
-    ("before", [None, ("host", 10_000), ("host", 100_000), ("log", 100_000), ("redacts", 1_000)]),
-    ("after", [None, ("host", 10_000), ("host", 100_000), ("log", 100_000), ("redacts", 1_000)]),
-    ("joined", [None, ("host", 10_000), ("redacts", 1_000)]),
-]
-for build, tails in CASES:
-    for tail in tails:
-        store = ROOT / "store"
-        if store.exists():
-            shutil.rmtree(store)
-        shutil.copytree(base, store)
-        tool(build, "close", store)
-        print(f"== {build}: {tail or 'closed, nothing to replay'}", flush=True)
-        if tail:
-            print("  ", tool(build, "tail", store, *tail))
-        for _ in range(3):
-            print("  ", tool(build, "open", store), flush=True)
-        subprocess.run(["sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
-        print("   cold:", tool(build, "open", store), flush=True)
+def opens(store, title):
+    print("  " + title, flush=True)
+    for _ in range(3):
+        print("    ", tool("after", "open", store), flush=True)
+
+
+for mix, count in [("host", 9_500), ("messages", 100), ("redacts", 1_000), ("redacts", 9_500)]:
+    store = ROOT / "store"
+    if store.exists():
+        shutil.rmtree(store)
+    shutil.copytree(base, store)
+    tool("after", "close", store)
+    print("==", tool("after", "tail", store, mix, count), flush=True)
+    opens(store, "after the crash")
+    tool("after", "close", store)
+    opens(store, "the same store after a close")
 print("cpus", os.cpu_count())
