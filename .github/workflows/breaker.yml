@@ -4,17 +4,20 @@ on:
     branches: [breaker]
 permissions:
   contents: read
+  actions: read
 jobs:
   targets:
     runs-on: ubuntu-latest
     outputs:
       list: ${{ steps.read.outputs.list }}
       refs: ${{ steps.read.outputs.refs }}
+      large: ${{ steps.read.outputs.large }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: read
         run: |
-          echo "list=$(jq -c . tests/crash/targets.json)" >> "$GITHUB_OUTPUT"
+          echo "list=$(jq -c '[.[] | select(.large | not)]' tests/crash/targets.json)" >> "$GITHUB_OUTPUT"
+          echo "large=$(jq -c '[.[] | select(.large)]' tests/crash/targets.json)" >> "$GITHUB_OUTPUT"
           echo "refs=$(jq -c '[.[].ref // empty] | unique' tests/crash/targets.json)" >> "$GITHUB_OUTPUT"
   build:
     needs: targets
@@ -40,7 +43,7 @@ jobs:
         with: { name: 'chronicle-${{ matrix.ref }}', path: "index.js\nindex.d.ts\npackage.json\n*.node" }
   break:
     needs: [targets, build]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.targets.outputs.list != '[]' }}
     name: ${{ matrix.target.name }} ${{ matrix.target.only }} ${{ matrix.target.seeds }}${{ matrix.target.heavy && ' heavy' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -62,6 +65,15 @@ jobs:
       - uses: actions/download-artifact@v4
         if: matrix.target.ref
         with: { name: 'chronicle-${{ matrix.target.ref }}', path: target }
+      - uses: actions/download-artifact@v4
+        if: matrix.target.run
+        with: { name: 'bindings-x86_64-unknown-linux-gnu', path: bindings, run-id: '${{ matrix.target.run }}', github-token: '${{ github.token }}' }
+      - name: The published package with the binary of that run
+        if: matrix.target.run
+        run: |
+          cp -R "$RUNNER_TEMP/npm/${{ matrix.target.npm }}" "$RUNNER_TEMP/npm/with-binary"
+          cp bindings/*.node "$RUNNER_TEMP/npm/with-binary/node_modules/@animalabs/chronicle/"
+          find "$RUNNER_TEMP/npm/with-binary" "$RUNNER_TEMP/npm/${{ matrix.target.npm }}" -name '*.node' -exec shasum -a 256 {} +
       - name: Break it
         if: matrix.target.only
         run: |
@@ -72,7 +84,7 @@ jobs:
           new=${{ matrix.target.ref && 'target' || '' }}
           (while sleep 5; do free -m | awk 'NR==2{printf "memory used %s MB; ", $3}'; ps -eo rss,etimes,args --sort=-rss | awk 'NR==2' | cut -c1-120; done) &
           sudo systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=continue --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" \
-            node harness/tests/crash/run.mjs --new "${new:-$(at ${{ matrix.target.npm }})}" --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" \
+            node harness/tests/crash/run.mjs --new "${new:-$(at ${{ matrix.target.run && 'with-binary' || matrix.target.npm }})}" --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" \
             --only ${{ matrix.target.only }} --seeds ${{ matrix.target.seeds }} --ops ${{ matrix.target.ops }} --small /mnt/small --heavy ${{ matrix.target.heavy || 0 }} --filler ${{ matrix.target.filler || 0 }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: matrix.target.cm
@@ -80,3 +92,52 @@ jobs:
       - name: Break context-manager
         if: matrix.target.cm
         run: cd cm && git log -1 --format='%H %s' && npm ci && npm run build && cd .. && node harness/tests/crash/cm-removal.mjs cm ${{ matrix.target.host && '--host' || '' }}
+  large:
+    needs: [targets, build]
+    if: ${{ !cancelled() && needs.targets.outputs.large != '[]' }}
+    name: ${{ matrix.target.name }} ${{ matrix.target.large }} ${{ matrix.target.os }}
+    runs-on: ${{ matrix.target.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.large) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { path: harness, persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22.12.0' }
+      - name: Published versions
+        run: |
+          for v in 0.4.0 ${{ matrix.target.npm }}; do
+            mkdir -p "$RUNNER_TEMP/npm/$v" && cd "$RUNNER_TEMP/npm/$v" && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund "@animalabs/chronicle@$v" >/dev/null
+          done
+      - uses: actions/download-artifact@v4
+        if: matrix.target.ref
+        with: { name: 'chronicle-${{ matrix.target.ref }}', path: target }
+      - uses: actions/download-artifact@v4
+        if: matrix.target.run
+        with: { name: "bindings-${{ startsWith(matrix.target.os, 'macos') && 'aarch64-apple-darwin' || 'x86_64-unknown-linux-gnu' }}", path: bindings, run-id: '${{ matrix.target.run }}', github-token: '${{ github.token }}' }
+      - name: The published package with the binary of that run
+        if: matrix.target.run
+        run: |
+          cp -R "$RUNNER_TEMP/npm/${{ matrix.target.npm }}" "$RUNNER_TEMP/npm/with-binary"
+          cp bindings/*.node "$RUNNER_TEMP/npm/with-binary/node_modules/@animalabs/chronicle/"
+          find "$RUNNER_TEMP/npm/with-binary" "$RUNNER_TEMP/npm/${{ matrix.target.npm }}" -name '*.node' -exec shasum -a 256 {} +
+      - name: A filesystem that clones files
+        run: |
+          df -h
+          if [ "$RUNNER_OS" = macOS ]; then echo "STORES=$RUNNER_TEMP" >> "$GITHUB_ENV"; echo "GIB=${{ matrix.target.gib }}" >> "$GITHUB_ENV"; exit; fi
+          if [ ${{ matrix.target.gib }} -gt 12 ]; then sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; fi
+          which mkfs.xfs || sudo apt-get install -y xfsprogs
+          read -r free where < <(df -BG --output=avail,target / /mnt | tail -n +2 | tr -d G | sort -n | tail -1)
+          most=$(( (free - 4) * 85 / 100 )); gib=${{ matrix.target.gib }}; [ $gib -gt $most ] && gib=$most
+          sudo truncate -s $((free - 3))G "$where/stores.img" && sudo mkfs.xfs -q -m reflink=1 "$where/stores.img"
+          sudo mkdir -p /stores && sudo mount -o loop "$where/stores.img" /stores && sudo chown "$(id -u)" /stores
+          echo "STORES=/stores" >> "$GITHUB_ENV"; echo "GIB=$gib" >> "$GITHUB_ENV"; echo "$free GB free on $where, store of $gib GiB"; free -m
+      - name: Kill it
+        run: |
+          at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
+          new=${{ matrix.target.ref && 'target' || '' }}
+          node harness/tests/crash/large.mjs --build "${new:-$(at with-binary)}" --plain "$(at ${{ matrix.target.npm }})" --forgets "$(at 0.4.0)" --dir "$STORES" --gib "$GIB" \
+            --size ${{ matrix.target.size || 1200 }} --rounds ${{ matrix.target.large }} --times ${{ matrix.target.times || 1 }} ${{ matrix.target.chain && '--chain' || '' }}

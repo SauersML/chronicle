@@ -9,8 +9,9 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { lines, replay } from './acks.mjs';
+import { judge, lostBlobs } from './judge.mjs';
 import { CALLS, MODES, checkAgainst, follow, parse, snapshot, writeImage } from './images.mjs';
-import { apply, canonical, difference, empty, expected, fillerFaults, hash, kinds, load, observed, rng, views } from './model.mjs';
+import { canonical, difference, empty, expected, fillerFaults, hash, kinds, load, observed, rng, views } from './model.mjs';
 
 const { values: options } = parseArgs({ options: {
   new: { type: 'string' }, old: { type: 'string', multiple: true, default: [] }, only: { type: 'string' },
@@ -120,9 +121,6 @@ function examine(config, dir, copy) {
   return status === 0 ? JSON.parse(stdout) : { aborted: `${signal ?? status} ${stderr.trim().slice(0, 240)}` };
 }
 
-const sumOf = blob => (blob ? hash(blob) : 'missing');
-const lostBlobs = (store, model) => model.blobs.filter(one => sumOf(store.getBlob(one.hash)) !== one.sum).length;
-
 /** Opens a store with `module` and hands it to `use`; `{ refused }` when the open throws. */
 function opened(module, path, use) {
   let store;
@@ -132,27 +130,8 @@ function opened(module, path, use) {
 
 /** After a kill: the store must show every acknowledged operation, and the one in flight whole or not at all. */
 function checkKilled(scenario, config, module = NEW, tag = '') {
-  const { model, inflight } = replay(config);
-  const result = opened(module, config.store, store => {
-    const { shows, heads, found } = observed(store, config, inflight?.i);
-    const recovered = store.recovery?.() ?? null;
-    const without = difference(expected(model, inflight?.i), shows);
-    let landed = null;
-    if (without && inflight) {
-      const id = found ?? { id: undefined, seq: undefined };
-      const head = heads[inflight.op.on];
-      const after = apply(model, inflight.op, { ...id, head, hash: 'in flight' });
-      if (!difference(expected(after, inflight.i), shows)) landed = { ...id, head };
-    }
-    if (without && !landed) return { wrong: without };
-    const low = Object.entries(model.branches).find(([name, { head }]) => name in heads && heads[name] < head);
-    if (low) return { wrong: `branch ${low[0]} went back from sequence ${low[1].head} to ${heads[low[0]]}` };
-    const blobs = lostBlobs(store, model);
-    if (blobs) return { wrong: `${blobs} blobs are missing` };
-    const filler = fillerFaults(store, config);
-    if (filler) return { wrong: filler };
-    return { landed, recovered };
-  });
+  const { inflight } = replay(config);
+  const result = opened(module, config.store, store => judge(store, config));
   const about = { seed: config.seed, op: inflight?.i ?? 'none', kind: inflight?.op.kind, ...(tag && { tag }) };
   if (result.refused) outcome(scenario, 'BAD refused to open', { ...about, error: result.refused });
   else if (result.wrong) outcome(scenario, 'BAD lost or changed data', { ...about, wrong: result.wrong });

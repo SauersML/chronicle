@@ -31,12 +31,13 @@ const SLOTS = {
   cfg: { strategy: 'snapshot' },
   files: { strategy: 'tree' },
 };
+const FIRST_SLOTS = Object.keys(SLOTS).length;
 const INDEXED = { slot: 'log', field: '/k' };
 
 /** A large store starts with `filler` records and a list of `heavy` items, which the writer makes before its first operation. */
-export const empty = ({ heavy, filler }) => {
-  const start = heavy ? { head: filler + 1, states: { heavy } } : { head: 0, states: {} };
-  return { current: 'main', strategies: heavy ? { heavy: 'append_log' } : {}, blobs: [], branches: { main: { ...start, records: [], history: [start] } } };
+export const empty = ({ heavy, filler, base = filler + 1, burst }) => {
+  const start = heavy ? { head: base, states: { heavy } } : { head: 0, states: {} };
+  return { current: 'main', strategies: heavy ? { heavy: 'append_log', ...(burst && { busy: 'append_log' }) } : {}, blobs: [], branches: { main: { ...start, records: [], history: [start] } } };
 };
 
 const text = (r, i) => {
@@ -103,6 +104,11 @@ const OPS = {
     run: (s, a) => s.deleteBranch(a.name), store: (m, a) => { const { [a.name]: _, ...branches } = m.branches; return { ...m, branches }; } },
 };
 
+// A run with `burst` first makes that many appends to one list, with a sync at every tenth, as a busy host does.
+OPS.busy = { weight: 0, args: (size, i) => ({ n: i, k: `k${i % 5}`, t: `${i}:`.padEnd(size, 'b') }),
+  run: (s, a) => { const record = s.appendToStateJson('busy', a); if (a.n % 10 === 0) s.sync(); return record; }, branch: b => edited(b, 'busy', (b.states.busy ?? 0) + 1) };
+export const BURST_FROM = FIRST_SLOTS;
+
 export const kinds = JsStore => Object.keys(OPS).filter(kind => !OPS[kind].needs || OPS[kind].needs in JsStore.prototype);
 export const views = JsStore => 'view' in JsStore.prototype;
 
@@ -113,6 +119,7 @@ export function choose(config, i, m) {
   // A registration that a kill cut off is made again, as a host does at its next start.
   const missing = FIRST.find(([id]) => !(id in m.strategies));
   if (missing) return { kind: 'register', checkpoint: true, on: m.current, args: { id: missing[0], ...missing[1] } };
+  if (config.burst && i < BURST_FROM + config.burst) return { kind: 'busy', checkpoint: false, on: m.current, args: OPS.busy.args(config.size, i) };
   const r = rng(config.seed, i);
   const other = config.views && r.int(4) === 0 ? r.pick(Object.keys(m.branches)) : m.current;
   const deck = config.kinds.flatMap(kind => Array(OPS[kind].weight).fill(kind));
@@ -149,7 +156,7 @@ export function expected(m, masked) {
   const branches = Object.fromEntries(Object.entries(m.branches).map(([name, b]) => {
     const slots = Object.fromEntries(Object.keys(SLOTS).map(slot => [slot,
       slot === 'files' ? b.states.files ?? {} : Array.isArray(b.states[slot]) ? b.states[slot].map(mask) : b.states[slot] ?? null]));
-    return [name, { slots, lens: [b.states.log?.length ?? null, b.states.ids?.length ?? null, b.states.heavy ?? null], records: b.records.map(mask),
+    return [name, { slots, lens: [b.states.log?.length ?? null, b.states.ids?.length ?? null, b.states.heavy ?? null, b.states.busy ?? null], records: b.records.map(mask),
       index: Object.fromEntries([0, 1, 2, 3, 4].map(k => [`k${k}`, (b.states.log ?? []).flatMap((one, at) => one.k === `k${k}` ? [at] : [])])) }];
   }));
   return { current: m.current, strategies: m.strategies, branches };
@@ -164,6 +171,25 @@ export function fillerFaults(store, { heavy, filler }) {
   const read = store.getRecords(some.map(at => ids[at]));
   const wrong = some.find((at, i) => JSON.parse(read[i]?.payload.toString() ?? 'null')?.f !== at);
   return wrong === undefined ? null : `filler record ${wrong} reads as another or as nothing`;
+}
+
+/** What is wrong with the burst's items and the field indexes of a large store. */
+export function burstFaults(store, { burst, heavy, size }, model) {
+  if (!burst) return null;
+  const at = 'view' in store ? store.view('main') : store;
+  const items = at.getStateJson('busy') ?? [];
+  const count = model.branches.main.states.busy ?? 0;
+  if (items.length !== count) return `the busy list holds ${items.length} of ${count} items`;
+  const wrong = items.findIndex((one, i) => canonical(one) !== canonical(OPS.busy.args(size, BURST_FROM + i)));
+  if (wrong !== -1) return `item ${wrong} of the busy list reads as another`;
+  const found = at.queryStateIndexEq('busy', '/k', 'k0', {})?.length;
+  const want = items.filter(one => one.k === 'k0').length;
+  if (found !== want) return `the busy list's index finds ${found} of ${want} items`;
+  for (const n of [0, 1, heavy >> 1, heavy - 1]) {
+    const hits = at.queryStateIndexEq('heavy', '/at', (n * 7919) % heavy, {});
+    if (String(hits) !== String(n)) return `the large list's index finds ${hits} for item ${n}`;
+  }
+  return null;
 }
 
 /** What a store shows. It reads every branch, list, tree, record and count through the public API. */
@@ -195,7 +221,7 @@ export function observed(store, config, masked) {
         ? at.queryStateIndexEq(INDEXED.slot, INDEXED.field, `k${k}`, {}).toSorted((a, b) => a - b)
         : (slots.log ?? []).flatMap((one, i) => one.k === `k${k}` ? [i] : []);
     }
-    branches[name] = { slots, lens: [at.getStateLen('log') ?? null, at.getStateLen('ids') ?? null, config.heavy ? at.getStateLen('heavy') ?? null : null], records, index };
+    branches[name] = { slots, lens: [at.getStateLen('log') ?? null, at.getStateLen('ids') ?? null, config.heavy ? at.getStateLen('heavy') ?? null : null, config.burst ? at.getStateLen('busy') ?? null : null], records, index };
   }
   if (!config.views) store.switchBranch(current);
   const strategies = Object.fromEntries(store.listStates().filter(({ strategy }) => strategy !== 'unknown').map(({ id, strategy }) => [id, strategy]));

@@ -3,13 +3,20 @@
 import { readFileSync } from 'node:fs';
 import { canonical, difference, expected, fillerFaults, hash, load, observed } from './model.mjs';
 import { replay } from './acks.mjs';
+import { judge } from './judge.mjs';
 
 const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const { model } = replay(config);
 const said = {};
 let store;
+const start = Date.now();
 try { store = load(config.module).open({ path: config.copy }); } catch (error) { said.refused = `${error.code ?? ''} ${error.message}`.slice(0, 240); }
-if (store) {
+said.openMs = Date.now() - start;
+if (store && config.killed) {
+  try { Object.assign(said, judge(store, config)); } catch (error) { said.readError = `${error.code ?? ''} ${error.message}`.slice(0, 240); }
+  try { store.close(); } catch (error) { said.closeError = error.message.slice(0, 240); }
+  said.peakMiB = Math.round(process.resourceUsage().maxRSS / 1024);
+} else if (store) {
   try {
     const { shows } = observed(store, config);
     said.wrong = difference(expected(model), shows) ?? fillerFaults(store, config);

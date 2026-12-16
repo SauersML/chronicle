@@ -1,6 +1,6 @@
 // Applies a run's operations to one store and writes a line before and after each: node writer.mjs <config.json>.
 // It picks up where the acknowledgement file stops, so a killed run goes on after a reopen.
-import { closeSync, openSync, readFileSync, rmSync, statSync, truncateSync, writeSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { apply, canonical, choose, difference, expected, load, observed, run } from './model.mjs';
 import { replay } from './acks.mjs';
@@ -25,7 +25,18 @@ let { model, next } = replay(config);
 const store = config.create ? JsStore.create({ path: config.store }) : JsStore.open({ path: config.store });
 // A large store has state files and a log past the sizes at which a build may save them differently. It is made in two
 // sessions: the second adds `tail` records, so few that a build that indexes the log in parts leaves them for the run.
-if (config.stage === 'tail') {
+if (config.large && config.create) {
+  const pad = 'x'.repeat(config.pad);
+  for (let f = 0; f < config.filler; f++) store.appendJson('filler', { f, pad });
+  store.registerState({ id: 'heavy', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
+  store.setStateJson('heavy', Array.from({ length: config.heavy }, (_, n) => ({ n: -1, at: n * 7919 % config.heavy, s: `${n}/`.padEnd(180, String(n)) })));
+  store.registerStateFieldIndex('heavy', '/at', 'number');
+  store.registerStateFieldIndex('heavy', '/s', 'string');
+  store.registerState({ id: 'busy', strategy: 'append_log', deltaSnapshotEvery: 100, fullSnapshotEvery: 10 });
+  store.registerStateFieldIndex('busy', '/k', 'string');
+  store.sync();
+  say({ made: store.currentSequence() });
+} else if (config.stage === 'tail') {
   for (let f = config.filler - config.tail; f < config.filler; f++) store.appendJson('filler', { f });
   store.sync();
 } else if (config.create && config.heavy) {
@@ -35,7 +46,7 @@ if (config.stage === 'tail') {
   store.registerStateFieldIndex('heavy', '/at', 'number');
   store.sync();
 }
-const saved = () => { try { const { ino, mtimeMs } = statSync(join(config.store, 'state.bin')); return `${ino}/${mtimeMs}`; } catch { return null; } };
+const saved = (name = 'state.bin') => { try { const { ino, mtimeMs } = statSync(join(config.store, name)); return `${ino}/${mtimeMs}`; } catch { return null; } };
 const size = name => { try { return statSync(join(config.store, name)).size; } catch { return null; } };
 say({ opened: true, idx: size('records.idx') });
 for (; next < config.until; next++) {
@@ -43,9 +54,11 @@ for (; next < config.until; next++) {
   if (config.full?.to === next) rmSync(ballast);
   const op = choose(config, next, model);
   say({ i: next, begin: op.kind });
+  if (config.mark?.at === next) writeFileSync(config.mark.file, '');
   try {
     const result = run(store, model, op);
-    say({ i: next, ok: { ...result, log: size('records.log'), idx: size('records.idx'), ...(op.kind === 'sync' && { state: saved() }) } });
+    say({ i: next, ok: { ...result, log: size('records.log'), idx: size('records.idx'), ...((op.kind === 'sync' || config.burst) && { state: saved() }) } });
+    if (config.dieAfter === next) process.kill(process.pid, 'SIGKILL');
     model = apply(model, op, result);
   } catch (error) {
     if (!config.full) throw error;
