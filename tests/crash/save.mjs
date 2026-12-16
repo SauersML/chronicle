@@ -1,6 +1,6 @@
 // Cuts the power while a build saves its two state files, at the size a long-running host has them.
 //   node save.mjs --build <package> --plain <package> [--forgets <0.4.0>] --dir <on a filesystem that clones files>
-//     [--gib 0.25] [--state 18.5] [--heavy 315000] [--seed 1] [--only <words in an image's name>]
+//     [--sets [--batches]] [--gib 0.25] [--state 18.5] [--heavy 315000] [--seed 1] [--only <words in an image's name>]
 // `--plain` makes the store. `--build` opens it and works until it saves the files again; it is copied just before that
 // save, just after it and nine calls later. Every image is put together from those copies: each file as it was before
 // or after, the temporary file of the next one absent, whole or in part, and the log's unsynced end in part.
@@ -16,7 +16,9 @@ import { lines } from './acks.mjs';
 import { BURST_FROM, kinds, load, rng, views } from './model.mjs';
 
 const { values: options } = parseArgs({ options: { build: { type: 'string' }, plain: { type: 'string' }, forgets: { type: 'string' }, dir: { type: 'string' },
-  gib: { type: 'string', default: '0.25' }, state: { type: 'string', default: '18.5' }, heavy: { type: 'string', default: '315000' }, seed: { type: 'string', default: '1' }, only: { type: 'string' } } });
+  gib: { type: 'string', default: '0.25' }, state: { type: 'string', default: '18.5' }, heavy: { type: 'string', default: '315000' }, seed: { type: 'string', default: '1' }, only: { type: 'string' }, sets: { type: 'boolean', default: false }, batches: { type: 'boolean', default: false } } });
+if (options.batches && !options.sets) throw new Error('--batches needs --sets');
+const ASKED = options.batches ? ['bulk'] : [];
 const [BUILD, PLAIN] = [options.build, options.plain].map(path => realpathSync(path));
 const here = name => fileURLToPath(new URL(name, import.meta.url));
 // An empty --dir would mean the current folder, and what is below gets deleted.
@@ -30,7 +32,7 @@ const PAD = 32_000;
 const BURST = 10_300;
 const made = [BUILD, PLAIN].map(load);
 const common = { heavy: Number(options.heavy), filler: Math.floor((Number(options.gib) * 2 ** 30) / (PAD + 60)), burst: BURST, size: 1200, large: true, pad: PAD, seed: Number(options.seed),
-  crowd: { states: 1000, bytes: Number(options.state) * 1e6 }, views: made.every(views), kinds: kinds(made[0]).filter(kind => kinds(made[1]).includes(kind)) };
+  crowd: { states: 1000, bytes: Number(options.state) * 1e6, all: options.sets, batches: options.batches }, views: made.every(views), kinds: kinds(made[0], ASKED).filter(kind => kinds(made[1], ASKED).includes(kind)) };
 const say = text => console.log(`${new Date().toISOString().slice(11, 19)} ${text}`);
 const size = path => statSync(path).size;
 const sizes = store => [LOG, STATE, INDEX, BRANCHES].map(name => `${name} ${size(join(store, name))}`).join(', ');

@@ -1,5 +1,5 @@
 // Whether a store that was killed shows every acknowledged operation, and the one in flight whole or not at all.
-import { apply, burstFaults, difference, expected, fillerFaults, hash, observed } from './model.mjs';
+import { apply, burstFaults, crowdFaults, difference, expected, fillerFaults, hash, observed } from './model.mjs';
 import { replay } from './acks.mjs';
 
 const sumOf = blob => (blob ? hash(blob) : 'missing');
@@ -23,6 +23,9 @@ export function judge(store, config) {
   if (low) return { wrong: `branch ${low[0]} went back from sequence ${low[1].head} to ${heads[low[0]]}` };
   const blobs = lostBlobs(store, model);
   if (blobs) return { wrong: `${blobs} blobs are missing` };
-  const other = fillerFaults(store, config) ?? burstFaults(store, config, seen);
+  // The states of a crowd are not in `shows`, so a set in flight is looked for here.
+  let crowd = crowdFaults(store, config, seen);
+  if (crowd && inflight?.op.kind === 'tint' && !crowdFaults(store, config, apply(model, inflight.op, {}))) { crowd = null; landed = { head: heads[inflight.op.on] }; }
+  const other = crowd ?? fillerFaults(store, config) ?? burstFaults(store, config, seen);
   return other ? { wrong: other } : { landed, recovered };
 }

@@ -113,14 +113,18 @@ OPS.busy = { weight: 0, args: (size, i) => ({ n: i, k: `k${i % 5}`, t: `${i}:`.p
 export const BURST_FROM = FIRST_SLOTS;
 
 // A store with a `crowd` has many small states on many branches, so that state.bin is large. In its burst every fifth call
-// sets one of those states on main.
+// sets one of those states on main. With `crowd.all` every call does, and each tenth also syncs, so no list grows.
+// With `crowd.batches` too, every 200th call adds a long batch to a list instead: few enough that the log stays shorter
+// than the state files and the save stays put off, so only the log holds those items.
 export const crowdId = k => `crowd/${k}`.padEnd(48, '-');
-const tinted = i => i % 5 === 3;
+const batched = (i, crowd) => Boolean(crowd.batches) && i % 200 === 55;
+const tinted = (i, crowd) => !batched(i, crowd) && (crowd.all || i % 5 === 3);
 const tintOf = (i, states) => i * 37 % states;
-OPS.tint = { weight: 0, args: (states, i) => ({ k: tintOf(i, states), n: i }), run: (s, a) => s.setStateJson(crowdId(a.k), a), branch: (b, a) => edited(b, 'tint', a.n) };
+OPS.tint = { weight: 0, args: ({ states, all }, i) => ({ k: tintOf(i, states), n: i, ...(all && i % 10 === 0 && { sync: true }) }),
+  run: (s, { sync, ...a }) => { const record = s.setStateJson(crowdId(a.k), a); if (sync) s.sync(); return record; }, branch: (b, a) => edited(b, 'tint', a.n) };
 /** The states that crowd branch `b` has set itself. */
 export const crowdOwn = (b, states) => [0, 1, 2].map(j => (b * 13 + j * 301) % states);
-const busyCalls = config => Array.from({ length: config.burst }, (_, j) => BURST_FROM + j).filter(i => !config.crowd || !tinted(i));
+const busyCalls = config => Array.from({ length: config.burst }, (_, j) => BURST_FROM + j).filter(i => !config.crowd || !(tinted(i, config.crowd) || batched(i, config.crowd)));
 
 /** What is wrong with the crowd's states: all of main's, and a sample of each other branch's. */
 export function crowdFaults(store, { crowd, seed }, model) {
@@ -128,7 +132,7 @@ export function crowdFaults(store, { crowd, seed }, model) {
   const current = store.currentBranch().name;
   const on = name => { if ('view' in store) return store.view(name); store.switchBranch(name); return store; };
   const last = new Map();
-  for (let i = BURST_FROM; i <= (model.branches.main.states.tint ?? -1); i++) if (tinted(i)) last.set(tintOf(i, crowd.states), i);
+  for (let i = BURST_FROM; i <= (model.branches.main.states.tint ?? -1); i++) if (tinted(i, crowd)) last.set(tintOf(i, crowd.states), i);
   const wrong = (name, k, want) => { const got = on(name).getStateJson(crowdId(k)); return canonical(got ?? null) === canonical(want) ? null : `state ${k} of branch ${name}: expected ${canonical(want)}, found ${canonical(got ?? null)}`; };
   try {
     for (let k = 0; k < crowd.states; k++) { const fault = wrong('main', k, { k, n: last.get(k) ?? -1 }); if (fault) return fault; }
@@ -153,7 +157,8 @@ export function choose(config, i, m) {
   // A registration that a kill cut off is made again, as a host does at its next start.
   const missing = FIRST.find(([id]) => !(id in m.strategies));
   if (missing) return { kind: 'register', checkpoint: true, on: m.current, args: { id: missing[0], ...missing[1] } };
-  if (config.burst && i < BURST_FROM + config.burst) return config.crowd && tinted(i) ? { kind: 'tint', checkpoint: false, on: m.current, args: OPS.tint.args(config.crowd.states, i) } : { kind: 'busy', checkpoint: false, on: m.current, args: OPS.busy.args(config.size, i) };
+  if (config.burst && config.crowd && i < BURST_FROM + config.burst && batched(i, config.crowd)) return { kind: 'bulk', checkpoint: false, on: m.current, args: OPS.bulk.args(rng(config.seed, i), i) };
+  if (config.burst && i < BURST_FROM + config.burst) return config.crowd && tinted(i, config.crowd) ? { kind: 'tint', checkpoint: false, on: m.current, args: OPS.tint.args(config.crowd, i) } : { kind: 'busy', checkpoint: false, on: m.current, args: OPS.busy.args(config.size, i) };
   const r = rng(config.seed, i);
   const other = config.views && r.int(4) === 0 ? r.pick(Object.keys(m.branches)) : m.current;
   const deck = config.kinds.flatMap(kind => Array(OPS[kind].weight).fill(kind));
@@ -237,8 +242,8 @@ export function burstFaults(store, config, model) {
     at.registerStateFieldIndex(slot, field, 'string');
     return at.queryStateIndexEq(slot, field, value, {});
   };
-  const found = find('busy', '/k', 'k0')?.length;
   const want = items.filter(one => one.k === 'k0').length;
+  const found = calls.length ? find('busy', '/k', 'k0')?.length : want;
   if (found !== want) return `the busy list's index finds ${found} of ${want} items`;
   for (const n of [0, 1, heavy >> 1, heavy - 1]) {
     const hits = find('heavy', '/s', wide(n));

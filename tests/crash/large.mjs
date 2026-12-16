@@ -1,10 +1,15 @@
 // Kills a host's store at the size where a build may save its state files less often than at each sync.
 //   node large.mjs --build <package> --plain <package> [--forgets <0.4.0>] --dir <on a filesystem that clones files>
-//     [--gib 6] [--size 1200] [--rounds gap,index,between,after,early,ops] [--times 1] [--chain]
+//     [--gib 6] [--size 1200] [--rounds gap,index,between,after,early,ops] [--times 1] [--chain] [--sets <MB of state.bin> [--batches]] [--damage <n>]
+// With --sets the burst sets small states instead of appending to a list, so it makes no delta snapshot. `index` then means
+// that state.bin is being written, since nothing changes the field indexes, and `between` does not exist.
+// With --batches a list also gets a long batch now and then, in the burst and after it.
+// With --damage the log of the round `gap` is also damaged n times where state.bin is older than records.idx: an open
+// replays those state changes, though it may not check them first. It may refuse or throw, but not show less and stay silent.
 // `--plain`, the release a host runs today, makes the store and closes it. `--build` opens a clone and works until it is
 // killed. Clones of what is left are then opened by both, each in its own process, and compared with what was acknowledged.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -12,7 +17,10 @@ import { lines, replay } from './acks.mjs';
 import { BURST_FROM, kinds, load, rng, views } from './model.mjs';
 
 const { values: options } = parseArgs({ options: { build: { type: 'string' }, plain: { type: 'string' }, forgets: { type: 'string' }, dir: { type: 'string' },
-  gib: { type: 'string', default: '6' }, size: { type: 'string', default: '1200' }, rounds: { type: 'string', default: 'gap,index,between,after,early,ops' }, times: { type: 'string', default: '1' }, chain: { type: 'boolean', default: false } } });
+  gib: { type: 'string', default: '6' }, size: { type: 'string', default: '1200' }, rounds: { type: 'string', default: 'gap,index,between,after,early,ops' }, times: { type: 'string', default: '1' }, chain: { type: 'boolean', default: false }, sets: { type: 'string' }, batches: { type: 'boolean', default: false }, damage: { type: 'string', default: '0' } } });
+if (options.sets && options.rounds.includes('between')) throw new Error('--sets has no round `between`');
+if (options.batches && !options.sets) throw new Error('--batches needs --sets');
+const ASKED = options.batches ? ['bulk'] : [];
 const [BUILD, PLAIN] = [options.build, options.plain].map(path => realpathSync(path));
 const here = name => fileURLToPath(new URL(name, import.meta.url));
 // An empty --dir would mean the current folder, and what is below gets deleted.
@@ -24,7 +32,8 @@ const PAD = 32_000;
 const BURST = 10_100;
 const made = [BUILD, PLAIN].map(load);
 const common = { heavy: 300_000, filler: Math.floor((Number(options.gib) * 2 ** 30) / (PAD + 60)), burst: BURST, size: Number(options.size), large: true, pad: PAD, views: made.every(views),
-  kinds: kinds(made[0]).filter(kind => kinds(made[1]).includes(kind)) };
+  kinds: kinds(made[0], ASKED).filter(kind => kinds(made[1], ASKED).includes(kind)) };
+if (options.sets) common.crowd = { states: 1000, bytes: Number(options.sets) * 1e6, all: true, batches: options.batches };
 const outcomes = {};
 const bad = [];
 const note = (name, detail) => { outcomes[name] = (outcomes[name] ?? 0) + 1; if (name.startsWith('BAD')) bad.push(`${name}: ${JSON.stringify(detail)}`); };
@@ -45,8 +54,11 @@ const first = { ...common, module: PLAIN, seed: 0, store: base, acks: join(dir, 
 const { status } = spawnSync(...node('./writer.mjs', first, { stdio: 'inherit' }));
 if (status !== 0) throw new Error(`making the store ended with ${status}`);
 common.base = lines(first).find(line => line.made).made;
+if (common.crowd) common.crowd.branches = lines(first).find(line => line.made).crowd;
 say(`made by plain: ${sizes(base)}`);
-const indexSize = statSync(join(base, 'state-indexes.bin')).size;
+// The file whose writing the round `index` watches, and whose change shows that a save is through.
+const WATCHED = options.sets ? 'state.bin' : 'state-indexes.bin';
+const indexSize = statSync(join(base, WATCHED)).size;
 
 const check = (config, module, store) => {
   const { status, signal, stdout, stderr } = spawnSync(...node('./check.mjs', { ...config, module, copy: store, killed: true }, { encoding: 'utf8', maxBuffer: 1 << 26 }));
@@ -88,17 +100,17 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
       hit = `${ms} ms after the ${round === 'early' ? 'first append' : 'burst'}`;
     } else {
       // Nothing else may run in this process while it waits for the save, or it would come too late.
-      const [state, index] = ['state.bin', 'state-indexes.bin'].map(file => join(store, file));
+      const [state, index] = ['state.bin', WATCHED].map(file => join(store, file));
       const was = [ino(state), ino(index)];
       const share = 0.05 + r.next() * 0.9;
       const end = Date.now() + 60_000;
       for (;;) {
         if (Date.now() > end) { hit = 'BAD the save never came'; break; }
         if (round === 'between' && ino(state) !== was[0]) { hit = ino(index) === was[1] ? 'state.bin new, state-indexes.bin old' : 'missed: both are new'; break; }
-        if (round === 'after' && ino(index) !== was[1]) { hit = 'both are new'; break; }
+        if (round === 'after' && ino(index) !== was[1]) { hit = `${WATCHED} is new`; break; }
         if (round === 'index') {
           const size = Math.max(0, ...readdirSync(store).filter(file => file.startsWith('.chronicle-checkpoint-')).map(file => { try { return statSync(join(store, file)).size; } catch { return 0; } }));
-          if (size >= indexSize * share) { hit = `${size} bytes into the new state-indexes.bin of about ${indexSize}`; break; }
+          if (size >= indexSize * share) { hit = `${size} bytes into the new ${WATCHED} of about ${indexSize}`; break; }
         }
       }
     }
@@ -110,9 +122,12 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
   const save = said.findLastIndex((line, i) => i && line.ok.state !== said[i - 1].ok.state);
   const gap = { updates: said.length - 1 - save, KiB: Math.round((last.ok.log - said[Math.max(0, save)].ok.log) / 1024) };
   const inflight = replay(config).inflight;
-  say(`${name}: ended with ${how}, ${hit}; ${said.length} calls had returned, ${inflight ? `one ${inflight.op.kind} had not` : 'none was running'}; since state.bin was last saved: ${gap.updates} calls, ${gap.KiB} KiB of log; left: ${sizes(store)}`);
+  const begun = new Map(lines(config).filter(line => line.begin).map(line => [line.i, line.begin]));
+  if (options.batches) gap.batches = said.slice(save + 1).filter(line => begun.get(line.i) === 'bulk').length;
+  say(`${name}: ended with ${how}, ${hit}; ${said.length} calls had returned, ${inflight ? `one ${inflight.op.kind} had not` : 'none was running'}; since state.bin was last saved: ${gap.updates} calls, ${gap.KiB} KiB of log${options.batches ? `, ${gap.batches} long batches` : ''}; left: ${sizes(store)}`);
   if (how !== 'SIGKILL' || hit.startsWith('BAD')) { note('BAD the kill was not as planned', { name, how, hit }); continue; }
   if (round === 'gap' && gap.updates < CROSSING - BURST_FROM - 20) { note('BAD the build saved within the gap, so this is not what it is meant to test', { name, gap }); continue; }
+  if (round === 'gap' && options.batches && !gap.batches) { note('BAD no long batch was in the log alone, so this is not what it is meant to test', { name, gap }); continue; }
   for (const [who, module] of [['build', BUILD], ['plain', PLAIN]]) {
     const copy = join(dir, `by-${who}`);
     clone(store, copy);
@@ -130,6 +145,36 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
     const back = wrote.status === 0 ? check(next, module, copy) : { aborted: wrote.stderr.slice(0, 300) };
     const chain = `${round}, opened by ${who}, written by ${who === 'build' ? 'plain' : 'build'}, opened by ${who}`;
     note(fault(back) ? `BAD ${chain}` : `ok, ${chain}`, { name, ...back });
+  }
+  if (round === 'gap' && Number(options.damage)) {
+    const grew = said.findLastIndex((line, i) => i && line.ok.idx !== said[i - 1].ok.idx);
+    const [from, to] = [said[Math.max(0, save)].ok.log, said[Math.max(0, grew)].ok.log];
+    if (grew <= save) note('BAD records.idx is not ahead of state.bin, so the damage would test nothing', { name, save, grew });
+    else say(`${name}: records.idx was extended ${said[grew].i - said[Math.max(0, save)].i} calls after state.bin was saved; ${Number(options.damage)} damages to the ${to - from} bytes of log between`);
+    for (let n = 0; grew > save && n < Number(options.damage); n++) {
+      const how = ['one bit flipped', 'one bit flipped', 'a page of zeros', 'one bit flipped', 'cut'][n % 5];
+      const at = from + r.int(to - from);
+      const bit = r.int(8);
+      const [byBuild, byPlain] = [['build', BUILD], ['plain', PLAIN]].map(([who, module]) => {
+        const copy = join(dir, `by-${who}`);
+        rmSync(copy, { recursive: true, force: true });
+        clone(store, copy);
+        const log = join(copy, 'records.log');
+        if (how === 'cut') truncateSync(log, at);
+        else {
+          const file = openSync(log, 'r+');
+          const page = Buffer.alloc(how === 'one bit flipped' ? 1 : Math.min(4096, to - at));
+          if (how === 'one bit flipped') { readSync(file, page, 0, 1, at); page[0] ^= 1 << bit; }
+          writeSync(file, page, 0, page.length, at);
+          closeSync(file);
+        }
+        const got = check(config, module, copy);
+        return got.aborted ? 'the process aborts' : got.wrong ? `wrong data (${got.wrong.slice(0, 160)})` : got.refused ? 'refused' : got.readError ? 'a read throws' : got.closeError ? 'close throws' : 'right';
+      });
+      const kind = text => text.split(' (')[0];
+      const silent = kind(byBuild) === 'wrong data' || kind(byBuild) === 'the process aborts';
+      note(`${silent && kind(byPlain) !== kind(byBuild) ? 'BAD ' : silent ? 'the same on plain, ' : 'ok, '}log ${how} where only records.idx is new: ${kind(byBuild)} by build, ${kind(byPlain)} by plain`, { name, at: at - from, of: to - from, bit, byBuild, byPlain });
+    }
   }
   if (round === 'gap' && options.forgets) {
     // 0.4.0 replays nothing, so a test that finds nothing wrong here could not see a loss.

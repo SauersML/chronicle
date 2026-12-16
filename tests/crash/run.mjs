@@ -403,7 +403,7 @@ const SCENARIOS = {
         const copy = join(dir, 'copy');
         cpSync(config.store, copy, { recursive: true });
         if (to === null) rmSync(join(copy, file));
-        else if (to === 'page') { const bytes = readFileSync(join(copy, file)); const at = Math.floor(r.int(size) / 4096) * 4096; bytes.fill(0, at, at + 4096); writeFileSync(join(copy, file), bytes); }
+        else if (to === 'page') { const bytes = readFileSync(join(copy, file)); const at = Math.floor(r.int(size) / 4096) * 4096; bytes.fill(0, at, Math.min(at + 4096, size)); writeFileSync(join(copy, file), bytes); }
         else truncateSync(join(copy, file), to);
         const about = { seed, file, how, to, size };
         const got = examine(config, dir, copy);

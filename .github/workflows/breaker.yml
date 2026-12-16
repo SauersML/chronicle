@@ -5,47 +5,44 @@ on:
 permissions:
   contents: read
 jobs:
-  index:
-    name: '#100 ${{ matrix.target.name }}, ${{ matrix.target.os }}'
-    runs-on: ${{ matrix.target.os }}
+  lists:
+    name: ${{ matrix.target.name }}
+    runs-on: ubuntu-latest
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        target: [{"name": "stores with the earlier records.idx", "os": "ubuntu-latest", "builds": "small plain b7c5785 3bc3a24", "tests": "step \"blocks as they ship\" node harness/tests/crash/index-kill.mjs --new \"$(built plain)\" --was \"$(built b7c5785)\" --was \"$(built 3bc3a24)\" --seeds 1-8 --cycles 1\nstep \"blocks of 16 records\" node harness/tests/crash/index-kill.mjs --new \"$(built small)\" --was \"$(built b7c5785)\" --was \"$(built 3bc3a24)\" --seeds 9-16 --cycles 1"}]
+        target: [{"name": "#106, small stores and a failed fsync", "repo": "anima-research/chronicle", "ref": "a3e912ae9deec98ccc394939159c3c00e65277bd", "tests": "step \"small\" crash --only kill,versions,two,create,full --seeds 1-3 --ops 250 --bulk\nstep \"cuts\" crash --only power,cut,flip,stale --seeds 1-2 --ops 150 --bulk\nstep \"failed fsync, never run before\" node harness/tests/crash/badsync.mjs --new target --beside \"$(at 0.8.1)\" --seeds 1-6"}, {"name": "#106, larger stores", "repo": "anima-research/chronicle", "ref": "a3e912ae9deec98ccc394939159c3c00e65277bd", "tests": "step \"heavy\" crash --only kill,versions,power --seeds 1-1 --ops 100 --bulk --heavy 80000 --filler 65400 --spread 1200\nstep \"heavy, damaged files\" crash --only cut,flip,stale --seeds 1-1 --ops 200 --bulk --heavy 80000 --filler 65400 --spread 1200"}, {"name": "#95, #105, #102, #99 and #106 joined, a put-off save", "repo": "SauersML/chronicle", "ref": "1aa51440a389d281f715a244052e1c948d3d3238", "tests": "step \"kills, long batches only in the log\" node harness/tests/crash/large.mjs --build target --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir /stores --gib 1 --sets 5 --batches --rounds gap,index,after,early,ops --times 2 --chain\nstep \"power cut in that save\" node harness/tests/crash/save.mjs --build target --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir /stores --sets --batches --seed 1\nstep \"small\" crash --only kill,versions,power,cut,flip --seeds 4-4 --ops 200 --bulk"}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { path: harness, persist-credentials: false }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { repository: SauersML/chronicle, ref: c324729acc87db35e39237627cc15a8c623a2ea8, fetch-depth: 0, path: target, persist-credentials: false }
+        with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.ref }}', path: target, persist-credentials: false }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '24' }
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with: { toolchain: stable }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with: { shared-key: breaker, workspaces: target }
-      - name: Build, and fetch published versions
+      - name: Build that commit, and fetch published versions
         run: |
-          python3 harness/tests/crash/builds.py target "$RUNNER_TEMP/builds" ${{ matrix.target.builds }}
+          (cd target && git log -1 --format='%H %s' && npm ci --no-audit --no-fund && npm run build && shasum -a 256 *.node)
           for v in 0.4.0 0.5.1 0.6.0 0.7.1 0.8.1; do
             mkdir -p "$RUNNER_TEMP/npm/$v" && cd "$RUNNER_TEMP/npm/$v" && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund "@animalabs/chronicle@$v" >/dev/null
           done
-      - name: A small disk, and one that clones files
-        if: runner.os == 'Linux'
-        run: |
           which strace mkfs.xfs || sudo apt-get install -y strace xfsprogs
-          sudo mkdir -p /mnt/small /stores && sudo mount -t tmpfs -o size=48m,uid=$(id -u) tmpfs /mnt/small
-          sudo truncate -s 15G /mnt/stores.img && sudo mkfs.xfs -q -m reflink=1 /mnt/stores.img
-          sudo mount -o loop /mnt/stores.img /stores && sudo chown "$(id -u)" /stores
+          sudo mkdir -p /mnt/small && sudo mount -t tmpfs -o size=48m,uid=$(id -u) tmpfs /mnt/small
+          read -r free where < <(df -BG --output=avail,target / /mnt | tail -n +2 | tr -d G | sort -n | tail -1)
+          sudo truncate -s 18G "$where/stores.img" && sudo mkfs.xfs -q -m reflink=1 "$where/stores.img"
+          sudo mkdir -p /stores && sudo mount -o loop "$where/stores.img" /stores && sudo chown "$(id -u)" /stores
+          echo "$free GB free on $where"
       - name: Break it
         run: |
           at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
-          built() { echo "$RUNNER_TEMP/builds/$1"; }
           step() { echo "=== $1, $(date -u +%H:%M:%S)"; shift; "$@" || { echo "=== that step failed"; red=1; }; }
           crash() {
-            new=$(built "$1"); shift
             sudo systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=continue --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" \
-              node harness/tests/crash/run.mjs --new "$new" --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" --small /mnt/small "$@"
+              node harness/tests/crash/run.mjs --new target --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" --small /mnt/small "$@"
           }
           ${{ matrix.target.tests }}
           exit ${red:-0}
