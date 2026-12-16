@@ -28,7 +28,7 @@ async function open(L, store, ns) {
   return { m, s, mode };
 }
 const read = ({ m, s }, store, ns) => JSON.parse(JSON.stringify({
-  queue: s.mergeQueue, stored: store.getStateJson(ns + QUEUE) ?? [], chunks: s.chunks.filter((c) => !c.compressed && s.isChunkOldEnough(c)).map(ids),
+  queue: s.mergeQueue, stored: store.getStateJson(ns + QUEUE) ?? [], queued: s.compressionQueue.map((i) => ids(s.chunks[i])), // the newest closed chunk is held back on purpose, so it is not here
   messages: Object.fromEntries(m.getAllMessages().map((x) => [x.id, sha([x.participant, x.content])])),
   summaries: s.summaries.map((x) => ({ id: x.id, level: x.level, sources: x.sourceIds, text: sha(x.content), parent: parentOf(x) })),
 }));
@@ -46,7 +46,7 @@ function judge(was, now, did) {
   }
   const owner = new Map();
   for (const x of now.summaries) for (const id of x.sources) { const k = `${x.level} ${id}`; if (owner.has(k)) bad.push(`${id} is under both ${owner.get(k)} and ${x.id}`); owner.set(k, x.id); }
-  for (const c of was.chunks) for (const id of c) if (!owner.has(`1 ${id}`)) bad.push(`waiting message ${id} has no summary`);
+  for (const c of was.queued) for (const id of c) if (!owner.has(`1 ${id}`)) bad.push(`waiting message ${id} has no summary`);
   for (const [id, h] of Object.entries(was.messages)) if (now.messages[id] !== h) bad.push(`message ${id} changed or gone`);
   if (Object.keys(now.messages).length !== Object.keys(was.messages).length) bad.push('the number of messages changed');
   for (const x of was.summaries) {
@@ -55,7 +55,7 @@ function judge(was, now, did) {
     else if (x.parent && y.parent !== x.parent) bad.push(`summary ${x.id} moved to another parent`);
   }
   if (now.queue.length || now.stored.length) bad.push(`${now.queue.length} merges still waiting (${now.stored.length} stored)`);
-  if (now.chunks.length) bad.push(`${now.chunks.length} chunks still waiting`);
+  if (now.queued.length) bad.push(`${now.queued.length} chunks still waiting`);
   const made = now.summaries.length - was.summaries.length;
   if (did.calls !== made) bad.push(`${did.calls} calls for ${made} new summaries`);
   return bad;
@@ -65,8 +65,8 @@ const tree = (r) => { const by = new Map(r.summaries.map((x) => [x.id, x])); con
 
 if (what === 'selftest') {
   const S = (id, level, sources, parent = null) => ({ id, level, sources, text: 't' + id, parent });
-  const was = { stored: [{ level: 2, sourceIds: ['a', 'b'] }], queue: [], chunks: [['3', '4']], messages: { 1: 'x', 2: 'y', 3: 'z', 4: 'w' }, summaries: [S('a', 1, ['1']), S('b', 1, ['2'])] };
-  const fine = () => [structuredClone({ queue: [], stored: [], chunks: [], messages: was.messages, summaries: [S('a', 1, ['1'], 'd'), S('b', 1, ['2'], 'd'), S('c', 1, ['3', '4']), S('d', 2, ['a', 'b'])] }), { calls: 2, merges: [{ level: 2, sourceIds: ['a', 'b'], wrote: true, calls: 1 }] }];
+  const was = { stored: [{ level: 2, sourceIds: ['a', 'b'] }], queue: [], queued: [['3', '4']], messages: { 1: 'x', 2: 'y', 3: 'z', 4: 'w' }, summaries: [S('a', 1, ['1']), S('b', 1, ['2'])] };
+  const fine = () => [structuredClone({ queue: [], stored: [], queued: [], messages: was.messages, summaries: [S('a', 1, ['1'], 'd'), S('b', 1, ['2'], 'd'), S('c', 1, ['3', '4']), S('d', 2, ['a', 'b'])] }), { calls: 2, merges: [{ level: 2, sourceIds: ['a', 'b'], wrote: true, calls: 1 }] }];
   const damage = {
     'merge lost': (n) => { n.summaries.pop(); }, 'merge done twice': (n) => { n.summaries.push(S('e', 2, ['a', 'b'])); }, 'merge paid twice': (n, d) => { d.merges.push(d.merges[0]); d.calls++; },
     'merge over other sources': (n) => { n.summaries[3].sources = ['a']; }, 'message changed': (n) => { n.messages[1] = 'q'; }, 'message gone': (n) => { delete n.messages[2]; }, 'summary changed': (n) => { n.summaries[0].text = 'q'; },
@@ -90,17 +90,20 @@ if (what === 'stop') {
     const a = await open(L, store, ns), { m, s, mode } = a, tag = `w${branch.replace(/\W/g, '')}${ns.slice(7, 8)}`; let k = 0;
     const refused = branch === 'side' || branch === 'fork-a', robin = ns.endsWith('robin'); if (refused) mode.refuse = 4;
     // A prompt sent while work waits, so the receipt belongs to this moment.
-    const speak = async () => { try { await turn(a, tag, 900 + k, { noDrain: true }); spoke++; } catch (e) { unspoken.push(`${branch} ${ns}: ${e.message.slice(0, 160)}`); } };
-    const enough = (aim) => s.mergeQueue.length >= aim && s.compressionQueue.length > 0 && (!refused || s.mergeQueue.some((x) => x.attempts > 0));
+    const speak = async () => { try { await turn(a, tag, 900 + k, { noDrain: true, maxTokens: 24000 }); spoke++; } catch (e) { unspoken.push(`${branch} ${ns}: ${e.message.slice(0, 160)}`); } };
+    const tried = () => s.mergeQueue.some((x) => x.attempts > 0);
+    const enough = (aim) => s.mergeQueue.length >= aim && s.compressionQueue.length > 0 && (!refused || tried());
     for (let round = 0; round < 8 && !enough(round < 5 ? 2 : 1); round++) {
       for (let i = 0; i < 24; i++) m.addMessage(i % 2 ? 'Claude' : 'User', say(tag, k++));
       if (!robin && round === 0) await speak();
-      for (let i = 0; i < 60 && s.compressionQueue.length > 0 && !enough(round < 5 ? 2 : 1); i++) await m.tick();
+      for (let i = 0; i < 60 && (refused ? !m.isReady() && !tried() : s.compressionQueue.length > 0) && !enough(round < 5 ? 2 : 1); i++) await m.tick();
     }
-    if (robin) { await speak(); mode.hang = true; m.tick().catch(() => {}); await new Promise((r) => setTimeout(r, 50)); } // stopped while a call is out
-    const r = left[`${branch} ${ns}`] = read(a, store, ns);
-    if (!r.stored.length || !r.chunks.length) empty++;
-    out(`stopped by ${build} | ${branch} ${ns}`, { mergesWaiting: r.stored.length, levels: r.stored.map((x) => x.level).join(','), triedBefore: r.stored.filter((x) => x.attempts > 0).length, storedAsInMemory: same(r.queue, r.stored), chunksWaiting: r.chunks.length, callOut: mode.hung, receiptFormat: store.getStateJson(ns + RECEIPT)?.format ?? null });
+    if (robin) await speak();
+    const { queued } = read(a, store, ns);
+    if (robin) { mode.hang = true; m.tick().catch(() => {}); await new Promise((r) => setTimeout(r, 50)); } // stopped while a call is out
+    const r = left[`${branch} ${ns}`] = { ...read(a, store, ns), queued };
+    if (!r.stored.length || !r.queued.length || (refused && !tried())) empty++;
+    out(`stopped by ${build} | ${branch} ${ns}`, { mergesWaiting: r.stored.length, levels: r.stored.map((x) => x.level).join(','), triedBefore: r.stored.filter((x) => x.attempts > 0).length, storedAsInMemory: same(r.queue, r.stored), chunksWaiting: r.queued.length, callOut: mode.hung, receiptFormat: store.getStateJson(ns + RECEIPT)?.format ?? null });
     m.close();
   }
   // A branch made while merges wait carries them too.
@@ -109,8 +112,8 @@ if (what === 'stop') {
   store.switchBranch(home); store.sync(); store.close();
   writeFileSync(`${dir}.stop.json`, JSON.stringify(left));
   const all = Object.values(left);
-  out(`stopped by ${build}`, { pairs: all.length, mergesWaiting: all.reduce((n, r) => n + r.stored.length, 0), chunksWaiting: all.reduce((n, r) => n + r.chunks.length, 0), promptsSentWhileWaiting: spoke, promptsNotSent: unspoken, pairsWithNothingWaiting: empty });
-  if (empty) { console.log('RESULT STOP: a queue is empty, so this would test nothing'); process.exit(3); }
+  out(`stopped by ${build}`, { pairs: all.length, mergesWaiting: all.reduce((n, r) => n + r.stored.length, 0), chunksWaiting: all.reduce((n, r) => n + r.queued.length, 0), promptsSentWhileWaiting: spoke, promptsNotSent: unspoken, pairsWithNothingWaiting: empty });
+  if (empty) { console.log('RESULT STOP: somewhere no merge or no chunk waits, or no refused merge does, so this would test nothing'); process.exit(3); }
   process.exit(0);
 }
 // finish
@@ -119,7 +122,7 @@ for (const [branch, ns] of pairs(store)) {
   store.switchBranch(branch); const key = `${branch} ${ns}`, w = was[key]; t.pairs++;
   try { const a = await open(L, store, ns), r = read(a, store, ns); a.m.close();
     if (same(r.queue, w.stored)) t.queueReadTheSame++; else queueDiffers.push(`${key}: ${JSON.stringify(group(w.stored))} -> ${JSON.stringify(group(r.queue))}`);
-    if (same(r.chunks, w.chunks)) t.chunksReadTheSame++; if (same([r.messages, r.summaries], [w.messages, w.summaries])) t.olderReadTheSame++;
+    if (same(r.queued, w.queued)) t.chunksReadTheSame++; if (same([r.messages, r.summaries], [w.messages, w.summaries])) t.olderReadTheSame++;
   } catch (e) { bad[key] = [`REFUSED ${e.name}: ${e.message.slice(0, 300)}`]; }
 }
 store.switchBranch(home);

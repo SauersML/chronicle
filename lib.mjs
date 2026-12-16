@@ -48,14 +48,14 @@ export async function openOn(L, store, ns) {
   return { m, s };
 }
 export const chainOf = (c) => ({ head: c.head, leaves: [...c.leaves].sort((a, b) => a[0] < b[0] ? -1 : 1), cache: c.cache, wire: c.wireReceipt });
-export async function compile(m) {
-  const r = await m.compile({ maxTokens: 8000, reserveForResponse: 0 }, undefined, { kvUnifiedImmutablePrefixHash: 'immutable-v1' });
+export async function compile(m, maxTokens = 8000) {
+  const r = await m.compile({ maxTokens, reserveForResponse: 0 }, undefined, { kvUnifiedImmutablePrefixHash: 'immutable-v1' });
   return r.messages.map((x) => JSON.stringify([x.participant, x.content.map((b) => b.text ?? b)])).join('\n');
 }
 let k = 0;
 export async function turn({ m, s }, tag, n, hooks = {}) {
   m.addMessage('User', say(tag, n));
-  const text = await compile(m);
+  const text = await compile(m, hooks.maxTokens);
   hooks.compiled?.(text);
   const id = `${tag}-${n}-${process.pid}-${k++}`;
   s.beginKvUnifiedSubmission({ submissionId: id, requestHash: `wire-${id}`, layoutHash: sha(text) });
