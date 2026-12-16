@@ -1,0 +1,91 @@
+// Subagent-shaped sessions under the knowledge strategy: does the overlap guard refuse chunks, and what stays unsummarized?
+//   overlap.mjs run <build>            whole sessions with one build
+//   overlap.mjs carry <from> <to>      half a session with one build, stopped as it stands, the rest with the other
+import { load, heard, out } from './lib.mjs';
+const [what, first, second] = process.argv.slice(2);
+const SEEDS = 12, ROUNDS = 90, T = process.env.RUNNER_TEMP;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// The host's settings for a subagent.
+const settings = { headWindowTokens: 2000, recentWindowTokens: 80000, compressionModel: 'stub', autoTickOnNewMessage: true, maxMessageTokens: 10000, summaryParticipant: 'scout' };
+const TOOLS = ['files:read', 'web:search', 'mcpl:query', 'lessons:create'].map((name) => ({ name, description: name, inputSchema: { type: 'object', properties: {} } }));
+const random = (seed) => () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+
+/** A summarizer whose answer comes `lag` messages after it was asked; at 0 it answers at once. */
+function summarizer(lag) {
+  let now = 0, n = 0; const waiting = [];
+  const answer = () => { const text = `Memory ${++n}: ` + 'we looked and found a thing worth keeping. '.repeat(20); return { content: [{ type: 'text', text }], rawAssistantText: text, toolCalls: [], toolResults: [], stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 100 }, details: {}, raw: { response: {} } }; };
+  return {
+    waiting, calls: () => n,
+    membrane: { complete: async () => lag === 0 ? answer() : new Promise((go) => waiting.push({ at: now, go: () => go(answer()) })) },
+    step(all = false) { now++; for (const w of waiting.splice(0)) if (all || now - w.at >= lag) w.go(); else waiting.push(w); },
+  };
+}
+async function open(L, path, lag) {
+  const s = new L.cm.KnowledgeStrategy(settings), z = summarizer(lag);
+  const m = await L.cm.ContextManager.open({ path, strategy: s, membrane: z.membrane });
+  m.setToolDefinitions(TOOLS);
+  return { m, s, z };
+}
+const words = (tag, tokens) => `<${tag}> ` + 'lorem ip '.repeat(Math.ceil(tokens * 4 / 9));
+/** One round as a subagent makes it. Shapes: how a round's results are stored, and whether a message comes in between. */
+async function round(a, shape, rnd, n) {
+  const add = async (who, content) => { a.m.addMessage(who, content); await sleep(1); a.z.step(); await sleep(1); };
+  const count = shape === 'one call' ? 1 : 1 + Math.floor(rnd() * 3);
+  const calls = Array.from({ length: count }, (_, i) => ({ type: 'tool_use', id: `t${n}_${i}`, name: TOOLS[rnd() < 0.85 ? Math.floor(rnd() * 2) : 2 + Math.floor(rnd() * 2)].name, input: { q: `<c${n}_${i}>` } }));
+  await add('scout', [{ type: 'text', text: words(`a${n}`, 50 + rnd() * 600) }, ...calls]);
+  if (shape === 'a message in between' && rnd() < 0.2) await add('user', [{ type: 'text', text: words(`u${n}`, 40) }]);
+  const results = calls.map((c, i) => ({ type: 'tool_result', toolUseId: c.id, content: words(`r${n}_${i}`, 200 + rnd() * 5000) }));
+  if (shape === 'results apart') for (const r of results) await add('user', [r]); else await add('user', results);
+}
+async function settle(a) { for (let i = 0, quiet = 0; i < 600 && quiet < 8; i++) { a.z.step(true); await sleep(1); quiet = a.z.waiting.length || a.s.pendingCompression ? 0 : quiet + 1; } }
+async function look(a) {
+  const listing = a.m.getAllMessages(), at = new Map(listing.map((x, i) => [x.id, i])), cover = new Map();
+  for (const x of a.s.summaries) if (x.level === 1) for (const id of x.sourceIds) cover.set(id, (cover.get(id) ?? 0) + 1);
+  const range = a.s.getCompressibleMessages(a.m.createStrategyContext().messageStore), last = range.reduce((n, x) => cover.has(x.id) ? Math.max(n, at.get(x.id)) : n, -1);
+  const stuck = a.s.chunks.filter((c) => !c.compressed && c.messages.some((x) => cover.has(x.id)));
+  const sent = JSON.stringify((await a.m.compile({ maxTokens: 900000, reserveForResponse: 0 })).messages), tagOf = (x) => x.content.map((b) => (b.type === 'tool_result' ? b.content : b.text ?? '').match(/^<\w+>/)?.[0]).filter(Boolean);
+  return {
+    refusedChunks: stuck.length, neverSummarized: stuck.reduce((n, c) => n + c.messages.filter((x) => !cover.has(x.id)).length, 0),
+    holes: range.filter((x) => !cover.has(x.id) && at.get(x.id) < last).length, summarizedTwice: [...cover.values()].filter((n) => n > 1).length,
+    neitherSentNorSummarized: listing.filter((x) => !cover.has(x.id) && tagOf(x).some((t) => !sent.includes(t))).length,
+    summaries: a.s.summaries.filter((x) => x.level === 1).length, calls: a.z.calls(), messages: listing.length,
+    endsAtACall: a.s.summaries.filter((x) => x.level === 1 && listing[at.get(x.sourceIds.at(-1))]?.content.some((b) => b.type === 'tool_use')).length,
+  };
+}
+const refusals = (from) => heard.slice(from).filter((l) => l.includes('OVERLAP GUARD')).map((l) => l.match(/(\d+\/\d+) of its/)?.[1] ?? '?');
+
+async function sessions(label, shape, lag, run) {
+  const sum = {}, ratios = {}; let withRefusals = 0, left = 0, lines = 0; const failed = [];
+  for (let seed = 1; seed <= SEEDS; seed++) {
+    const from = heard.length;
+    try {
+      const seen = await run(seed), said = refusals(from);
+      lines += said.length; if (said.length) withRefusals++; if (seen.refusedChunks) left++;
+      for (const r of said) ratios[r] = (ratios[r] ?? 0) + 1;
+      for (const [k, v] of Object.entries(seen)) sum[k] = (sum[k] ?? 0) + v;
+    } catch (e) { failed.push(`${seed}: ${e.message.slice(0, 160)}`); }
+  }
+  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: SEEDS, withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, ratios: Object.entries(ratios).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([r, n]) => `${r} x${n}`).join(', '), ...(failed.length ? { failed } : {}) });
+}
+let serial = 0;
+const SHAPES = ['one call', 'results together', 'results apart', 'a message in between'];
+if (what === 'run') {
+  const L = await load(first);
+  for (const shape of SHAPES) for (const lag of [0, 1, 3]) await sessions(`overlap ${first}`, shape, lag, async (seed) => {
+    const a = await open(L, `${T}/ov-${first}-${serial++}`, lag), rnd = random(seed);
+    a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
+    for (let n = 0; n < ROUNDS; n++) await round(a, shape, rnd, n);
+    await settle(a); const seen = await look(a); a.m.close(); return seen;
+  });
+} else {
+  const [A, B] = [await load(first), await load(second)];
+  for (const shape of SHAPES) for (const lag of [0, 1, 3]) await sessions(`overlap ${first} then ${second}`, shape, lag, async (seed) => {
+    const path = `${T}/ov-${first}-${second}-${serial++}`, rnd = random(seed); let a = await open(A, path, lag);
+    a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
+    for (let n = 0; n < ROUNDS / 2; n++) await round(a, shape, rnd, n);
+    a.m.close(); a = await open(B, path, lag);
+    for (let n = ROUNDS / 2; n < ROUNDS; n++) await round(a, shape, rnd, n);
+    await settle(a); const seen = await look(a); a.m.close(); return seen;
+  });
+}
+process.exit(0);
