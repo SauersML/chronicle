@@ -191,7 +191,8 @@ function everything(path) {
 const inOrder = order => order.reduce((all, one) => { const last = all.at(-1); if (last?.[0] === one) last[1]++; else all.push([one, 1]); return all; }, []).map(([one, n]) => (n > 1 ? `${one} x${n}` : one)).join(', ');
 
 // chronicle's index port saves records.idx only for a log over 1 MiB, and the stores here are smaller. --index fills them
-// up before they are closed, so that every later start goes by a saved index and reads only what came after it.
+// up first, so that every later start goes by a saved index and reads only what came after it. The filler comes before the
+// rows: as the last thing written it would be all that the control cuts off, and nobody would miss it.
 const INDEX = process.argv.includes('--index');
 const fill = cm => { if (INDEX) for (let i = 0; i < 400; i++) cm.getStore().appendJson('zz-filler', { name: `zz-filler-${i}.`, pad: 'z'.repeat(4000) }); };
 /** Proof that a start goes by the index: it doesn't notice a damaged early record, at which a start that reads the whole log refuses. */
@@ -232,9 +233,9 @@ function overwritten(now, end) {
 async function merges() {
   const start = join(base, 'unfolded');
   const cm = await open(start);
+  fill(cm);
   cm.presentRows([]);
   for (let i = 0; i < 60; i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`TAG${i} ${'word '.repeat(60)}`)])]);
-  fill(cm);
   cm.close();
   goesByIndex(start, 'merges');
   const fresh = () => { const copy = join(base, 'folding'); rmSync(copy, { recursive: true, force: true }); cpSync(start, copy, { recursive: true }); return copy; };
@@ -354,6 +355,7 @@ async function steps() {
   // Rows fold until a merge waits in the queue, which is where the store is left.
   const folded = join(base, 'steps');
   const cm = await open(folded);
+  fill(cm);
   cm.presentRows([]);
   const ids = [];
   const add = () => { ids.push(cm.addMessage(ids.length % 2 ? 'Claude' : 'User', [text(`TAG${ids.length} ${'word '.repeat(60)}`)])); cm.presentRows([ids.at(-1)]); };
@@ -364,7 +366,6 @@ async function steps() {
   if (!waits()) throw new Error('premise: a merge waits in the queue');
   const summaries = list(cm, 'summaries');
   const queued = list(cm, 'mergeQueue')[0].sourceIds;
-  fill(cm);
   cm.close();
   goesByIndex(folded, 'steps');
   const up = one => one.parentId ?? one.mergedInto;
@@ -551,6 +552,7 @@ else for (const [mode, { presented, lets = false, single = false, count = 60 }] 
   if (only && only !== (count > 60 ? 'large' : 'small')) continue;
   const folded = join(base, mode.replaceAll(/\W+/g, '-'));
   const cm = await open(folded);
+  fill(cm);
   if (presented) cm.presentRows([]);
   const ids = [];
   for (let i = 0; i < count; i++) {
@@ -561,7 +563,6 @@ else for (const [mode, { presented, lets = false, single = false, count = 60 }] 
   note(`${mode}: ${count} rows folded, memories ${mark(memories(cm))}`, '');
   const under = list(cm, 'summaries').find(one => one.level === 1 && one.sourceIds.includes(ids[4]));
   const deep = under && (under.parentId ?? under.mergedInto);
-  fill(cm);
   cm.close();
   goesByIndex(folded, mode);
   if (!deep) throw new Error(`premise: row 4 is under a merged summary (${mode})`);
