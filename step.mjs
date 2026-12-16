@@ -32,8 +32,8 @@ await each(async (key, a, ns) => {
   const was = read(a, ns); for (let n = 0; n < 3; n++) await turn(a, tag + key.replace(/\W|agents/g, ''), n); spoke++;
   said[key] = { was, now: read(a, ns) };
 });
-let kept = 0, reread = 0, grew = 0;
-await each((key, a, ns) => { const now = after[key] = read(a, ns); if (!lost(said[key].was, now).length) kept++; if (!same(said[key].now, now).length) reread++; if (now.messageCount === said[key].was.messageCount + 6) grew++; });
-out(`${label} | ${build} speaks 3 turns in each and reopens`, { spoke, reopenedTheSame: reread, sixMessagesMore: grew, everyOlderMessageAndMemoryUnchanged: kept, receiptFormats: [...new Set(Object.values(after).map((x) => x.format))], receiptSequences: Object.values(after).map((x) => x.seq).join(',') });
+let kept = 0, reread = 0, grew = 0; const reopenedDiffers = {};
+await each((key, a, ns) => { const now = after[key] = read(a, ns); if (!lost(said[key].was, now).length) kept++; const d = same(said[key].now, now); if (!d.length) reread++; for (const x of d) reopenedDiffers[x] = (reopenedDiffers[x] ?? 0) + 1; if (now.messageCount === said[key].was.messageCount + 6) grew++; });
+out(`${label} | ${build} speaks 3 turns in each and reopens`, { spoke, reopenedTheSame: reread, differingFieldsOnReopen: reopenedDiffers, fieldsCompared: Object.keys(Object.values(after)[0]).filter((k) => k !== 'format' && k !== 'each').join(','), sixMessagesMore: grew, everyOlderMessageAndMemoryUnchanged: kept, receiptFormats: [...new Set(Object.values(after).map((x) => x.format))], receiptSequences: Object.values(after).map((x) => x.seq).join(',') });
 const lines = [...new Set(heard.filter((l) => /receipt|presentation chain|leaf base|unknown|refus|corrupt/i.test(l)))]; if (lines.length) out(`${label} | log lines`, lines.slice(0, 5).map((l) => l.slice(0, 200)));
 writeFileSync(f, JSON.stringify(after)); store.sync(); store.close();

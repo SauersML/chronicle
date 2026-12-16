@@ -67,7 +67,7 @@ export async function turn({ m, s }, tag, n, hooks = {}) {
 }
 export const memory = ({ m, s }) => ({
   messages: sha(m.getAllMessages().map((x) => [x.id, x.participant, x.content])), messageCount: m.getAllMessages().length,
-  summaries: sha(s.summaries), summaryCount: s.summaries.length, levels: s.summaries.reduce((o, e) => ({ ...o, ['L' + e.level]: (o['L' + e.level] ?? 0) + 1 }), {}),
+  summaries: sha(s.summaries), summaryCount: s.summaries.length, levels: JSON.stringify(s.summaries.reduce((o, e) => ({ ...o, ['L' + e.level]: (o['L' + e.level] ?? 0) + 1 }), {})),
   chunkRecords: sha(s.chunkRecords), chunkCount: s.chunkRecords.length,
   foldings: sha([...s.resolutions].filter(([, l]) => l > 0).sort()), foldedMessages: [...s.resolutions.values()].filter((l) => l > 0).length,
   pins: sha(s.pins), pinCount: s.pins.length, locks: sha([...s.locked].sort()), lockCount: s.locked.size, mergeQueue: sha(s.mergeQueue), counter: s.summaryIdCounter,
