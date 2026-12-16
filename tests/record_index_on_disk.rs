@@ -118,12 +118,20 @@ fn a_sync_that_leaves_the_state_files_still_saves_the_index() {
     store.sync().unwrap();
     let saved = || fs::metadata(path.join("records.idx")).map_or(0, |index| index.len());
     let (before, encodes) = (saved(), store.checkpoint_encode_count());
+    store.update_state("late", StateOperation::Set(b"2".to_vec())).unwrap();
     for _ in 0..8_200 {
         store.append(RecordInput::raw("event", vec![7])).unwrap();
     }
     store.sync().unwrap();
     assert_eq!(store.checkpoint_encode_count(), encodes, "setup: this sync leaves the state files");
     assert!(saved() > before);
+
+    // After a crash here, `state.bin` lacks a change that the index covers.
+    let crashed = dir.path().join("crashed");
+    copy(&path, &crashed);
+    let reopened = open(&crashed);
+    assert!(reopened.stats().unwrap().log_checked_from > 0);
+    assert_eq!(reopened.get_state("late").unwrap(), Some(b"2".to_vec()));
 }
 
 #[test]

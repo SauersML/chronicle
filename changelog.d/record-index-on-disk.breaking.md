@@ -1,7 +1,8 @@
 - **Operators:** an open no longer checks the records that `records.idx`
   covers. Damage to one of them no longer refuses the open. A read of the
   record fails instead. The error names its offset where the payload or a
-  length is damaged. The checksum covers only the payload, so a damaged type,
+  length is damaged, except when a later read of a list finds one of its
+  items changed. The checksum covers only the payload, so a damaged type,
   timestamp or link is still returned as it is.
   - **Migration:** none is needed. `stats().logCheckedFrom` says where the
     open began to check the log. To have it all checked, delete `records.idx`

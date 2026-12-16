@@ -390,7 +390,7 @@ impl StateItems {
                     let bytes = &read[(offset - read_at) as usize..][..*len as usize];
                     let got = crc32fast::hash(bytes);
                     if got != *crc {
-                        return Err(StoreError::ChecksumMismatch { expected: *crc, got });
+                        return Err(StoreError::ChecksumMismatch { expected: *crc, got, offset: None });
                     }
                     text.extend_from_slice(bytes);
                 }
