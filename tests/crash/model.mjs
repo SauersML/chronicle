@@ -63,6 +63,9 @@ const OPS = {
     branch: (b, a) => edited(b, 'log', [...list(b, 'log'), a]) },
   many: { weight: 5, needs: 'appendManyToStateJson', args: (r, i) => Array.from({ length: 1 + r.int(5) }, (_, part) => item(r, i, part)),
     run: (s, a) => s.appendManyToStateJson('log', a), branch: (b, a) => edited(b, 'log', [...list(b, 'log'), ...a]) },
+  // #106 reads items from the log only where a record holds 16 or more, so these runs ask for long batches.
+  bulk: { weight: 6, asked: true, needs: 'appendManyToStateJson', args: (r, i) => Array.from({ length: 16 + r.int(30) }, (_, part) => ({ n: i, part, k: `k${r.int(5)}`, t: `${i}/${part}`.padEnd(10 + r.int(200), 'z') })),
+    run: (s, a) => s.appendManyToStateJson('log', a), branch: (b, a) => edited(b, 'log', [...list(b, 'log'), ...a]) },
   ident: { weight: 6, needs: 'appendToStateJsonWithIdentity', args: (r, i) => item(r, i), run: (s, a) => s.appendToStateJsonWithIdentity('ids', a, 'id', 'seq'),
     branch: (b, a, { id, seq }) => edited(b, 'ids', [...list(b, 'ids'), { ...a, id, seq }]) },
   manyIdent: { weight: 4, needs: 'appendManyToStateJsonWithIdentity', args: (r, i) => Array.from({ length: 1 + r.int(4) }, (_, part) => item(r, i, part)),
@@ -140,7 +143,7 @@ export function crowdFaults(store, { crowd, seed }, model) {
   } finally { if (!('view' in store)) store.switchBranch(current); }
 }
 
-export const kinds = JsStore => Object.keys(OPS).filter(kind => !OPS[kind].needs || OPS[kind].needs in JsStore.prototype);
+export const kinds = (JsStore, asked = []) => Object.keys(OPS).filter(kind => (!OPS[kind].asked || asked.includes(kind)) && (!OPS[kind].needs || OPS[kind].needs in JsStore.prototype));
 export const views = JsStore => 'view' in JsStore.prototype;
 
 const FIRST = Object.entries(SLOTS);

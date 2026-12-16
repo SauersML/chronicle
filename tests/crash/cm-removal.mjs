@@ -49,6 +49,22 @@ function dieBefore(at, countFile) {
   return () => made;
 }
 
+/** From here on, notes after every write how long the log is, and after which writes chronicle has synced it and saved its other files. */
+function watchLog(path, file, done) {
+  const wrote = [];
+  for (const name of [...writesOf(JsStore), 'sync']) {
+    const real = JsStore.prototype[name];
+    JsStore.prototype[name] = function (...args) {
+      // With all its writes made, it dies before it can sync them.
+      if (name === 'sync' && done()) process.kill(process.pid, 'SIGKILL');
+      const result = real.apply(this, args);
+      wrote.push({ name: `${name} ${typeof args[0] === 'string' ? args[0].replace(/^agent\//, '') : ''}`.trim(), size: statSync(join(path, 'records.log')).size, saved: /^(sync|registerState|updateStateStrategy|createBranch.*|createEmptyBranch|switchBranch|deleteBranch)$/.test(name) });
+      writeFileSync(file, JSON.stringify(wrote));
+      return result;
+    };
+  }
+}
+
 /** Broken on purpose: the writes to the summaries wait until the chunk records are written, so the records say too early that it is done. */
 function holdSummaries() {
   const waiting = [];
@@ -67,13 +83,13 @@ function holdSummaries() {
 const HOST = process.argv.includes('--host');
 console.error = console.warn = () => {};
 if (process.argv[3] === '--child') {
-  const { path, mode, rows, at, during, count, toTheEnd, early, astray } = JSON.parse(process.argv[4]);
+  const { path, mode, rows, at, during, count, toTheEnd, early, astray, watch } = JSON.parse(process.argv[4]);
   if (during === 'two writers') await twoWriters(path, rows, at, count);
   let made;
   let release = () => {};
-  if (during === 'repair') { made = dieBefore(at, count); if (early) release = holdSummaries(); }
+  if (during === 'repair') { made = dieBefore(at, count); if (watch) watchLog(path, watch, () => made() === at); if (early) release = holdSummaries(); }
   const cm = await open(path);
-  if (during === 'removal') { made = dieBefore(at, count); if (early) release = holdSummaries(); MODES[mode].out(cm, rows); }
+  if (during === 'removal') { made = dieBefore(at, count); if (watch) watchLog(path, watch, () => made() === at); if (early) release = holdSummaries(); MODES[mode].out(cm, rows); }
   release();
   // The last kill comes after every write, before the close.
   if (toTheEnd && at === made()) process.kill(process.pid, 'SIGKILL');
@@ -381,10 +397,12 @@ async function steps() {
     };
 
     const caught = new Set();
-    for (let n = 0; n <= made; n++) {
+    const watch = join(base, 'watched');
+    rmSync(watch, { force: true });
+    for (let n = cutsOnly ? made : 0; n <= made; n++) {
       const stopped = copyOf(from, `stopped-${n}`);
       const here = `${label}, killed ${n === made ? `after its ${made} writes` : `before write ${n} of ${made} (${order[n]})`}`;
-      if (!child(stopped, { mode, rows: gone, at: n, during, toTheEnd: true }).killed) { note('BAD the kill never came', here); continue; }
+      if (!child(stopped, { mode, rows: gone, at: n, during, toTheEnd: true, ...(n === made && !control && { watch }) }).killed) { note('BAD the kill never came', here); continue; }
       // Read without a start, which would repair it: the kill proves something only where the lists are neither old nor new.
       const half = !ends.includes(listsOf(everything(copyOf(stopped, 'as-left'))));
       note(half ? 'kills that left a let-go half written' : 'kills that left the lists old or new', here);
@@ -435,23 +453,35 @@ async function steps() {
       continue;
     }
 
-    // A power loss can end the log inside any of these writes. The first ones register states, which saves the store's
-    // other files, so the cuts begin where those files are what they are at the end.
-    const at = n => join(base, `stopped-${n}`);
+    // A power loss can end the log inside any of these writes. Some save the store's other files, and sync the log first,
+    // so the cuts begin where the last of those left it: from there on the other files are what they are at the end.
     const log = path => join(path, 'records.log');
-    const synced = n => mark(['state.bin', 'state-indexes.bin', 'branches.bin'].map(name => existsSync(join(at(n), name)) ? readFileSync(join(at(n), name), 'base64') : null));
-    let begin = 0;
-    while (synced(begin) !== synced(made)) begin++;
-    const [low, high] = [statSync(log(at(begin))).size, statSync(log(at(made))).size];
-    const cuts = cutsOnly ? 200 : 40;
-    if (high <= low) note('BAD nothing to cut', `${label}: from write ${begin} of ${made}`);
-    else for (let i = 0; i <= cuts; i++) for (const [who, build] of builds) {
-      const cut = copyOf(at(made), 'cut');
-      const size = Math.floor(low + (high - low) * i / cuts);
-      truncateSync(log(cut), size);
-      await judge(cut, build, `${label}, the log cut at ${size - low} of the ${high - low} bytes it wrote, then started by ${who}`);
+    const end = join(base, `stopped-${made}`);
+    const wrote = existsSync(watch) ? JSON.parse(readFileSync(watch, 'utf8')) : [];
+    const last = wrote.findLastIndex(one => one.saved);
+    const loose = wrote.slice(last + 1);
+    const [low, high] = [wrote[last]?.size, statSync(log(end)).size];
+    if (last === -1 || high !== wrote.at(-1).size || loose.filter(one => LISTS.test(one.name)).length !== lists.length) {
+      note('BAD the cuts would not reach every write to the lists', `${label}: ${loose.length} writes after the last sync, ${lists.length} to the lists`);
+      continue;
     }
-    note(`${label}: the log cut at ${cuts + 1} places in the ${high - low} bytes from write ${begin} (${order[begin]}) on`, '');
+    const even = cutsOnly ? 200 : 40;
+    const sizes = [...new Set([...Array.from({ length: even + 1 }, (_, i) => Math.floor(low + (high - low) * i / even)), ...loose.flatMap(one => [one.size - 1, one.size])])].sort((a, b) => a - b);
+    let half = 0;
+    for (const size of sizes) {
+      const cut = copyOf(end, 'cut');
+      truncateSync(log(cut), size);
+      try { if (!ends.includes(listsOf(everything(copyOf(cut, 'as-left'))))) half++; } catch { /* the starts below say so */ }
+      for (const [who, build] of builds) await judge(copyOf(cut, 'cut-next'), build, `${label}, the log cut at ${size - low} of the ${high - low} bytes since the last sync, then started by ${who}`, { say: (name, detail) => note(`power cut: ${name}`.replace(/^(power cut: )BAD /, 'BAD $1'), detail) });
+    }
+    note(`${label}: the log cut at ${sizes.length} places in the ${high - low} bytes of ${loose.length} writes since the last sync: ${inOrder(loose.map(one => one.name))}`, '');
+    note(half ? `${label}: ${half} of the cuts left the let-go half written` : 'BAD no cut left a let-go half written, so nothing was tested', label);
+    // A cut into what was synced can't happen, and the checks must not pass it.
+    const heard = [];
+    const deep = copyOf(end, 'cut');
+    truncateSync(log(deep), low - 50);
+    await judge(deep, own, label, { say: name => heard.push(name) });
+    note(heard.some(name => name.startsWith('BAD')) ? 'control, a cut into synced bytes: caught' : 'BAD the control, a cut into synced bytes, was not caught', label);
   }
 
   if (!cutsOnly && !control) await besideAnother(builds, folded, ids[4], copyOf);

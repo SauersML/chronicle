@@ -15,7 +15,7 @@ import { canonical, difference, empty, expected, fillerFaults, hash, kinds, load
 
 const { values: options } = parseArgs({ options: {
   new: { type: 'string' }, old: { type: 'string', multiple: true, default: [] }, only: { type: 'string' },
-  seeds: { type: 'string', default: '1-5' }, ops: { type: 'string', default: '300' }, small: { type: 'string' }, heavy: { type: 'string', default: '0' }, filler: { type: 'string', default: '0' }, spread: { type: 'string', default: '0' }, out: { type: 'string' },
+  seeds: { type: 'string', default: '1-5' }, ops: { type: 'string', default: '300' }, small: { type: 'string' }, heavy: { type: 'string', default: '0' }, filler: { type: 'string', default: '0' }, spread: { type: 'string', default: '0' }, bulk: { type: 'boolean', default: false }, out: { type: 'string' },
 } });
 const NEW = realpathSync(options.new);
 const OLD = options.old.map(path => realpathSync(path));
@@ -44,6 +44,7 @@ function outcome(scenario, name, detail) {
 const HEAVY = Number(options.heavy);
 const FILLER = Number(options.filler);
 const SPREAD = Number(options.spread);
+const ASKED = options.bulk ? ['bulk'] : [];
 const ready = new Map();
 // #100 indexes the log in parts of 8,192 records, so the run starts a few records short of one.
 const PART = 8192;
@@ -80,7 +81,7 @@ function setup(seed, more = {}) {
   mkdirSync(dir);
   const made = [NEW, ...(more.shared ?? [])].map(load);
   const config = { module: NEW, seed, store: join(more.on ?? dir, `store-${count}`), acks: join(dir, 'acks'), until: OPS, create: !HEAVY, heavy: HEAVY, filler: FILLER, spread: SPREAD,
-    kinds: kinds(made[0]).filter(kind => made.every(one => kinds(one).includes(kind))), views: made.every(views), ...more };
+    kinds: kinds(made[0], ASKED).filter(kind => made.every(one => kinds(one, ASKED).includes(kind))), views: made.every(views), ...more };
   if (HEAVY) {
     const from = prepared(config.madeBy ?? config.module, seed);
     cpSync(from, config.store, { recursive: true });
