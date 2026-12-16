@@ -62,6 +62,8 @@ async function round(a, shape, rnd, n, { most = 5000, budget, failed, ask = true
   if (shape === 'results apart') for (const r of results) await add('user', [r]); else await add('user', results);
 }
 async function settle(a) { for (let i = 0, quiet = 0; i < 600 && quiet < 8; i++) { a.z.step(true); await sleep(1); quiet = a.z.waiting.length || a.s.pendingCompression ? 0 : quiet + 1; } }
+/** What a resident's wait does: summarize chunk after chunk until none is left to do. */
+async function drain(a) { for (let i = 0; i < 100 && !a.m.isReady(); i++) { a.m.tick().catch(() => {}); await settle(a); } }
 async function look(a) {
   const listing = a.m.getAllMessages(), at = new Map(listing.map((x, i) => [x.id, i])), cover = new Map();
   for (const x of a.s.summaries) if (x.level === 1) for (const id of x.sourceIds) cover.set(id, (cover.get(id) ?? 0) + 1);
@@ -130,13 +132,13 @@ if (what === 'run') {
   const L = await load(first), LIMIT = 500000, LONGEST = 180, RUNS = 40;
   for (const [name, budget] of [['100,000', undefined], ['300,000', { maxTokens: 300000, reserveForResponse: 16384 }]])
     for (const shape of SHAPES) for (const cached of ['the compiled request', 'nothing']) {
-      const refused = [], ended = []; let again = 0; turnsRefused = {}; const from = heard.length;
+      const refused = [], landed = [], ended = []; let again = 0; turnsRefused = {}; const from = heard.length;
       for (let seed = 1; seed <= RUNS; seed++) {
         const a = await open(L, `${T}/lv-${first}-${serial++}`, 'varied'), rnd = random(seed), chars = (x) => JSON.stringify(x).length / 4;
         const ask = async () => chars((await a.m.compile(budget)).messages);
         a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
-        let start = await ask(), seen = a.m.getAllMessages().length, grown = 0, fresh = 0, hit = false;
-        for (let n = 1; n <= LONGEST; n++) {
+        let start = await ask(), seen = a.m.getAllMessages().length, grown = 0, fresh = 0; const hit = new Set(), note = (list) => { if (!hit.has(list)) list.push(n); hit.add(list); }; let n;
+        for (n = 1; n <= LONGEST; n++) {
           fresh += grown + (cached === 'nothing' ? start : 0);
           await round(a, shape, rnd, n, { ask: false });
           const all = a.m.getAllMessages(); for (const x of all.slice(seen)) grown += chars(x.content); seen = all.length;
@@ -144,17 +146,20 @@ if (what === 'run') {
           again++;
           try { start = await ask(); } catch (e) {
             turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1;
-            if (!hit) refused.push(n); hit = true;
-            // The framework tries twice more, within 3 seconds. Here every summary under way comes in first, the best a wait can do.
-            await settle(a);
-            try { start = await ask(); } catch { ended.push(n); break; }
+            // A subagent gets two more tries within 3 seconds, then its run ends. `refused` assumes no summary comes in by then,
+            // `landed` that the one in flight does. `ended` is with a resident's wait: every queued chunk is summarized first.
+            note(refused); await settle(a);
+            try { start = await ask(); } catch {
+              note(landed); await drain(a);
+              try { start = await ask(); } catch { note(ended); break; }
+            }
           }
           grown = 0; fresh = 0;
         }
         a.m.close();
       }
       const by = (l) => Object.fromEntries([45, 90, LONGEST].map((r) => [`by round ${r}`, l.filter((n) => n <= r).length]));
-      out(`live ${first} | budget ${name} | ${shape} | cached: ${cached}`, { sessions: RUNS, runsRefusedOnce: by(refused), runsRefusedAfterWaitingToo: by(ended), recompilesPerRun: +(again / RUNS).toFixed(1), kinds: turnsRefused, overlapRefusals: refusals(from).length });
+      out(`live ${first} | budget ${name} | ${shape} | cached: ${cached}`, { sessions: RUNS, endIfNoSummaryComesInTime: by(refused), endIfTheOneInFlightDoes: by(landed), endWithAResidentsWait: by(ended), recompilesPerRun: +(again / RUNS).toFixed(1), kinds: turnsRefused, overlapRefusals: refusals(from).length });
     }
 } else if (what === 'sizes') {
   // About 300,000 tokens a session whatever the sizes, summaries that take a varying 1 to 5 messages.
