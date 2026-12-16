@@ -237,6 +237,7 @@ async function steps() {
   const back = await load(resolve(at));
   const builds = [['this build', own], ['the build to go back to', back]];
   const mode = 'presented, retractRows';
+  const cutsOnly = process.argv.includes('--cuts');
   const copyOf = (from, name) => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(from, copy, { recursive: true }); return copy; };
   const plainly = async (path, work) => { const cm = await ContextManager.open({ path, namespace: 'agent', strategy: new PassthroughStrategy() }); try { work(cm); } finally { cm.close(); } };
 
@@ -287,6 +288,9 @@ async function steps() {
     const usual = [];
     for (const [who, build] of builds) { usual.push(await repairsOf(copyOf(path, 'further'), build)); if (usual.at(-1)) note(`${label}: after one that never stopped, a start of ${who} writes ${usual.at(-1)}`, ''); }
 
+    const listsOf = states => JSON.stringify([...states].filter(([id]) => LISTS.test(id)).sort());
+    const ends = [listsOf(everything(copyOf(from, 'origin'))), listsOf(wholeStates)];
+
     const judge = async (copy, build, where) => {
       try {
         const after = await look(copy, gone, { host: false, build });
@@ -315,6 +319,9 @@ async function steps() {
       const stopped = copyOf(from, `stopped-${n}`);
       const here = `${label}, killed ${n === made ? `after its ${made} writes` : `before write ${n} of ${made} (${order[n]})`}`;
       if (!child(stopped, { mode, rows: gone, at: n, during, toTheEnd: true }).killed) { note('BAD the kill never came', here); continue; }
+      // Read without a start, which would repair it: the kill proves something only where the lists are neither old nor new.
+      note(ends.includes(listsOf(everything(copyOf(stopped, 'as-left')))) ? 'kills that left the lists old or new' : 'kills that left a let-go half written', here);
+      if (cutsOnly) continue;
       for (const [who, build] of builds) {
         await judge(copyOf(stopped, 'next'), build, `${here}, then started by ${who}`);
         const repair = child(copyOf(stopped, 'counted'), { build, mode, rows: [], at: -1, during: 'repair' });
@@ -334,24 +341,26 @@ async function steps() {
       }
     }
 
-    // A power loss can end the log inside any of these writes. No sync falls between them, so every cut is possible.
-    const [first, last] = [join(base, 'stopped-0'), join(base, `stopped-${made}`)];
+    // A power loss can end the log inside any of these writes. The first ones register states, which saves the store's
+    // other files, so the cuts begin where those files are what they are at the end.
+    const at = n => join(base, `stopped-${n}`);
     const log = path => join(path, 'records.log');
-    const synced = path => existsSync(join(path, 'state.bin')) ? mark(readFileSync(join(path, 'state.bin'), 'base64')) : 'none';
-    if (synced(first) !== synced(last)) note(`${label}: the store was saved between its writes, so no cuts`, '');
-    else {
-      const [low, high] = [statSync(log(first)).size, statSync(log(last)).size];
-      for (let i = 0; i <= 40; i++) for (const [who, build] of builds) {
-        const cut = copyOf(last, 'cut');
-        const size = Math.floor(low + (high - low) * i / 40);
-        truncateSync(log(cut), size);
-        await judge(cut, build, `${label}, the log cut at ${size - low} of the ${high - low} bytes it wrote, then started by ${who}`);
-      }
-      note(`${label}: the log cut at 41 places in ${high - low} bytes`, '');
+    const synced = n => mark(['state.bin', 'state-indexes.bin', 'branches.bin'].map(name => existsSync(join(at(n), name)) ? readFileSync(join(at(n), name), 'base64') : null));
+    let begin = 0;
+    while (synced(begin) !== synced(made)) begin++;
+    const [low, high] = [statSync(log(at(begin))).size, statSync(log(at(made))).size];
+    const cuts = cutsOnly ? 200 : 40;
+    if (high <= low) note('BAD nothing to cut', `${label}: from write ${begin} of ${made}`);
+    else for (let i = 0; i <= cuts; i++) for (const [who, build] of builds) {
+      const cut = copyOf(at(made), 'cut');
+      const size = Math.floor(low + (high - low) * i / cuts);
+      truncateSync(log(cut), size);
+      await judge(cut, build, `${label}, the log cut at ${size - low} of the ${high - low} bytes it wrote, then started by ${who}`);
     }
+    note(`${label}: the log cut at ${cuts + 1} places in the ${high - low} bytes from write ${begin} (${order[begin]}) on`, '');
   }
 
-  await besideAnother(builds, folded, ids[4], copyOf);
+  if (!cutsOnly) await besideAnother(builds, folded, ids[4], copyOf);
 }
 
 /** Two writers: the first one's merges after the second moved the list, killed before each write, by both builds. */
@@ -368,6 +377,7 @@ async function besideAnother(builds, folded, row, copyOf) {
   const known = new Map([...stored(folded), ...end[0]].map(one => [one.id, one.holds]));
   for (let n = 0; n < Math.min(ends[0].made, ends[1].made); n++) {
     const [mine, theirs] = [run(n, 0), run(n, 1)];
+    if (!mine.killed || !theirs.killed) note('BAD the kill never came', `two writers ${n}`);
     const where = `two writers, killed before write ${n} of ${ends[0].made} (${ends[0].order[n]})`;
     const now = stored(mine.path);
     const wrong = now.find(one => known.get(one.id) !== one.holds);
