@@ -15,7 +15,7 @@ for b in "${@:2}"; do
   esac
   git worktree add -q --detach "../b/$b" "$at"
   cd "../b/$b"
-  if [ "$b" = inst ]; then git diff d3cc4c357~1 d3cc4c357 -- src | git apply --3way; fi
+  if [ "$b" = inst ]; then git apply --3way "$GITHUB_WORKSPACE/probe/installed.patch"; fi
   npm ci --no-audit --no-fund > /dev/null 2>&1
   test -f dist/src/index.js
   echo "RESULT build $b $(git rev-parse --short HEAD)"

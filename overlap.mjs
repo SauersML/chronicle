@@ -27,9 +27,12 @@ async function open(L, path, lag) {
   return { m, s, z };
 }
 const words = (tag, tokens) => `<${tag}> ` + 'lorem ip '.repeat(Math.ceil(tokens * 4 / 9));
+let turnsRefused = {};
 /** One round as a subagent makes it. Shapes: how a round's results are stored, and whether a message comes in between. */
 async function round(a, shape, rnd, n) {
   const add = async (who, content) => { a.m.addMessage(who, content); await sleep(1); a.z.step(); await sleep(1); };
+  // The request this round answers. A subagent sets no budget, so it gets the default: 100,000 tokens, 4,000 kept for the answer.
+  try { await a.m.compile(); } catch (e) { turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1; }
   const count = shape === 'one call' ? 1 : 1 + Math.floor(rnd() * 3);
   const calls = Array.from({ length: count }, (_, i) => ({ type: 'tool_use', id: `t${n}_${i}`, name: TOOLS[rnd() < 0.85 ? Math.floor(rnd() * 2) : 2 + Math.floor(rnd() * 2)].name, input: { q: `<c${n}_${i}>` } }));
   await add('scout', [{ type: 'text', text: words(`a${n}`, 50 + rnd() * 600) }, ...calls]);
@@ -55,17 +58,21 @@ async function look(a) {
 const refusals = (from) => heard.slice(from).filter((l) => l.includes('OVERLAP GUARD')).map((l) => l.match(/(\d+\/\d+) of its/)?.[1] ?? '?');
 
 async function sessions(label, shape, lag, run) {
-  const sum = {}, ratios = {}; let withRefusals = 0, left = 0, lines = 0; const failed = [];
+  const sum = {}, ratios = {}, firsts = {}; let withRefusals = 0, left = 0, lines = 0, evicting = 0, evictingUnrefused = 0; const failed = []; turnsRefused = {};
   for (let seed = 1; seed <= SEEDS; seed++) {
     const from = heard.length;
     try {
       const seen = await run(seed), said = refusals(from);
+      const evicted = heard.slice(from).some((l) => l.includes('recent-window eviction dropped'));
+      if (evicted) { evicting++; if (!said.length) evictingUnrefused++; }
+      if (said.length) firsts[said[0]] = (firsts[said[0]] ?? 0) + 1;
       lines += said.length; if (said.length) withRefusals++; if (seen.refusedChunks) left++;
       for (const r of said) ratios[r] = (ratios[r] ?? 0) + 1;
       for (const [k, v] of Object.entries(seen)) sum[k] = (sum[k] ?? 0) + v;
     } catch (e) { failed.push(`${seed}: ${e.message.slice(0, 160)}`); }
   }
-  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: SEEDS, withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, ratios: Object.entries(ratios).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([r, n]) => `${r} x${n}`).join(', '), ...(failed.length ? { failed } : {}) });
+  const top = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([r, n]) => `${r} x${n}`).join(', ');
+  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: SEEDS, withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), ...(failed.length ? { failed } : {}) });
 }
 let serial = 0;
 const SHAPES = ['one call', 'results together', 'results apart', 'a message in between'];
