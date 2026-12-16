@@ -1,9 +1,10 @@
 // Subagent-shaped sessions under the knowledge strategy: does the overlap guard refuse chunks, and what stays unsummarized?
 //   overlap.mjs run <build>            whole sessions with one build
+//   overlap.mjs sizes <build>          failed turns by tool-result size, results per round and budget
 //   overlap.mjs carry <from> <to>      half a session with one build, stopped as it stands, the rest with the other
 import { load, heard, out } from './lib.mjs';
 const [what, first, second] = process.argv.slice(2);
-const SEEDS = 20, LAGS = [2, 'varied'], ROUNDS = 90, T = process.env.RUNNER_TEMP;
+const seedsFor = (lag) => lag === 2 || lag === 'varied' ? 20 : 12, LAGS = [0, 1, 2, 3, 'varied'], ROUNDS = 90, T = process.env.RUNNER_TEMP;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // The host's settings for a subagent.
 const settings = { headWindowTokens: 2000, recentWindowTokens: 80000, compressionModel: 'stub', autoTickOnNewMessage: true, maxMessageTokens: 10000, summaryParticipant: 'scout' };
@@ -28,16 +29,27 @@ async function open(L, path, lag) {
 }
 const words = (tag, tokens) => `<${tag}> ` + 'lorem ip '.repeat(Math.ceil(tokens * 4 / 9));
 let turnsRefused = {};
+/** What fills a request that was refused, in tokens: the head, the recent window, live summaries, chunks still waiting, and messages in no chunk before the window. */
+function filling(a) {
+  const store = a.m.createStrategyContext().messageStore, all = store.getAll(), start = a.s.getUnheldRecentWindowStart(store), size = (x) => store.estimateTokens(x);
+  const covered = new Set(a.s.summaries.flatMap((x) => x.level === 1 ? x.sourceIds : [])), waiting = new Set(a.s.chunks.flatMap((c) => c.compressed ? [] : c.messages.map((x) => x.id)));
+  const middle = new Set(a.s.getCompressibleMessages(store).map((x) => x.id)), t = { head: 0, recent: 0, summaries: 0, waitingChunks: 0, openRun: 0, openRunMessages: 0 };
+  all.forEach((x, i) => { if (i >= start) t.recent += size(x); else if (!middle.has(x.id)) t.head += size(x); else if (covered.has(x.id)) return; else if (waiting.has(x.id)) t.waitingChunks += size(x); else { t.openRun += size(x); t.openRunMessages++; } });
+  for (const x of a.s.summaries) if (!x.mergedInto) t.summaries += x.tokens;
+  return t;
+}
+let fillings = [];
+const averages = () => fillings.length ? { failedTurns: fillings.length, ...Object.fromEntries(Object.keys(fillings[0]).map((k) => [k, `${Math.round(fillings.reduce((n, f) => n + f[k], 0) / fillings.length)} (at most ${Math.max(...fillings.map((f) => f[k]))})`])) } : undefined;
 /** One round as a subagent makes it. Shapes: how a round's results are stored, and whether a message comes in between. */
-async function round(a, shape, rnd, n) {
+async function round(a, shape, rnd, n, { most = 5000, budget, failed } = {}) {
   const add = async (who, content) => { a.m.addMessage(who, content); await sleep(1); a.z.step(); await sleep(1); };
   // The request this round answers. A subagent sets no budget, so it gets the default: 100,000 tokens, 4,000 kept for the answer.
-  try { await a.m.compile(); } catch (e) { turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1; }
+  try { await a.m.compile(budget); } catch (e) { turnsRefused[e.name] = (turnsRefused[e.name] ?? 0) + 1; try { fillings.push(filling(a)); } catch (x) { out('no breakdown', x.message.slice(0, 120)); } failed?.(e); }
   const count = shape === 'one call' ? 1 : 1 + Math.floor(rnd() * 3);
   const calls = Array.from({ length: count }, (_, i) => ({ type: 'tool_use', id: `t${n}_${i}`, name: TOOLS[rnd() < 0.85 ? Math.floor(rnd() * 2) : 2 + Math.floor(rnd() * 2)].name, input: { q: `<c${n}_${i}>` } }));
   await add('scout', [{ type: 'text', text: words(`a${n}`, 50 + rnd() * 600) }, ...calls]);
   if (shape === 'a message in between' && rnd() < 0.2) await add('user', [{ type: 'text', text: words(`u${n}`, 40) }]);
-  const results = calls.map((c, i) => ({ type: 'tool_result', toolUseId: c.id, content: words(`r${n}_${i}`, 200 + rnd() * 5000) }));
+  const results = calls.map((c, i) => ({ type: 'tool_result', toolUseId: c.id, content: words(`r${n}_${i}`, 200 + rnd() * most) }));
   if (shape === 'results apart') for (const r of results) await add('user', [r]); else await add('user', results);
 }
 async function settle(a) { for (let i = 0, quiet = 0; i < 600 && quiet < 8; i++) { a.z.step(true); await sleep(1); quiet = a.z.waiting.length || a.s.pendingCompression ? 0 : quiet + 1; } }
@@ -47,7 +59,15 @@ async function look(a) {
   const range = a.s.getCompressibleMessages(a.m.createStrategyContext().messageStore), last = range.reduce((n, x) => cover.has(x.id) ? Math.max(n, at.get(x.id)) : n, -1);
   const stuck = a.s.chunks.filter((c) => !c.compressed && c.messages.some((x) => cover.has(x.id)));
   const sent = JSON.stringify((await a.m.compile({ maxTokens: 900000, reserveForResponse: 0 })).messages), tagOf = (x) => x.content.map((b) => (b.type === 'tool_result' ? b.content : b.text ?? '').match(/^<\w+>/)?.[0]).filter(Boolean);
+  const kind = (x) => x.content.map((b) => ({ tool_use: 'call', tool_result: 'result' })[b.type] ?? 'text').join('+');
+  const start = a.s.getUnheldRecentWindowStart(a.m.createStrategyContext().messageStore), inAChunk = new Set(a.s.chunks.flatMap((c) => c.messages.map((x) => x.id)));
+  // A missing result's call: under a summary, in the request, or neither.
+  const callOf = (x) => { const id = x.content.find((b) => b.type === 'tool_result')?.toolUseId, at = id === undefined ? undefined : listing.find((y) => y.content.some((b) => b.type === 'tool_use' && b.id === id));
+    return at === undefined ? '' : `, its call ${cover.has(at.id) ? 'under a summary' : tagOf(at).every((t) => sent.includes(t)) ? 'sent raw' : 'missing too'}`; };
+  const missing = listing.flatMap((x, i) => !cover.has(x.id) && tagOf(x).some((t) => !sent.includes(t))
+    ? [`${kind(x)} after ${kind(listing[i - 1])}, ${i - start} from the recent window's start, ${inAChunk.has(x.id) ? 'in' : 'in no'} chunk${callOf(x)}`] : []);
   return {
+    missing,
     refusedChunks: stuck.length, neverSummarized: stuck.reduce((n, c) => n + c.messages.filter((x) => !cover.has(x.id)).length, 0),
     holes: range.filter((x) => !cover.has(x.id) && at.get(x.id) < last).length, summarizedTwice: [...cover.values()].filter((n) => n > 1).length,
     neitherSentNorSummarized: listing.filter((x) => !cover.has(x.id) && tagOf(x).some((t) => !sent.includes(t))).length,
@@ -58,8 +78,8 @@ async function look(a) {
 const refusals = (from) => heard.slice(from).filter((l) => l.includes('OVERLAP GUARD')).map((l) => l.match(/(\d+\/\d+) of its/)?.[1] ?? '?');
 
 async function sessions(label, shape, lag, run) {
-  const sum = {}, ratios = {}, firsts = {}; let withRefusals = 0, left = 0, lines = 0, evicting = 0, evictingUnrefused = 0; const failed = []; turnsRefused = {};
-  for (let seed = 1; seed <= SEEDS; seed++) {
+  const sum = {}, ratios = {}, firsts = {}, missed = {}; let withRefusals = 0, left = 0, lines = 0, evicting = 0, evictingUnrefused = 0; const failed = []; turnsRefused = {}; fillings = [];
+  for (let seed = 1; seed <= seedsFor(lag); seed++) {
     const from = heard.length;
     try {
       let seen = {}, thrown; try { seen = await run(seed); } catch (e) { thrown = e; }
@@ -69,12 +89,13 @@ async function sessions(label, shape, lag, run) {
       if (said.length) firsts[said[0]] = (firsts[said[0]] ?? 0) + 1;
       lines += said.length; if (said.length) withRefusals++; if (seen.refusedChunks) left++;
       for (const r of said) ratios[r] = (ratios[r] ?? 0) + 1;
+      for (const m of seen.missing ?? []) missed[m] = (missed[m] ?? 0) + 1; delete seen.missing;
       for (const [k, v] of Object.entries(seen)) sum[k] = (sum[k] ?? 0) + v;
       if (thrown) throw thrown;
     } catch (e) { failed.push(`${seed} at line ${e.stack?.match(/overlap\.mjs:(\d+)/)?.[1]}: ${e.message.slice(0, 60)}`); }
   }
   const top = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([r, n]) => `${r} x${n}`).join(', ');
-  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: SEEDS, withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), ...(failed.length ? { failed } : {}) });
+  out(`${label} | ${shape} | summary takes ${lag} messages`, { sessions: seedsFor(lag), withRefusals, refusals: lines, stillRefusedAtTheEnd: left, ...sum, firstRefusal: top(firsts), allRefusals: top(ratios), sessionsEvicting: evicting, ofThoseWithoutARefusal: evictingUnrefused, turnsRefused: top(turnsRefused), missing: top(missed), whenATurnFails: averages(), ...(failed.length ? { failed } : {}) });
 }
 let serial = 0;
 const SHAPES = ['one call', 'results together', 'results apart', 'a message in between'];
@@ -86,6 +107,23 @@ if (what === 'run') {
     for (let n = 0; n < ROUNDS; n++) await round(a, shape, rnd, n);
     await settle(a); const seen = await look(a); a.m.close(); return seen;
   });
+} else if (what === 'sizes') {
+  // About 300,000 tokens a session whatever the sizes, summaries that take a varying 1 to 5 messages.
+  const L = await load(first);
+  for (const [name, budget] of [['100,000', undefined], ['150,000', { maxTokens: 150000, reserveForResponse: 4000 }]])
+    for (const shape of ['one call', 'results together']) for (const most of [1000, 2500, 5000, 9000]) {
+      const rounds = Math.ceil(300000 / (400 + (shape === 'one call' ? 1 : 2) * (200 + most / 2)));
+      let turns = 0, bad = 0, sessionsHit = 0, example; turnsRefused = {}; fillings = []; const from = heard.length, earliest = [];
+      for (let seed = 1; seed <= 8; seed++) {
+        const a = await open(L, `${T}/sz-${first}-${serial++}`, 'varied'), rnd = random(seed); let hit = 0, n = 0;
+        a.m.addMessage('user', [{ type: 'text', text: words('task', 1500) }]);
+        const failed = (e) => { if (!hit++) earliest.push(n); bad++; example ??= e.message.slice(0, 420); };
+        for (; n < rounds; n++) { turns++; await round(a, shape, rnd, n, { most, budget, failed }); }
+        if (hit) sessionsHit++;
+        a.m.close();
+      }
+      out(`sizes ${first} | budget ${name} | ${shape} | results up to ${200 + most} tokens`, { sessions: 8, sessionsHit, turns, failedTurns: bad, kinds: turnsRefused, firstFailedRound: Math.min(...earliest), ofRounds: rounds, overlapRefusals: refusals(from).length, whenATurnFails: averages(), example });
+    }
 } else {
   const [A, B] = [await load(first), await load(second)];
   for (const shape of SHAPES) for (const lag of LAGS) await sessions(`overlap ${first} then ${second}`, shape, lag, async (seed) => {
