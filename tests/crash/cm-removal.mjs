@@ -32,14 +32,16 @@ const MODES = {
 /** From here on, every call that changes the store counts, and the one numbered `at` never happens: the process dies first. */
 function dieBefore(at, countFile) {
   let made = 0;
+  const order = [];
   for (const name of Object.getOwnPropertyNames(JsStore.prototype).filter(one => /^(set|append|edit|redact|tree(Set|Remove|Batch)|register|updateState|create(Branch|Empty)|switch|delete|compact|storeBlob)/.test(one) && one !== 'setAutoSnapshot')) {
     const real = JsStore.prototype[name];
     JsStore.prototype[name] = function (...args) {
       if (made++ === at) process.kill(process.pid, 'SIGKILL');
+      order.push(`${name} ${typeof args[0] === 'string' ? args[0].replace(/^agent\//, '') : ''}`.trim());
       return real.apply(this, args);
     };
   }
-  process.on('exit', () => writeFileSync(countFile, String(made)));
+  process.on('exit', () => writeFileSync(countFile, JSON.stringify({ made, order })));
 }
 
 const HOST = process.argv.includes('--host');
@@ -65,7 +67,7 @@ function child(path, options) {
   rmSync(count, { force: true });
   const { signal, status, stderr } = spawnSync(process.execPath, [fileURLToPath(import.meta.url), root, '--child', JSON.stringify({ path, count, ...options })], { encoding: 'utf8', timeout: 60_000 });
   if (signal !== 'SIGKILL' && status !== 0) throw new Error(`the child failed (${signal ?? status}): ${stderr.slice(-400)}`);
-  return { killed: signal === 'SIGKILL', made: existsSync(count) ? Number(readFileSync(count, 'utf8')) : null };
+  return { killed: signal === 'SIGKILL', ...(existsSync(count) ? JSON.parse(readFileSync(count, 'utf8')) : { made: null, order: [] }) };
 }
 
 const memories = cm => ({
@@ -122,6 +124,14 @@ function stored(path) {
   const store = JsStore.open({ path: copy });
   try { return (store.getStateJson('agent/autobio:summaries') ?? []).map(one => ({ id: one.id, holds: mark([one.level, one.sourceIds, one.content]), parent: one.parentId ?? one.mergedInto ?? null })); } finally { store.close(); }
 }
+
+/** Every state of a store, each as a fingerprint of its whole value. */
+function everything(path) {
+  const store = JsStore.open({ path });
+  try { return new Map(store.listStates().map(({ id }) => [id, mark(store.getStateJson(id) ?? null)])); } finally { store.close(); }
+}
+/** The writes in the order they were made, with repeats counted. */
+const inOrder = order => order.reduce((all, one) => { const last = all.at(-1); if (last?.[0] === one) last[1]++; else all.push([one, 1]); return all; }, []).map(([one, n]) => (n > 1 ? `${one} x${n}` : one)).join(', ');
 
 /** How many summaries a merged one is made of without naming it as their parent. */
 const unmarked = ({ summaries }) => { const parent = new Map(summaries.map(([id, , , up]) => [id, up])); return summaries.filter(([, level]) => level > 1).flatMap(([id, , from]) => from.filter(one => parent.get(one) !== id)).length; };
@@ -227,12 +237,13 @@ else for (const [mode, { presented, lets = false, single = false, count = 60 }] 
     const label = `${mode}, ${how}`;
     const fresh = name => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(folded, copy, { recursive: true }); return copy; };
     const path = fresh('whole');
-    const { made } = child(path, { mode, rows, at: -1, during: 'removal' });
+    const { made, order } = child(path, { mode, rows, at: -1, during: 'removal' });
     const before = await look(fresh('before'), rows, { lets });
     const whole = await look(path, rows, { lets });
     if (whole.removed !== rows.length) throw new Error(`premise: ${label} removes its rows`);
     if (whole.faults.length) note('BAD an uninterrupted removal leaves faults', `${label}: ${whole.faults.slice(0, 3)}`);
-    note(`${label}: ${made} store writes`, '');
+    note(`${label}: ${made} store writes: ${inOrder(order)}`, '');
+    const wholeStates = everything(path);
     for (let at = 0; at < made; at++) for (const again of [null, 0, 1, 3]) {
       const copy = fresh('stopped');
       if (!child(copy, { mode, rows, at, during: 'removal' }).killed) { note('BAD the kill never came', `${label} ${at}`); continue; }
@@ -242,7 +253,14 @@ else for (const [mode, { presented, lets = false, single = false, count = 60 }] 
       let after;
       try { after = await look(copy, rows, { lets }); } catch (error) { note('BAD the store does not open', `${where}: ${error.message.slice(0, 300)}`); continue; }
       if (after.faults.length) note('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
-      else if (same(after.memories, whole.memories) && after.removed === rows.length) note('ok, as if never stopped', '');
+      else if (same(after.memories, whole.memories) && after.removed === rows.length) {
+        note('ok, as if never stopped', '');
+        const states = everything(copy);
+        const differ = [...new Set([...wholeStates.keys(), ...states.keys()])].filter(id => states.get(id) !== wholeStates.get(id));
+        const lists = differ.filter(id => /autobio:(summaries|chunks|mergeQueue)/.test(id));
+        if (lists.length) note('BAD a list differs from the store that never stopped', `${where}: ${lists}`);
+        else note(differ.length ? `other states differ from the store that never stopped: ${differ.join(' ')}` : 'ok, every state is the same as in the store that never stopped', where);
+      }
       else if (same(after.memories, before.memories) && after.removed === 0) note('ok, as before the removal', '');
       else if (single && after.removed > 0 && after.removed < rows.length) note('ok, some of the separate removals were made', '');
       else note('BAD other memories than either', `${where}: ${after.removed} of ${rows.length} rows removed, ${after.memories.summaries.length} summaries (whole ${whole.memories.summaries.length}, before ${before.memories.summaries.length}), ${after.memories.chunks.length} chunks (whole ${whole.memories.chunks.length}, before ${before.memories.chunks.length})`);

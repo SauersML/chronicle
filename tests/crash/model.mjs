@@ -35,9 +35,9 @@ const FIRST_SLOTS = Object.keys(SLOTS).length;
 const INDEXED = { slot: 'log', field: '/k' };
 
 /** A large store starts with `filler` records and a list of `heavy` items, which the writer makes before its first operation. */
-export const empty = ({ heavy, filler, base = filler + 1, burst }) => {
+export const empty = ({ heavy, filler, base = filler + 1, burst, spread }) => {
   const start = heavy ? { head: base, states: { heavy } } : { head: 0, states: {} };
-  return { current: 'main', strategies: heavy ? { heavy: 'append_log', ...(burst && { busy: 'append_log' }) } : {}, blobs: [], branches: { main: { ...start, records: [], history: [start] } } };
+  return { current: 'main', strategies: heavy ? { heavy: 'append_log', ...(burst && { busy: 'append_log' }), ...(spread && { spread: 'append_log' }) } : {}, blobs: [], branches: { main: { ...start, records: [], history: [start] } } };
 };
 
 const text = (r, i) => {
@@ -163,8 +163,15 @@ export function expected(m, masked) {
 }
 
 /** What is wrong with the filler records, reading a sample of them by ID, by type and by sequence. */
-export function fillerFaults(store, { heavy, filler }) {
+export function fillerFaults(store, { heavy, filler, spread }) {
   if (!heavy) return null;
+  if (spread) {
+    // Its items lie far apart in the log, so a build that reads list items from there must go to each place.
+    const items = ('view' in store ? store.view('main') : store).getStateJson('spread') ?? [];
+    if (items.length !== spread) return `the spread list holds ${items.length} of ${spread} items`;
+    const wrong = items.findIndex((one, n) => canonical(one) !== canonical(apart(n)));
+    if (wrong !== -1) return `item ${wrong} of the spread list reads as another`;
+  }
   const ids = store.getRecordIdsByType('filler');
   if (ids.length !== filler) return `${ids.length} of ${filler} filler records are listed`;
   const some = [0, filler - 1, ...Array.from({ length: 60 }, (_, i) => (i * 7919) % filler)];
@@ -173,6 +180,7 @@ export function fillerFaults(store, { heavy, filler }) {
   return wrong === undefined ? null : `filler record ${wrong} reads as another or as nothing`;
 }
 
+export const apart = n => ({ s: n, t: `${n}/`.padEnd(200, 's') });
 export const wide = n => `${n}/`.padEnd(180, String(n));
 export const rebuilt = new Set();
 

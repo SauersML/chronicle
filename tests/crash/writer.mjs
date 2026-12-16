@@ -2,7 +2,7 @@
 // It picks up where the acknowledgement file stops, so a killed run goes on after a reopen.
 import { closeSync, openSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { apply, canonical, choose, difference, expected, load, observed, run, wide } from './model.mjs';
+import { apply, canonical, choose, difference, expected, load, observed, run, wide, apart } from './model.mjs';
 import { replay } from './acks.mjs';
 
 const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
@@ -44,6 +44,11 @@ if (config.large && config.create) {
   for (let f = config.filler - config.tail; f < config.filler; f++) store.appendJson('filler', { f });
   store.sync();
 } else if (config.create && config.heavy) {
+  if (config.spread) {
+    store.registerState({ id: 'spread', strategy: 'append_log', deltaSnapshotEvery: 1_000_000, fullSnapshotEvery: 1000 });
+    const between = 'x'.repeat(17_000);
+    for (let n = 0; n < config.spread; n++) { store.appendToStateJson('spread', apart(n)); store.appendJson('between', { between }); }
+  }
   for (let f = 0; f < config.filler - config.tail; f++) store.appendJson('filler', { f });
   store.registerState({ id: 'heavy', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
   store.setStateJson('heavy', Array.from({ length: config.heavy }, (_, n) => ({ n: -1, at: n * 7919 % config.heavy })));
@@ -52,6 +57,7 @@ if (config.large && config.create) {
 }
 const saved = (name = 'state.bin') => { try { const { ino, mtimeMs } = statSync(join(config.store, name)); return `${ino}/${mtimeMs}`; } catch { return null; } };
 const size = name => { try { return statSync(join(config.store, name)).size; } catch { return null; } };
+if (config.stage) say({ made: store.currentSequence() });
 say({ opened: true, idx: size('records.idx') });
 for (; next < config.until; next++) {
   if (config.full?.from === next) fill();

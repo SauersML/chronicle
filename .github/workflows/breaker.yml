@@ -7,51 +7,25 @@ permissions:
   actions: read
 jobs:
   break:
-    name: ${{ matrix.target.name }} ${{ matrix.target.only }} ${{ matrix.target.seeds }}${{ matrix.target.heavy && ' heavy' || '' }}
+    name: ${{ matrix.target.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        target: [{"name": "context-manager #532 with #531 removals", "cm": "4df88257ebf11dd88a7f631ca827553223658ce3", "host": true, "args": ""}, {"name": "context-manager #532 with #531 merges", "cm": "4df88257ebf11dd88a7f631ca827553223658ce3", "host": true, "args": "--merges"}, {"name": "context-manager main removals", "cm": "main", "host": true, "args": ""}, {"name": "context-manager main merges", "cm": "main", "host": true, "args": "--merges"}]
+        target: [{"name": "0.25.1 port of #531 and #532, removals", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "host": true, "args": "", "chronicle": "0.6.0"}, {"name": "0.25.1 port of #531 and #532, removals, bun", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "host": true, "args": "", "chronicle": "0.6.0", "bun": "1.4.4"}, {"name": "0.25.1 port of #531 and #532, merges", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "host": true, "args": "--merges", "chronicle": "0.6.0"}, {"name": "0.25.1 port of #531 and #532, removals, 0.6 build", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "host": true, "args": "", "chronicle": "0.6.0", "run": 49674578954}, {"name": "stock 0.25.1, removals", "repo": "anima-research/context-manager", "cm": "v0.25.1", "host": true, "args": "", "chronicle": "0.6.0"}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { path: harness, persist-credentials: false }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '24' }
-      - name: Published versions
-        if: matrix.target.only
-        run: |
-          for v in 0.4.0 0.5.1 0.6.0 0.7.1 0.8.1; do
-            mkdir -p "$RUNNER_TEMP/npm/$v" && cd "$RUNNER_TEMP/npm/$v" && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund "@animalabs/chronicle@$v" >/dev/null
-          done
-      - uses: actions/download-artifact@v4
-        if: matrix.target.ref
-        with: { name: 'chronicle-${{ matrix.target.ref }}', path: target }
       - uses: actions/download-artifact@v4
         if: matrix.target.run
-        with: { name: 'bindings-x86_64-unknown-linux-gnu', path: bindings, run-id: '${{ matrix.target.run }}', github-token: '${{ github.token }}' }
-      - name: The published package with the binary of that run
-        if: matrix.target.run
-        run: |
-          cp -R "$RUNNER_TEMP/npm/${{ matrix.target.npm }}" "$RUNNER_TEMP/npm/with-binary"
-          cp bindings/*.node "$RUNNER_TEMP/npm/with-binary/node_modules/@animalabs/chronicle/"
-          find "$RUNNER_TEMP/npm/with-binary" "$RUNNER_TEMP/npm/${{ matrix.target.npm }}" -name '*.node' -exec shasum -a 256 {} +
-      - name: Break it
-        if: matrix.target.only
-        run: |
-          which strace || sudo apt-get install -y strace
-          strace --version | head -1
-          sudo mkdir -p /mnt/small && sudo mount -t tmpfs -o size=48m,uid=$(id -u) tmpfs /mnt/small
-          at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
-          new=${{ matrix.target.ref && 'target' || '' }}
-          (while sleep 5; do free -m | awk 'NR==2{printf "memory used %s MB; ", $3}'; ps -eo rss,etimes,args --sort=-rss | awk 'NR==2' | cut -c1-120; done) &
-          sudo systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=continue --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" \
-            node harness/tests/crash/run.mjs --new "${new:-$(at ${{ matrix.target.run && 'with-binary' || matrix.target.npm }})}" --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" \
-            --only ${{ matrix.target.only }} --seeds ${{ matrix.target.seeds }} --ops ${{ matrix.target.ops }} --small /mnt/small --heavy ${{ matrix.target.heavy || 0 }} --filler ${{ matrix.target.filler || 0 }}
+        with: { name: bindings-x86_64-unknown-linux-gnu, path: bindings, run-id: '${{ matrix.target.run }}', github-token: '${{ github.token }}' }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: matrix.target.cm
-        with: { repository: anima-research/context-manager, ref: '${{ matrix.target.cm }}', path: cm, persist-credentials: false }
+        with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.cm }}', path: cm, persist-credentials: false }
       - name: Break context-manager
         if: matrix.target.cm
-        run: cd cm && git log -1 --format='%H %s' && npm ci && npm run build && cd .. && node harness/tests/crash/cm-removal.mjs cm ${{ matrix.target.host && '--host' || '' }} ${{ matrix.target.args }}
+        run: |
+          cd cm && git log -1 --format='%H %s' && npm ci && npm install --no-save --no-audit --no-fund @animalabs/chronicle@${{ matrix.target.chronicle }} && ([ ! -d ../bindings ] || cp ../bindings/*.node node_modules/@animalabs/chronicle/) && npm run build && node -p "require('@animalabs/chronicle/package.json').version" && find node_modules -name 'chronicle.linux-x64-gnu.node' -exec shasum -a 256 {} + && cd .. && ([ -z '${{ matrix.target.bun }}' ] || npm install -g --no-audit --no-fund bun@${{ matrix.target.bun }}) && ${{ matrix.target.bun && 'bun' || 'node' }} harness/tests/crash/cm-removal.mjs cm --host ${{ matrix.target.args }}

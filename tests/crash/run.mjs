@@ -15,7 +15,7 @@ import { canonical, difference, empty, expected, fillerFaults, hash, kinds, load
 
 const { values: options } = parseArgs({ options: {
   new: { type: 'string' }, old: { type: 'string', multiple: true, default: [] }, only: { type: 'string' },
-  seeds: { type: 'string', default: '1-5' }, ops: { type: 'string', default: '300' }, small: { type: 'string' }, heavy: { type: 'string', default: '0' }, filler: { type: 'string', default: '0' }, out: { type: 'string' },
+  seeds: { type: 'string', default: '1-5' }, ops: { type: 'string', default: '300' }, small: { type: 'string' }, heavy: { type: 'string', default: '0' }, filler: { type: 'string', default: '0' }, spread: { type: 'string', default: '0' }, out: { type: 'string' },
 } });
 const NEW = realpathSync(options.new);
 const OLD = options.old.map(path => realpathSync(path));
@@ -43,6 +43,7 @@ function outcome(scenario, name, detail) {
 // A large store that `module` made and closed, copied for each test.
 const HEAVY = Number(options.heavy);
 const FILLER = Number(options.filler);
+const SPREAD = Number(options.spread);
 const ready = new Map();
 // #100 indexes the log in parts of 8,192 records, so the run starts a few records short of one.
 const PART = 8192;
@@ -53,7 +54,7 @@ function prepared(module, seed) {
     const dir = join(base, `prepared-${ready.size}`);
     mkdirSync(dir);
     ready.set(key, join(dir, 'store'));
-    const config = { module, seed: 0, store: join(dir, 'store'), acks: join(dir, 'acks'), until: 0, heavy: HEAVY, filler: FILLER, tail: PART - short, kinds: ['sync'], views: false };
+    const config = { module, seed: 0, store: join(dir, 'store'), acks: join(dir, 'acks'), until: 0, heavy: HEAVY, filler: FILLER, spread: SPREAD, tail: PART - short, kinds: ['sync'], views: false };
     for (const stage of ['first', 'tail']) {
       write(dir, { ...config, stage, create: stage === 'first' });
       console.log(`prepared by ${label(module)}, ${stage}: ${readdirSync(config.store).map(name => `${name} ${statSync(join(config.store, name)).size}`).join(', ')}`);
@@ -78,9 +79,13 @@ function setup(seed, more = {}) {
   const dir = join(base, `${++count}`);
   mkdirSync(dir);
   const made = [NEW, ...(more.shared ?? [])].map(load);
-  const config = { module: NEW, seed, store: join(more.on ?? dir, `store-${count}`), acks: join(dir, 'acks'), until: OPS, create: !HEAVY, heavy: HEAVY, filler: FILLER,
+  const config = { module: NEW, seed, store: join(more.on ?? dir, `store-${count}`), acks: join(dir, 'acks'), until: OPS, create: !HEAVY, heavy: HEAVY, filler: FILLER, spread: SPREAD,
     kinds: kinds(made[0]).filter(kind => made.every(one => kinds(one).includes(kind))), views: made.every(views), ...more };
-  if (HEAVY) cpSync(prepared(config.madeBy ?? config.module, seed), config.store, { recursive: true });
+  if (HEAVY) {
+    const from = prepared(config.madeBy ?? config.module, seed);
+    cpSync(from, config.store, { recursive: true });
+    config.base = lines({ acks: join(from, '..', 'acks') }).findLast(line => line.made).made;
+  }
   return { dir, config, done: () => { rmSync(config.store, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); } };
 }
 
