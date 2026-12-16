@@ -26,6 +26,22 @@ fn apply_tree_ops(tree: &mut TreeState, ops: Vec<TreeOp>) {
     }
 }
 
+/// One JSON value, decoded and serialized again: the bytes this crate writes for it.
+fn reserialized(item: &[u8]) -> Result<Box<[u8]>> {
+    let value: serde_json::Value =
+        serde_json::from_slice(item).map_err(|e| StoreError::Deserialization(e.to_string()))?;
+    serde_json::to_vec(&value)
+        .map(Vec::into_boxed_slice)
+        .map_err(|e| StoreError::Serialization(e.to_string()))
+}
+
+/// The items of a JSON array, each `reserialized`.
+fn array_items(array: &[u8]) -> Result<Vec<Box<[u8]>>> {
+    let items: Vec<&serde_json::value::RawValue> =
+        serde_json::from_slice(array).map_err(|e| StoreError::Deserialization(e.to_string()))?;
+    items.into_iter().map(|item| reserialized(item.get().as_bytes())).collect()
+}
+
 /// Accumulator for single-materialization op application: the state is held
 /// in decoded form across the whole op sequence instead of being re-parsed
 /// and re-serialized per op.
@@ -33,21 +49,17 @@ enum Materialized {
     /// Raw bytes — the initial/terminal form (empty, or a Set/Snapshot/Delta
     /// payload that nothing structured has touched yet).
     Raw(Vec<u8>),
-    /// Decoded JSON array (AppendLog-family states).
-    Arr(Vec<serde_json::Value>),
+    /// JSON array (AppendLog-family states), each item as this crate
+    /// serializes it. Only one item is ever decoded at a time.
+    Arr(Vec<Box<[u8]>>),
     /// Decoded path→entry map (Tree states).
     Tree(TreeState),
 }
 
 impl Materialized {
-    fn as_arr(&mut self) -> Result<&mut Vec<serde_json::Value>> {
+    fn as_arr(&mut self) -> Result<&mut Vec<Box<[u8]>>> {
         if let Materialized::Raw(bytes) = self {
-            let arr: Vec<serde_json::Value> = if bytes.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Deserialization(e.to_string()))?
-            };
+            let arr = if bytes.is_empty() { Vec::new() } else { array_items(bytes)? };
             *self = Materialized::Arr(arr);
         }
         match self {
@@ -76,8 +88,18 @@ impl Materialized {
     fn into_bytes(self) -> Result<Vec<u8>> {
         match self {
             Materialized::Raw(bytes) => Ok(bytes),
-            Materialized::Arr(arr) => serde_json::to_vec(&arr)
-                .map_err(|e| StoreError::Serialization(e.to_string())),
+            Materialized::Arr(arr) => {
+                let mut out = Vec::with_capacity(arr.iter().map(|item| item.len() + 1).sum::<usize>() + 2);
+                out.push(b'[');
+                for item in arr {
+                    if out.len() > 1 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(&item);
+                }
+                out.push(b']');
+                Ok(out)
+            }
             Materialized::Tree(tree) => serde_json::to_vec(&tree)
                 .map_err(|e| StoreError::Serialization(e.to_string())),
         }
@@ -113,23 +135,20 @@ pub(crate) fn materialize_operations_tagged(ops: Vec<StateOperation>) -> Result<
                 acc = Materialized::Raw(value);
             }
             StateOperation::Append(item) => {
-                let item_value: serde_json::Value = serde_json::from_slice(&item)
-                    .map_err(|e| StoreError::Deserialization(e.to_string()))?;
-                acc.as_arr()?.push(item_value);
+                let item = reserialized(&item)?;
+                acc.as_arr()?.push(item);
             }
             StateOperation::AppendMany(items) => {
                 // Exactly the `Append` arm once per item, so an empty batch
                 // leaves the value as it was (bytes included) and a bad item
                 // fails the same way its own `Append` would.
                 for item in items {
-                    let item_value: serde_json::Value = serde_json::from_slice(&item)
-                        .map_err(|e| StoreError::Deserialization(e.to_string()))?;
-                    acc.as_arr()?.push(item_value);
+                    let item = reserialized(&item)?;
+                    acc.as_arr()?.push(item);
                 }
             }
             StateOperation::DeltaSnapshot(delta_items) => {
-                let delta_arr: Vec<serde_json::Value> = serde_json::from_slice(&delta_items)
-                    .map_err(|e| StoreError::Deserialization(e.to_string()))?;
+                let delta_arr = array_items(&delta_items)?;
                 acc.as_arr()?.extend(delta_arr);
             }
             StateOperation::Redact { start, end } => {
@@ -149,9 +168,7 @@ pub(crate) fn materialize_operations_tagged(ops: Vec<StateOperation>) -> Result<
                         arr.len()
                     )));
                 }
-                let new_item: serde_json::Value = serde_json::from_slice(&new_value)
-                    .map_err(|e| StoreError::Deserialization(e.to_string()))?;
-                arr[index] = new_item;
+                arr[index] = reserialized(&new_value)?;
             }
             StateOperation::TreeSet { path, entry } => {
                 acc.as_tree()?.insert(path, entry);
