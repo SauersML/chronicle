@@ -10,13 +10,14 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = resolve(process.argv[2]);
-const { AutobiographicalStrategy, ContextManager, PassthroughStrategy } = await import(pathToFileURL(join(root, 'dist/src/index.js')));
-const { JsStore } = createRequire(join(root, 'package.json'))('@animalabs/chronicle');
+const load = async at => ({ root: at, ...(await import(pathToFileURL(join(at, 'dist/src/index.js')))), JsStore: createRequire(join(at, 'package.json'))('@animalabs/chronicle').JsStore });
+const own = await load(root);
+const { AutobiographicalStrategy, ContextManager, PassthroughStrategy, JsStore } = own;
 const FOLDING = { compressionModel: 'mock', targetChunkTokens: 200, recentWindowTokens: 300, headWindowTokens: 0, mergeThreshold: 3 };
 const text = value => ({ type: 'text', text: value });
 let calls = 0;
 const membrane = { complete: async () => ({ stopReason: 'end_turn', content: [text(`[summary ${++calls}] ${'mem '.repeat(400)}`)], usage: { input_tokens: 10, output_tokens: 10 } }) };
-const open = path => ContextManager.open({ path, namespace: 'agent', strategy: new AutobiographicalStrategy(FOLDING), membrane });
+const open = (path, { build = own, config = {}, store } = {}) => build.ContextManager.open({ ...(store ? { store } : { path }), namespace: 'agent', strategy: new build.AutobiographicalStrategy({ ...FOLDING, ...config }), membrane });
 const list = (cm, name) => cm.getStore().getStateJson(`agent/autobio:${name}`) ?? [];
 const drain = async cm => { for (let i = 0; i < 3000 && !cm.isReady(); i++) await cm.tick(); if (!cm.isReady()) throw new Error('the folding never finished'); };
 // A legacy window keeps what was folded of a message removed from it; every other way out lets go of it.
@@ -29,11 +30,14 @@ const MODES = {
   'large, presented, retractRows': { presented: true, lets: true, count: 900, out: (cm, rows) => cm.retractRows(rows) },
 };
 
+/** The names of a store's calls that change it. */
+const writesOf = Store => Object.getOwnPropertyNames(Store.prototype).filter(one => /^(set|append|edit|redact|tree(Set|Remove|Batch)|register|updateState|create(Branch|Empty)|switch|delete|compact|storeBlob)/.test(one) && one !== 'setAutoSnapshot');
+
 /** From here on, every call that changes the store counts, and the one numbered `at` never happens: the process dies first. */
 function dieBefore(at, countFile) {
   let made = 0;
   const order = [];
-  for (const name of Object.getOwnPropertyNames(JsStore.prototype).filter(one => /^(set|append|edit|redact|tree(Set|Remove|Batch)|register|updateState|create(Branch|Empty)|switch|delete|compact|storeBlob)/.test(one) && one !== 'setAutoSnapshot')) {
+  for (const name of writesOf(JsStore)) {
     const real = JsStore.prototype[name];
     JsStore.prototype[name] = function (...args) {
       if (made++ === at) process.kill(process.pid, 'SIGKILL');
@@ -42,15 +46,20 @@ function dieBefore(at, countFile) {
     };
   }
   process.on('exit', () => writeFileSync(countFile, JSON.stringify({ made, order })));
+  return () => made;
 }
 
 const HOST = process.argv.includes('--host');
 console.error = console.warn = () => {};
 if (process.argv[3] === '--child') {
-  const { path, mode, rows, at, during, count } = JSON.parse(process.argv[4]);
-  if (during === 'repair') dieBefore(at, count);
+  const { path, mode, rows, at, during, count, toTheEnd } = JSON.parse(process.argv[4]);
+  if (during === 'two writers') await twoWriters(path, rows, at, count);
+  let made;
+  if (during === 'repair') made = dieBefore(at, count);
   const cm = await open(path);
-  if (during === 'removal') { dieBefore(at, count); MODES[mode].out(cm, rows); }
+  if (during === 'removal') { made = dieBefore(at, count); MODES[mode].out(cm, rows); }
+  // The last kill comes after every write, before the close.
+  if (toTheEnd && at === made()) process.kill(process.pid, 'SIGKILL');
   if (during === 'folding') { dieBefore(at, count); await drain(cm); }
   cm.close();
   process.exit(0);
@@ -62,10 +71,10 @@ const problems = [];
 const tally = {};
 const note = (name, detail) => { tally[name] = (tally[name] ?? 0) + 1; if (name.startsWith('BAD') && problems.length < 40) problems.push(`${name}: ${detail}`); };
 
-function child(path, options) {
+function child(path, { build = own, ...options }) {
   const count = join(base, 'count');
   rmSync(count, { force: true });
-  const { signal, status, stderr } = spawnSync(process.execPath, [fileURLToPath(import.meta.url), root, '--child', JSON.stringify({ path, count, ...options })], { encoding: 'utf8', timeout: 60_000 });
+  const { signal, status, stderr } = spawnSync(process.execPath, [fileURLToPath(import.meta.url), build.root, '--child', JSON.stringify({ path, count, ...options })], { encoding: 'utf8', timeout: 60_000 });
   if (signal !== 'SIGKILL' && status !== 0) throw new Error(`the child failed (${signal ?? status}): ${stderr.slice(-400)}`);
   return { killed: signal === 'SIGKILL', ...(existsSync(count) ? JSON.parse(readFileSync(count, 'utf8')) : { made: null, order: [] }) };
 }
@@ -101,11 +110,11 @@ function faults(cm, gone) {
   return found;
 }
 
-async function look(path, gone, { settle = false, lets = true } = {}) {
-  const cm = await open(path);
+async function look(path, gone, { settle = false, lets = true, host = HOST, build = own, config } = {}) {
+  const cm = await open(path, { build, config });
   try {
     // removeMessage's doc leaves a removal that was cut short to this call, which a host makes.
-    if (HOST && cm.windowMode() === 'presented') cm.retractAbsentRows();
+    if (host && cm.windowMode() === 'presented') cm.retractAbsentRows();
     if (settle) await drain(cm);
     const has = new Set((cm.windowMode() === 'presented' ? cm.getPresentedMessages() : cm.getAllMessages()).map(one => one.id));
     const removed = gone.filter(id => !has.has(id));
@@ -182,7 +191,189 @@ async function merges() {
 }
 
 const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+const LISTS = /autobio:(summaries|chunks|mergeQueue)$/;
+
+/** The writes one start makes to the lists, by either build. */
+async function repairsOf(path, build) {
+  const proto = build.JsStore.prototype;
+  const wrote = [];
+  const real = Object.fromEntries(writesOf(build.JsStore).map(name => [name, proto[name]]));
+  for (const [name, call] of Object.entries(real)) proto[name] = function (...args) { if (LISTS.test(String(args[0]))) wrote.push(`${name} ${args[0]}`); return call.apply(this, args); };
+  try { (await open(path, { build })).close(); } finally { Object.assign(proto, real); }
+  return inOrder(wrote);
+}
+
+/**
+ * A second context manager on the same store takes out a row whose summary is merged already, which moves the places
+ * of the summaries after it. Then the first one, which hasn't heard of it, merges what waits in its queue.
+ */
+async function twoWriters(path, rows, at, count) {
+  const store = JsStore.open({ path });
+  const [first, second] = [await open(null, { store }), await open(null, { store })];
+  second.retractRows(rows);
+  dieBefore(at, count);
+  await drain(first);
+  for (const one of [first, second, store]) one.close();
+  process.exit(0);
+}
+
+/**
+ * Every write of one let-go, by the three ways into it: a retraction, a start after the rows left unheard, and a start
+ * after a row was presented again elsewhere. The process dies before each write and after the last. Then this build
+ * and the one a host would go back to (--back=) each do the next start, killed before each of its own writes too, and
+ * must reach what a let-go that never stopped reaches, without the call a host makes after it.
+ */
+async function steps() {
+  const at = process.argv.find(one => one.startsWith('--back='))?.slice(7);
+  if (!at) throw new Error('premise: --back=<the built context-manager to go back to>');
+  const back = await load(resolve(at));
+  const builds = [['this build', own], ['the build to go back to', back]];
+  const mode = 'presented, retractRows';
+  const copyOf = (from, name) => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(from, copy, { recursive: true }); return copy; };
+  const plainly = async (path, work) => { const cm = await ContextManager.open({ path, namespace: 'agent', strategy: new PassthroughStrategy() }); try { work(cm); } finally { cm.close(); } };
+
+  // Rows fold until a merge waits in the queue, which is where the store is left.
+  const folded = join(base, 'steps');
+  const cm = await open(folded);
+  cm.presentRows([]);
+  const ids = [];
+  const add = () => { ids.push(cm.addMessage(ids.length % 2 ? 'Claude' : 'User', [text(`TAG${ids.length} ${'word '.repeat(60)}`)])); cm.presentRows([ids.at(-1)]); };
+  for (let i = 0; i < 60; i++) add();
+  await drain(cm);
+  const waits = () => list(cm, 'mergeQueue').length > 0;
+  for (let i = 0; i < 100 && !waits(); i++) { add(); for (let n = 0; n < 30 && !waits() && !cm.isReady(); n++) await cm.tick(); }
+  if (!waits()) throw new Error('premise: a merge waits in the queue');
+  const summaries = list(cm, 'summaries');
+  const queued = list(cm, 'mergeQueue')[0].sourceIds;
+  cm.close();
+  const up = one => one.parentId ?? one.mergedInto;
+  const row = id => { const one = summaries.find(({ id: other }) => other === id); return one.level === 1 ? one.sourceIds[0] : row(one.sourceIds[0]); };
+  const low = summaries.filter(one => one.level === 1);
+  const under = low.find(one => one.sourceIds.includes(ids[4]));
+  const far = low.find(one => up(one) && up(one) !== up(under) && one.sourceIds.length > 1);
+  if (!up(under) || under.sourceIds.length < 2 || !far) throw new Error('premise: two merged summaries of several rows, apart');
+  // One record keeps a row, one keeps none, and the waiting merge loses a source.
+  const rows = [ids[4], ...far.sourceIds, row(queued[0])];
+  note(`steps: ${ids.length} rows folded into ${summaries.length} summaries, a merge of ${queued.length} waits`, '');
+
+  const left = copyOf(folded, 'rows-left');
+  await plainly(left, plain => plain.retractRows(rows));
+  const again = copyOf(folded, 'presented-again');
+  await plainly(again, plain => { plain.retractRows([ids[4]], { undone: true }); plain.presentRows([ids[4]]); });
+  for (const [label, from, gone, during] of [['a retraction', folded, rows, 'removal'], ['a start after rows left', left, rows, 'repair'], ['a start after a row was presented again', again, [], 'repair']]) {
+    const path = copyOf(from, 'whole');
+    const { made, order } = child(path, { mode, rows: gone, at: -1, during });
+    const lists = order.filter(one => LISTS.test(one));
+    note(`${label}: ${made} store writes: ${inOrder(order)}`, '');
+    if (!lists.length) throw new Error(`premise: ${label} lets go of summaries`);
+    const count = name => lists.filter(one => one === name).length;
+    if (process.argv.includes('--by-entry') && during === 'removal') for (const [name, least] of [['editStateItem autobio:summaries', 2], ['redactStateItems autobio:summaries', 2], ['editStateItem autobio:chunks', 2], ['redactStateItems autobio:chunks', 1], ['setStateJson autobio:mergeQueue', 1]]) {
+      if (count(name) < least) throw new Error(`premise: ${label} makes at least ${least} of ${name}, not ${count(name)}`);
+    }
+    const before = during === 'removal' ? await look(copyOf(from, 'before'), gone, { host: false }) : null;
+    const whole = await look(path, gone, { host: false });
+    const wholeStates = everything(path);
+    if (whole.removed !== gone.length || (before && same(before.memories, whole.memories))) throw new Error(`premise: ${label} takes its rows out`);
+    if (whole.faults.length) note('BAD a let-go that never stopped leaves faults', `${label}: ${whole.faults.slice(0, 3)}`);
+
+    const usual = [];
+    for (const [who, build] of builds) { usual.push(await repairsOf(copyOf(path, 'further'), build)); if (usual.at(-1)) note(`${label}: after one that never stopped, a start of ${who} writes ${usual.at(-1)}`, ''); }
+
+    const judge = async (copy, build, where) => {
+      try {
+        const after = await look(copy, gone, { host: false, build });
+        const none = before && same(after.memories, before.memories) && after.removed === 0;
+        if (after.faults.length) note('BAD the memories disagree', `${where}: ${after.faults.slice(0, 3).join('; ')}`);
+        if (after.rows !== (none ? before : whole).rows) note('BAD rows are missing', `${where}: ${after.rows} of ${whole.rows}`);
+        if (none) note('ok, as before the let-go', where);
+        else if (!same(after.memories, whole.memories) || after.removed !== gone.length) { note('BAD other memories than a let-go that never stopped', `${where}: ${after.removed} of ${gone.length} rows out, ${after.memories.summaries.length} of ${whole.memories.summaries.length} summaries, ${after.memories.chunks.length} of ${whole.memories.chunks.length} records`); return; }
+        else {
+          const states = everything(copy);
+          const differ = [...new Set([...wholeStates.keys(), ...states.keys()])].filter(id => states.get(id) !== wholeStates.get(id));
+          if (differ.some(id => LISTS.test(id))) note('BAD a list differs from the store that never stopped', `${where}: ${differ}`);
+          else note(differ.length ? `ok, as if never stopped, but for ${differ.join(' ')}` : 'ok, every state as if never stopped', where);
+        }
+        // The next start has nothing left to repair, by either build, and folding goes on without a fault.
+        for (const [i, [who, next]] of builds.entries()) {
+          const repairs = await repairsOf(copyOf(copy, 'further'), next);
+          if (repairs !== usual[i]) note('BAD a further start repairs again', `${where}, then ${who}: ${repairs || 'nothing'}`);
+        }
+        const done = await look(copy, gone, { host: false, build, settle: true });
+        if (done.faults.length) note('BAD folding on from there leaves faults', `${where}: ${done.faults.slice(0, 3).join('; ')}`);
+      } catch (error) { note('BAD the store does not open or fold', `${where}: ${error.message.slice(0, 300)}`); }
+    };
+
+    for (let n = 0; n <= made; n++) {
+      const stopped = copyOf(from, `stopped-${n}`);
+      const here = `${label}, killed ${n === made ? `after its ${made} writes` : `before write ${n} of ${made} (${order[n]})`}`;
+      if (!child(stopped, { mode, rows: gone, at: n, during, toTheEnd: true }).killed) { note('BAD the kill never came', here); continue; }
+      for (const [who, build] of builds) {
+        await judge(copyOf(stopped, 'next'), build, `${here}, then started by ${who}`);
+        const repair = child(copyOf(stopped, 'counted'), { build, mode, rows: [], at: -1, during: 'repair' });
+        for (let m = 0; m <= repair.made; m++) {
+          const twice = copyOf(stopped, 'twice');
+          const where = `${here}, then ${who} killed ${m === repair.made ? 'after its last write' : `before write ${m} of ${repair.made} (${repair.order[m]})`}`;
+          if (!child(twice, { build, mode, rows: [], at: m, during: 'repair', toTheEnd: true }).killed) { note('BAD the kill never came', where); continue; }
+          await judge(twice, build, where);
+        }
+      }
+      // Starts that repair less leave more behind: what they leave must be what the build to go back to leaves.
+      for (const config of [{ topologyPolicy: 'report' }, { auditOnly: true }, { topologyPolicy: 'report', auditOnly: true }]) {
+        const [mine, theirs] = await Promise.all(builds.map(async ([, build], i) => {
+          try { const { memories: held, removed, rows: has } = await look(copyOf(stopped, `set-${i}`), gone, { host: false, build, config }); return { held, removed, has }; } catch (error) { return { refused: error.message.replaceAll(/set-\d/g, '').slice(0, 200) }; }
+        }));
+        note(same(mine, theirs) ? `ok, with ${JSON.stringify(config)} both builds do the same` : 'BAD the two builds differ under these settings', `${here}, ${JSON.stringify(config)}: ${mine.refused ?? 'opens'} / ${theirs.refused ?? 'opens'}`);
+      }
+    }
+
+    // A power loss can end the log inside any of these writes. No sync falls between them, so every cut is possible.
+    const [first, last] = [join(base, 'stopped-0'), join(base, `stopped-${made}`)];
+    const log = path => join(path, 'records.log');
+    const synced = path => existsSync(join(path, 'state.bin')) ? mark(readFileSync(join(path, 'state.bin'), 'base64')) : 'none';
+    if (synced(first) !== synced(last)) note(`${label}: the store was saved between its writes, so no cuts`, '');
+    else {
+      const [low, high] = [statSync(log(first)).size, statSync(log(last)).size];
+      for (let i = 0; i <= 40; i++) for (const [who, build] of builds) {
+        const cut = copyOf(last, 'cut');
+        const size = Math.floor(low + (high - low) * i / 40);
+        truncateSync(log(cut), size);
+        await judge(cut, build, `${label}, the log cut at ${size - low} of the ${high - low} bytes it wrote, then started by ${who}`);
+      }
+      note(`${label}: the log cut at 41 places in ${high - low} bytes`, '');
+    }
+  }
+
+  await besideAnother(builds, folded, ids[4], copyOf);
+}
+
+/** Two writers: the first one's merges after the second moved the list, killed before each write, by both builds. */
+async function besideAnother(builds, folded, row, copyOf) {
+  const mode = 'presented, retractRows';
+  const other = ['two writers', 'two writers, go back'];
+  const run = (at, i) => { const path = copyOf(folded, other[i]); return { path, ...child(path, { build: builds[i][1], mode, rows: [row], at, during: 'two writers' }) }; };
+  const ends = [run(-1, 0), run(-1, 1)];
+  const end = ends.map(({ path }) => stored(path));
+  note(`two writers: ${ends[0].made} store writes: ${inOrder(ends[0].order)}`, '');
+  if (!ends[0].order.includes('editStateItem autobio:summaries')) throw new Error('premise: the first writer merges');
+  if (!same(ends[0].order, ends[1].order)) note('BAD the two builds write in another order', `two writers: ${inOrder(ends[1].order)}`);
+  if (!same(end[0], end[1])) note('BAD the two builds end with other summaries', 'two writers');
+  const known = new Map([...stored(folded), ...end[0]].map(one => [one.id, one.holds]));
+  for (let n = 0; n < Math.min(ends[0].made, ends[1].made); n++) {
+    const [mine, theirs] = [run(n, 0), run(n, 1)];
+    const where = `two writers, killed before write ${n} of ${ends[0].made} (${ends[0].order[n]})`;
+    const now = stored(mine.path);
+    const wrong = now.find(one => known.get(one.id) !== one.holds);
+    if (wrong || new Set(now.map(one => one.id)).size !== now.length) note('BAD a stored summary was overwritten', `${where}: ${wrong?.id ?? 'one is there twice'}`);
+    else if (!same(now, stored(theirs.path))) note('BAD the two builds leave other summaries', where);
+    else note('ok, two writers leave the same in both builds and no summary is overwritten', where);
+    const [after, alike] = [await look(mine.path, [row], { host: false }), await look(theirs.path, [row], { host: false, build: builds[1][1] })];
+    if (!same(after, alike)) note('BAD the next start differs between the builds', `${where}: ${after.faults.slice(0, 3)} / ${alike.faults.slice(0, 3)}`);
+    else note(after.faults.length ? 'both builds leave the same faults after two writers' : 'ok, no faults after two writers', `${where}: ${after.faults.slice(0, 3)}`);
+  }
+}
+
 if (process.argv.includes('--merges')) await merges();
+else if (process.argv.includes('--steps')) { try { await steps(); } catch (error) { note('BAD the steps themselves stopped', error.stack.slice(0, 700)); } }
 else for (const [mode, { presented, lets = false, single = false, count = 60 }] of Object.entries(MODES)) {
   const folded = join(base, mode.replaceAll(/\W+/g, '-'));
   const cm = await open(folded);
