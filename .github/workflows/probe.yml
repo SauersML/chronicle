@@ -28,3 +28,19 @@ jobs:
         run: |
           cd b/head && sed -i '/kvunified:presentation-leaf-base`,$/d' src/strategies/autobiographical.ts && git diff --stat | tail -1 && npx tsc
           node --test dist/test/derive.test.js 2>&1 | grep -E "^# (pass|fail)|^    not ok|^not ok" | sed 's/^/RESULT derivationManifest without the base slot: /' || true
+  prompt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false, path: probe }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22.12.0' }
+      - run: |
+          git clone -q https://github.com/anima-research/context-manager.git src && cd src && git fetch -q origin refs/pull/518/head && mkdir ../b
+          git worktree add -q --detach ../b/p518 78a9dbd94ad9b2a4796a062b0664523e47b5a752 && cd ../b/p518 && npm ci --no-audit --no-fund >/dev/null 2>&1
+          node ../../probe/prompt.mjs || echo "RESULT PHASE-FAILED prompt"
+          t() { node --test dist/test/mint-system-prompt.test.js dist/test/split-stitch-l1.test.js 2>&1 | grep -E "^# (pass|fail)|not ok" | sed "s/^/RESULT $1: /"; }
+          t "518 as it is"
+          sed -i 's/(request.system ? { system: request.system } : {})/(ctx.systemPrompt ? { system: ctx.systemPrompt } : {})/' src/strategies/autobiographical.ts && git diff --stat | tail -1 && npx tsc && t "518 without its split-stitch line"
+          git checkout -q src && sed -i 's/this.systemPrompt = text \&\& text.length > 0 ? text : undefined;/if (text) this.systemPrompt = text;/' src/context-manager.ts && git diff --stat | tail -1 && npx tsc && t "518 with a clear ignored"

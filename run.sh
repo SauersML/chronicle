@@ -1,14 +1,15 @@
 set -u
 T=$RUNNER_TEMP; P=$GITHUB_WORKSPACE/probe; n() { node "$P/$1.mjs" "${@:2}" 2>>"$GITHUB_WORKSPACE/noise.log" || echo "RESULT PHASE-FAILED $*"; }
 n formats inst r1 head
-for w in inst head; do
+for w in inst r1 head; do
   n write $w $T/$w
   cp -r $T/$w $T/$w-same;  n try $w $T/$w-same "A. $w store, untouched"
   cp -r $T/$w $T/$w-raw;   n try main $T/$w-raw "B. $w store, untouched"
   cp -r $T/$w $T/$w-up;    n try head $T/$w-up "C. $w store, untouched" present; n try head $T/$w-up "C2. the same again"
   cp -r $T/$w $T/$w-one;   n clear $w $T/$w-one null "main|agents/wren"; n try main $T/$w-one "D. $w store, one slot of four null"; n moves main $T/$w-one "D. $w store, one slot of four null"
   cp -r $T/$w $T/$w-null;  n clear $w $T/$w-null null; n try main $T/$w-null "E. $w store, all four null"; n moves main $T/$w-null "E. $w store, all four null"
-  n try main $T/$w-null "F. all four null, presenting" present; n try main $T/$w-null "F2. the same again"; n try head $T/$w-null "G. back on head after main" present; n try head $T/$w-null "G2. the same again"
+  n try main $T/$w-null "F. $w store, all four null, presenting" present; n try main $T/$w-null "F2. the same again"
+  for r in inst r1 head; do cp -r $T/$w-null $T/$w-back-$r; n try $r $T/$w-back-$r "G. $w store, null, main wrote, back on $r" present; n try $r $T/$w-back-$r "G2. the same again"; n try head $T/$w-back-$r "G3. and then on head"; done
   cp -r $T/$w $T/$w-v2;    n clear $w $T/$w-v2 v2; n try main $T/$w-v2 "H. $w store, all four rewritten as format 2" present; n try main $T/$w-v2 "H2. the same again"
 done
 n moves head $T/head "I. head store"
