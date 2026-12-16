@@ -202,8 +202,9 @@ pub struct StateChainHead {
     /// Item count captured at the most recent full snapshot, stamped from the
     /// parsed snapshot bytes (exact — not the running estimate above).
     /// Size-aware full-snapshot spacing compares ops-since-full against this
-    /// so that growing states snapshot on doubling (amortized-linear disk)
-    /// instead of on a fixed interval (quadratic disk, see issue #11).
+    /// so that growing states snapshot in proportion to their size
+    /// (amortized-linear disk) instead of on a fixed interval (quadratic
+    /// disk, see issue #11).
     /// Defaults to 0 on legacy indexes, leaving the configured-interval floor
     /// in charge (the old cadence, to within one op at the boundary) until the
     /// first full snapshot stamps a baseline.
@@ -1685,13 +1686,16 @@ impl StateManager {
                 // (issue #11). Grow the interval with the state: snapshot when the
                 // ops covered since the last full reach the state's size at that
                 // full (doubling), with the configured interval as the floor so
-                // small states keep the configured cadence.
+                // small states keep the configured cadence. Past 16,384 items a
+                // quarter of the size is enough: a cold read visits every op
+                // since the last full, each on its own page of the disk.
                 let ops_covered_since_full = head.delta_snapshots_since_full
                     * delta_snapshot_every
                     + head.ops_since_delta_snapshot;
+                let items = head.item_count_at_last_full as u64;
                 let full_interval = delta_snapshot_every
                     .saturating_mul(*full_snapshot_every)
-                    .max(head.item_count_at_last_full as u64);
+                    .max(items.min(16_384.max(items / 4)));
                 if ops_covered_since_full >= full_interval {
                     Some(SnapshotNeeded::Full)
                 } else if head.ops_since_delta_snapshot >= *delta_snapshot_every {
@@ -3389,6 +3393,11 @@ mod tests {
             ("doubling_full", &append_log, head(100, 49, 5000, false), Some(SnapshotNeeded::Full)),
             // ...and a delta (not a full) where the old fixed interval would have fired.
             ("doubling_defers_fixed_interval", &append_log, head(100, 19, 5000, false), Some(SnapshotNeeded::Delta)),
+            // Long list: full after a quarter of its size, but not before 16,384 ops.
+            ("long_list_full", &append_log, head(100, 249, 100_000, false), Some(SnapshotNeeded::Full)),
+            ("long_list_below", &append_log, head(100, 248, 100_000, false), Some(SnapshotNeeded::Delta)),
+            ("long_list_floor_full", &append_log, head(84, 163, 20_000, false), Some(SnapshotNeeded::Full)),
+            ("long_list_floor_below", &append_log, head(83, 163, 20_000, false), None),
             // Non-append ops block delta snapshots (a delta would resurrect
             // pre-edit values) but do NOT force an early full — the raw tail
             // rides until the size-aware full fires.
