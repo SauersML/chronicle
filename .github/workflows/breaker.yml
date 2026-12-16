@@ -4,35 +4,31 @@ on:
     branches: [breaker]
 permissions:
   contents: read
-  actions: read
 jobs:
-  break:
-    name: ${{ matrix.target.name }}
+  host-log:
+    name: connectome-host 631 on 0.23.0, request log after kills
     runs-on: ubuntu-latest
-    timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [{"name": "0.25.1 port, power cuts, bun, plain 0.6.0", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "back": "v0.25.1", "host": true, "args": "--steps --back=cm-back --by-entry --cuts", "chronicle": "0.6.0", "bun": "1.4.4"}, {"name": "0.25.1 port, power cuts, bun, 0.6 build", "repo": "anima-research/context-manager", "cm": "0c63b83e60a3fffccd8b7f35d3db278e9c37044c", "back": "v0.25.1", "host": true, "args": "--steps --back=cm-back --by-entry --cuts", "chronicle": "0.6.0", "bun": "1.4.4", "run": 49674578954}]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { path: harness, persist-credentials: false }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '24' }
-      - uses: actions/download-artifact@v4
-        if: matrix.target.run
-        with: { name: bindings-x86_64-unknown-linux-gnu, path: bindings, run-id: '${{ matrix.target.run }}', github-token: '${{ github.token }}' }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: matrix.target.back
-        with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.back }}', path: cm-back, persist-credentials: false }
-      - name: Build what a host would go back to
-        if: matrix.target.back
-        run: |
-          cd cm-back && git log -1 --format='%H %s' && npm ci && npm install --no-save --no-audit --no-fund @animalabs/chronicle@${{ matrix.target.chronicle }} && npm run build
+        with: { repository: SauersML/connectome-host, ref: cc7d69e6f66eeb9c0b9585ba3157b68f7782f296, path: patched, persist-credentials: false }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: matrix.target.cm
-        with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.cm }}', path: cm, persist-credentials: false }
-      - name: Break context-manager
-        if: matrix.target.cm
+        with: { repository: anima-research/connectome-host, ref: v0.23.0, path: stock, persist-credentials: false }
+      - name: Install, and make the two half-installed hosts
         run: |
-          cd cm && git log -1 --format='%H %s' && npm ci && npm install --no-save --no-audit --no-fund @animalabs/chronicle@${{ matrix.target.chronicle }} && ([ ! -d ../bindings ] || cp ../bindings/*.node node_modules/@animalabs/chronicle/) && npm run build && node -p "require('@animalabs/chronicle/package.json').version" && find node_modules -name 'chronicle.linux-x64-gnu.node' -exec shasum -a 256 {} + && cd .. && ([ -z '${{ matrix.target.bun }}' ] || npm install -g --no-audit --no-fund bun@${{ matrix.target.bun }}) && ${{ matrix.target.bun && 'bun' || 'node' }} harness/tests/crash/cm-removal.mjs cm --host ${{ matrix.target.args }}
+          set -e
+          npm install -g --no-audit --no-fund bun@1.4.4 && bun --version
+          for one in patched stock; do git -C $one log -1 --format="$one %H %s"; done
+          cmp patched/package-lock.json stock/package-lock.json
+          (cd stock && npm ci --ignore-scripts --no-audit --no-fund)
+          for one in half wrong; do mkdir $one; tar -C stock --exclude=node_modules --exclude=.git -cf - . | tar -C $one -xf -; done
+          for one in patched half wrong; do ln -s "$PWD/stock/node_modules" $one/node_modules; done
+          cp patched/src/logging-adapter.ts half/src/
+          cp patched/src/logging-provider-wrapper.ts wrong/src/
+          for one in patched half wrong; do echo "$one differs from stock in:"; diff -rq stock/src $one/src || true; done
+      - name: Kill hosts while they log
+        run: bun harness/tests/crash/host-log.mjs --patched=patched --stock=stock --half=half --wrong=wrong

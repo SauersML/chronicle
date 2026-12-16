@@ -117,7 +117,12 @@ const pieces = path => {
   return parts.map((text, i) => { let record = null; try { record = JSON.parse(text); } catch { /* half a line */ } return { text, ended: i < parts.length - 1, record }; }).filter(one => one.text);
 };
 const all = data => logs(data).flatMap(name => pieces(join(data, name)));
-const holds = (one, { n, refused }) => one.text.includes(`${refused ? 'refused' : 'answer'}-${n}.`);
+/** Whether a whole record is this call's: by its answer or its error, since a kept request repeats the earlier answers. */
+const holds = (one, { n, refused }) => {
+  if (!one.record) return false;
+  const { requestSummary, rawRequest, ...own } = one.record;
+  return JSON.stringify(own).includes(`${refused ? 'refused' : 'answer'}-${n}.`);
+};
 const ledger = (root, data) => {
   const { status, stdout, stderr } = spawnSync('bun', [me, '--ledger', root, data], { encoding: 'utf8', timeout: 60_000, maxBuffer: 1 << 28 });
   if (status !== 0) throw new Error(`the ledger failed: ${stderr.slice(-300)}`);
@@ -130,7 +135,7 @@ function judge(where, root, data, calls, cut = null) {
   const torn = records.filter(one => !one.record);
   if (torn.some(one => one.ended)) note('BAD something was written after a half line', where);
   for (const call of calls) {
-    const found = records.filter(one => one.record && holds(one, call));
+    const found = records.filter(one => holds(one, call));
     if (found.length !== 1 && !(call === cut && found.length === 0)) note('BAD a call is not in the log once', `${where}: call ${call.n}, ${found.length} times`);
   }
   const rows = ledger(root, data).map(one => one.timestamp).sort();
@@ -209,7 +214,8 @@ for (const who of ['patched', 'stock']) for (let round = 0; round < 10; round++)
 } catch (error) { onRefused = null; note('BAD a round near the write failed', `${who} ${round}: ${error.message.slice(0, 600)}`); }
 
 // The wrapper alone, killed at random while it writes lines of about 6 MB, so that many kills land inside one.
-for (const who of ['patched', 'stock']) for (let round = 0; round < 60; round++) {
+const inside = { patched: 0, stock: 0 };
+for (const who of ['patched', 'stock']) for (let round = 0; round < 60 || (inside[who] < 5 && round < 300); round++) {
   const data = join(base, 'writer');
   rmSync(data, { recursive: true, force: true });
   mkdirSync(data);
@@ -224,8 +230,10 @@ for (const who of ['patched', 'stock']) for (let round = 0; round < 60; round++)
   const returned = said.split('\n').slice(1).filter(Boolean).map(Number);
   if (!logs(data).length) { note(`the wrapper killed, ${who}: before its first line`); continue; }
   const { torn } = judge(`the wrapper, ${who}, round ${round}`, roots[who], data, returned.map(n => ({ n, refused: n % 2 === 1 })));
+  if (torn.length) inside[who]++;
   note(`the wrapper killed, ${who}: ${torn.length ? 'inside a line' : 'between lines'}`);
 }
+for (const who of ['patched', 'stock']) if (inside[who] < 5) note('BAD too few kills landed inside a line, so little was tested', `${who}: ${inside[who]}`);
 
 // The two files put in place in the wrong order: the wrapper asks for a name the old adapter doesn't export.
 try { const host = await start(roots.wrong, join(base, 'wrong')); await host.kill(); note('only the new wrapper in place: the host starts'); } catch (error) { note(`only the new wrapper in place: the host does not start (${/[^\n]*(?:export|envFlag)[^\n]*/.exec(error.message)?.[0].trim().slice(0, 160) ?? error.message.slice(0, 160)})`); }
