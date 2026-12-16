@@ -8,11 +8,13 @@ use tempfile::TempDir;
 struct Counting;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: every call goes to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size(), Relaxed);
+        let live = LIVE.fetch_add(layout.size(), Relaxed) + layout.size();
+        PEAK.fetch_max(live, Relaxed);
         System.alloc(layout)
     }
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
@@ -56,7 +58,12 @@ fn reading_a_large_list_keeps_no_copy_of_it() {
     assert!(store.get_state("messages").unwrap().unwrap().len() > ITEMS * BODY);
     assert_eq!(store.state_reconstruction_count(), 1, "the list was read from the log again");
     // With a snapshot of the whole list as its newest record.
+    let held = LIVE.load(Relaxed);
+    PEAK.store(held, Relaxed);
     store.compact_state("messages").unwrap();
+    let more = PEAK.load(Relaxed) - held;
+    // 5.1 times the list, a growing buffer counted twice; a clone of it makes 6.1.
+    assert!(more < ITEMS * BODY * 11 / 2, "{more} bytes more to write a snapshot of {}", ITEMS * BODY);
     store.sync().unwrap();
     store.clear_state_caches();
     assert!(store.get_state("messages").unwrap().unwrap().len() > ITEMS * BODY);
