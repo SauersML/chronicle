@@ -1607,8 +1607,17 @@ impl Store {
 
     /// `get_state` against the given branch.
     pub fn get_state_on(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.get_state_shared_on(branch_id, state_id)?.map(|state| state.data.clone()))
+    }
+
+    /// `get_state_on` without the copy: the cached bytes themselves.
+    pub(crate) fn get_state_shared_on(
+        &self,
+        branch_id: BranchId,
+        state_id: &str,
+    ) -> Result<Option<Arc<crate::state::StateBytes>>> {
         self.branch_by_id(branch_id)?;
-        self.state.get_state(branch_id, state_id)
+        self.state.get_state_shared(branch_id, state_id)
     }
 
     /// Get the value of a state at a specific sequence number (historical access).

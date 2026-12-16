@@ -10,6 +10,7 @@ mod field_index;
 mod manager;
 mod operations;
 
+pub(crate) use cache::StateBytes;
 pub use cache::StateItems;
 pub use field_index::{FieldIndexKind, FieldIndexManager};
 pub use manager::{
