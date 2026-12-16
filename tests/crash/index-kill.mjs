@@ -226,6 +226,16 @@ function read(it, module, killed) {
   try { return Object.assign({}, ...stdout.split('\n').filter(Boolean).map(line => JSON.parse(line)), stdout ? {} : { wrong: 'nothing said' }); } catch { return { wrong: `the reader ended with ${signal ?? status}: ${stderr.slice(0, 300)}` }; }
 }
 
+/** Finds out whether the call that a kill stopped is in the log, before other calls follow it. The reader is killed too, so it saves nothing. */
+function settle(it, module, about) {
+  const { open } = past(it.acks);
+  const got = read(it, module, true);
+  if (got.wrong) { fault(got.wrong.split(':')[0], { seed: it.seed, ...about, records: got.records, wrong: got.wrong }); return false; }
+  if (open) appendFileSync(it.acks, `\n${JSON.stringify(got.landed ? { a: open.b, ...got.landed } : { lost: open.b })}\n`);
+  if (open?.kind === 'record' && got.landed) note('records that the earlier build wrote and never acknowledged, found again');
+  return true;
+}
+
 /** Two opens in a row. The first may be killed once it has read everything. Gives back both, or null after a fault. */
 function look(it, about, r, module = NEW) {
   const { open } = past(it.acks);
@@ -295,7 +305,7 @@ for (const was of WAS) for (let seed = first; seed <= last; seed++) for (const t
   const grown = () => existsSync(join(it.store, 'records.log')) && statSync(join(it.store, 'records.log')).size > 3 << 20;
   while (!grown()) await turn(it, was, 'closes', r);
   if (tail) await turn(it, was, 'longest', r);
-  let fine = old();
+  let fine = settle(it, was, { ...about, when: 'the earlier build, killed' }) && old();
   // Kills during the first opens: the file may be left as it was, half new, or new in part.
   for (let n = r.int(4); fine && n > 0; n--) { if (await turn(it, NEW, r.pick(LINUX ? ['opening', 'call'] : ['opening']), r)) note('kills in the first opens after the earlier format'); fine = Boolean(look(it, { ...about, when: 'after a killed first open' }, r)); }
   const got = fine && look(it, { ...about, when: 'first opens' }, r);
