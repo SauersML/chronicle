@@ -396,12 +396,15 @@ const SCENARIOS = {
     for (const file of readdirSync(config.store).filter(name => name !== 'LOCK' && statSync(join(config.store, name)).isFile())) {
       const size = statSync(join(config.store, file)).size;
       const cuts = [['removed', null], ['emptied', 0], ['one byte short', size - 1], ...Array.from({ length: 6 }, () => ['cut anywhere', r.int(size)]),
-        ...(file === 'records.log' ? Array.from({ length: 6 }, () => ['cut between records', r.pick(bounds.slice(-40))]) : [])];
+        ...(file === 'records.log' ? Array.from({ length: 6 }, () => ['cut between records', r.pick(bounds.slice(-40))]) : []),
+        ...(file === 'records.idx' ? Array.from({ length: 8 }, () => ['a page of zeros', 'page']) : [])];
       for (const [how, to] of cuts) {
-        if (to !== null && to >= size) continue;
+        if (typeof to === 'number' && to >= size) continue;
         const copy = join(dir, 'copy');
         cpSync(config.store, copy, { recursive: true });
-        if (to === null) rmSync(join(copy, file)); else truncateSync(join(copy, file), to);
+        if (to === null) rmSync(join(copy, file));
+        else if (to === 'page') { const bytes = readFileSync(join(copy, file)); const at = Math.floor(r.int(size) / 4096) * 4096; bytes.fill(0, at, at + 4096); writeFileSync(join(copy, file), bytes); }
+        else truncateSync(join(copy, file), to);
         const about = { seed, file, how, to, size };
         const got = examine(config, dir, copy);
         const name = got.aborted ? 'BAD the process that opens it aborts' : got.refused ? 'ok, refused' : got.readError ? 'ok, a read throws' : !got.wrong ? 'ok, whole'

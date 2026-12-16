@@ -48,6 +48,15 @@ if (store) {
       rebuilt.clear();
       const later = look(store, [model]).wrong ?? (rebuilt.size ? `the indexes ${[...rebuilt]} are gone after a clean close` : null);
       if (later) said.later = later;
+      for (const [n, turn] of (later ? [] : config.turns ?? []).entries()) {
+        store.close();
+        store = load(turn).open({ path: config.copy });
+        const wrong = look(store, [model]).wrong;
+        if (wrong) { said.later = `turn ${n + 1}: ${wrong}`; break; }
+        const from = said.shows + 26 + n * 5;
+        for (let i = from; i < from + 5; i++) { const op = choose(config, i, model); model = apply(model, op, run(store, model, op)); }
+        store.sync();
+      }
     }
   } catch (error) { said.readError = told(error); }
   try { store.close(); } catch (error) { said.closeError ??= told(error); }

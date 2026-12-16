@@ -1,9 +1,11 @@
 // Cuts the power while a build saves its two state files, at the size a long-running host has them.
 //   node save.mjs --build <package> --plain <package> [--forgets <0.4.0>] --dir <on a filesystem that clones files>
-//     [--gib 0.25] [--state 18.5] [--heavy 315000] [--seed 1]
+//     [--gib 0.25] [--state 18.5] [--heavy 315000] [--seed 1] [--only <words in an image's name>]
 // `--plain` makes the store. `--build` opens it and works until it saves the files again; it is copied just before that
 // save, just after it and nine calls later. Every image is put together from those copies: each file as it was before
 // or after, the temporary file of the next one absent, whole or in part, and the log's unsynced end in part.
+// A build that saves its record index in records.idx never syncs that file, so any part of it may be gone after a power cut:
+// it is copied around the call that extends it too, and damaged in every way.
 // Both open each image, each in its own process. No kill is needed, so this runs wherever files can be cloned.
 import { spawnSync } from 'node:child_process';
 import { closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
@@ -14,7 +16,7 @@ import { lines } from './acks.mjs';
 import { BURST_FROM, kinds, load, rng, views } from './model.mjs';
 
 const { values: options } = parseArgs({ options: { build: { type: 'string' }, plain: { type: 'string' }, forgets: { type: 'string' }, dir: { type: 'string' },
-  gib: { type: 'string', default: '0.25' }, state: { type: 'string', default: '18.5' }, heavy: { type: 'string', default: '315000' }, seed: { type: 'string', default: '1' } } });
+  gib: { type: 'string', default: '0.25' }, state: { type: 'string', default: '18.5' }, heavy: { type: 'string', default: '315000' }, seed: { type: 'string', default: '1' }, only: { type: 'string' } } });
 const [BUILD, PLAIN] = [options.build, options.plain].map(path => realpathSync(path));
 const here = name => fileURLToPath(new URL(name, import.meta.url));
 const dir = join(realpathSync(options.dir), 'save');
@@ -56,18 +58,25 @@ say(`made by plain: ${sizes(base)}; ${first.crowd} more branches with ${common.c
 const work = { ...common, module: BUILD, until: BURST_FROM + BURST - 40, create: false };
 const savesOf = said => { const all = said.filter(line => line.ok && line.i >= BURST_FROM - 1); return all.filter((line, n) => n && line.ok.state !== all[n - 1].ok.state).map(line => line.i); };
 clone(base, join(dir, 'whole'));
-const [SAVE] = savesOf(write({ ...work, store: join(dir, 'whole'), acks: join(dir, 'whole-acks') }));
+const undisturbed = write({ ...work, store: join(dir, 'whole'), acks: join(dir, 'whole-acks') });
+const [SAVE] = savesOf(undisturbed);
+const grows = said => { const all = said.filter(line => line.ok && line.i >= BURST_FROM - 1); return all.filter((line, n) => n && line.ok.idx !== all[n - 1].ok.idx).map(line => line.i); };
+const IDX = grows(undisturbed)[0];
 rmSync(join(dir, 'whole'), { recursive: true, force: true });
 if (!(SAVE > BURST_FROM + 1000 && SAVE % 10 === 0)) throw new Error(`the first save in the burst came at call ${SAVE}, so nothing here would test what it is for`);
-const [before, after, later] = ['before', 'after', 'later'].map(name => join(dir, name));
+const RECORDS = 'records.idx';
+const copies = {};
+const copyAt = i => (copies[i] ??= join(dir, `at-${i}`));
+const [before, after, later] = [SAVE - 1, SAVE, SAVE + 9].map(copyAt);
+const [idxBefore, idxAfter, idxLater] = IDX ? [IDX - 1, IDX, IDX + 9].map(copyAt) : [];
 const store = join(dir, 'store');
 const record = join(dir, 'calls');
 const acks = join(dir, 'acks');
 clone(base, store);
 const traced = process.platform === 'linux';
-const said = write({ ...work, store, acks, until: SAVE + 10, copies: { [SAVE - 1]: before, [SAVE]: after, [SAVE + 9]: later } },
+const said = write({ ...work, store, acks, until: Math.max(SAVE, IDX ?? 0) + 10, copies },
   traced ? ['strace', '-f', '-y', '-s', '0', '-o', record, '-e', 'trace=write,writev,pwrite64,ftruncate,fsync,fdatasync,rename,renameat,renameat2'] : []);
-if (String(savesOf(said)) !== String(SAVE)) throw new Error(`the second run saved at ${savesOf(said)}, not at ${SAVE}`);
+if (String(savesOf(said)) !== String(SAVE) || grows(said)[0] !== IDX) throw new Error(`the second run saved at ${savesOf(said)} and extended records.idx at ${grows(said)}, not at ${SAVE} and ${IDX}`);
 const logAfter = i => said.find(line => line.ok && line.i === i).ok.log;
 for (const [copy, i] of [[before, SAVE - 1], [after, SAVE], [later, SAVE + 9]]) if (size(join(copy, LOG)) !== logAfter(i)) throw new Error(`the copy after call ${i} holds another log than the call left`);
 const same = (one, two) => readFileSync(one).equals(readFileSync(two));
@@ -75,6 +84,8 @@ for (const name of [STATE, INDEX, BRANCHES]) if (same(join(before, name), join(a
 for (const name of [STATE, INDEX]) if (!same(join(after, name), join(later, name))) throw new Error(`${name} changed without a save`);
 say(`the build saved ${SAVE - BURST_FROM + 1} updates after its last save; before: ${sizes(before)}; after: ${sizes(after)}`);
 
+const idxAt = i => said.find(line => line.ok && line.i === i).ok.idx;
+if (IDX) say(`records.idx went from ${idxAt(IDX - 1)} to ${idxAt(IDX)} bytes at call ${IDX}, with ${IDX - BURST_FROM + 1} updates in the burst by then`);
 let failed = 0;
 const outcomes = {};
 const count = name => { outcomes[name] = (outcomes[name] ?? 0) + 1; };
@@ -97,6 +108,10 @@ if (traced) {
   const final = renames.findLast(n => basename(events[n].to) === STATE);
   const shown = events.slice(Math.max(0, final - 4), final + 16).map(event => (event.call === 'rename' ? `rename to ${basename(event.to)}` : `${event.call} ${short(event.path)}`)).filter((text, n, all) => text !== all[n - 1]);
   say(`${renames.length} renames recorded, ${wrong.length} without the file, the log or the directory synced in time; the save: ${shown.join(', ')}`);
+  const index = events.flatMap((event, n) => (event.call === 'write' && event.path === join(store, RECORDS) ? [n] : []));
+  const early = index.filter(n => lastOn(join(store, LOG), n) !== 'sync');
+  if (IDX) say(`${index.length} writes to records.idx recorded, ${early.length} of them before the log was synced`);
+  if (early.length || (IDX && !index.length)) { failed++; count('BAD records.idx was written ahead of the log'); }
   if (wrong.length || !renames.length) { failed++; count('BAD the order of syncs and renames'); }
 }
 
@@ -105,17 +120,17 @@ function zero(path, from, to) {
   writeSync(file, Buffer.alloc(to - from), 0, to - from, from);
   closeSync(file);
 }
-/** Puts `source` at `to` as a disk could hold it that got only part of it. */
-function part(source, to, shape, r) {
+/** Puts `source` at `to` as a disk could hold it that got only part of what lies after `start`. */
+function part(source, to, shape, r, start = 0) {
   rmSync(to, { force: true });
   if (shape === 'absent') return 'absent';
   if (shape === 'empty') { writeFileSync(to, ''); return 'empty'; }
   copyFileSync(source, to, constants.COPYFILE_FICLONE);
   const all = size(to);
-  const at = shape === 'short' ? Math.max(1, all - 1 - r.int(4000)) : 1 + r.int(all - 1);
+  const at = shape === 'short' ? Math.max(start + 1, all - 1 - r.int(4000)) : start + 1 + r.int(all - start - 1);
   if (shape === 'cut' || shape === 'short' || shape === 'zeros') truncateSync(to, at);
   if (shape === 'zeros') truncateSync(to, all);
-  if (shape === 'hole') { const page = Math.floor(at / 4096) * 4096; zero(to, page, Math.min(page + 4096, all)); return `one page of zeros at ${page} of ${all}`; }
+  if (shape === 'hole') { const page = Math.max(start, Math.floor(at / 4096) * 4096); zero(to, page, Math.min(Math.floor(at / 4096) * 4096 + 4096, all)); return `one page of zeros at ${page} of ${all}`; }
   return shape === 'whole' ? 'whole' : `${shape} at ${at} of ${all}`;
 }
 /** Damages the end of a log from `kept`, its length at the last sync. */
@@ -130,7 +145,7 @@ function tail(path, kept, mode, r) {
 }
 
 const images = [];
-const image = (group, name, from, to, make, strict = true) => images.push({ group, name, from, to, make, strict });
+const image = (group, name, from, to, make, strict = true, turns = false) => images.push({ group, name, from, to, make, strict, turns });
 const pick = (target, names, source) => { for (const name of names) { rmSync(join(target, name)); copyFileSync(join(source, name), join(target, name), constants.COPYFILE_FICLONE); } };
 const PARTS = ['absent', 'empty', 'cut', 'short', 'zeros', 'hole', 'whole'];
 for (const shape of PARTS) {
@@ -144,6 +159,20 @@ for (const mode of ['whole', 'lost', ...Array(4).fill(['cut', 'zeros', 'hole']).
 }
 for (const mode of ['whole', 'lost', ...Array(2).fill(['cut', 'zeros', 'hole']).flat()]) {
   image('just after the save', `log ${mode}`, mode === 'whole' ? SAVE + 9 : SAVE, SAVE + 9, (target, r) => { clone(later, target); return tail(join(target, LOG), logAfter(SAVE), mode, r); }, mode !== 'hole');
+}
+if (IDX) {
+  const idx = (name, make) => image('records.idx just extended', name, IDX, IDX, (target, r) => { clone(idxAfter, target); return make(join(target, RECORDS), r); }, true, true);
+  for (const shape of ['absent', 'empty', 'whole']) idx(shape, to => part(join(idxAfter, RECORDS), to, shape));
+  idx('as it was before', to => { rmSync(to); copyFileSync(join(idxBefore, RECORDS), to); });
+  for (const shape of ['cut', 'short', 'zeros', 'hole', 'hole']) idx(`its newest part, ${shape}`, (to, r) => part(join(idxAfter, RECORDS), to, shape, r, idxAt(IDX - 1)));
+  for (const shape of ['cut', 'zeros', 'hole', 'hole']) idx(`anywhere, ${shape}`, (to, r) => part(join(idxAfter, RECORDS), to, shape, r));
+  for (const mode of ['lost', 'cut', 'zeros', 'hole']) for (const shape of ['whole', 'hole']) {
+    image('nine calls after records.idx was extended', `log ${mode}, records.idx ${shape}`, IDX, IDX + 9, (target, r) => {
+      clone(idxLater, target);
+      return `${tail(join(target, LOG), logAfter(IDX), mode, r)}; ${part(join(idxLater, RECORDS), join(target, RECORDS), shape, r, idxAt(IDX - 1))}`;
+    }, mode !== 'hole', true);
+  }
+  image('beyond a power cut: records.idx from a later moment than the rest', 'swapped', IDX - 1, IDX - 1, target => { clone(idxBefore, target); pick(target, [RECORDS], idxAfter); }, false, true);
 }
 // These can't happen while the disk keeps what it said it had synced. A store may refuse them, but not show less and stay silent.
 image('beyond a power cut: state.bin old, state-indexes.bin new', 'swapped', SAVE, SAVE, target => { clone(after, target); pick(target, [STATE, BRANCHES], before); }, false);
@@ -159,6 +188,7 @@ const verdict = got => got.aborted ? ['ended the process', got.aborted] : got.re
   : got.readError ? ['a call threw', got.readError] : got.later ? ['WRONG AFTER WORKING ON', got.later] : got.closeError ? ['close threw', got.closeError] : ['right', null];
 const bad = [];
 for (const [n, one] of images.entries()) {
+  if (options.only && !options.only.split(',').some(words => `${one.group}: ${one.name}`.includes(words))) continue;
   const source = join(dir, 'image');
   rmSync(source, { recursive: true, force: true });
   const how = one.make(source, rng(`${options.seed}/${n}`, 0));
@@ -166,7 +196,7 @@ for (const [n, one] of images.entries()) {
     const target = join(dir, `by-${who}`);
     rmSync(target, { recursive: true, force: true });
     clone(source, target);
-    const got = check(module, target, one);
+    const got = check(module, target, one, one.turns ? { turns: who === 'build' ? [PLAIN, BUILD] : [BUILD, PLAIN] } : {});
     const [short, detail] = verdict(got);
     say(`${one.group}: ${one.name}${how ? ` (${how})` : ''}, opened by ${who}: ${short}${detail ? `: ${detail}` : ''}; calls ${got.shows ?? '?'} of ${one.from} to ${one.to}; ${got.openMs} ms, ${got.peakMiB} MiB${got.rebuilt ? `; indexes registered again: ${got.rebuilt}` : ''}`);
     count(`${one.group}${one.strict ? '' : `, ${one.name}`}, opened by ${who}: ${short}${got.rebuilt ? ', an index had to be registered again' : ''}`);

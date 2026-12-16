@@ -44,7 +44,6 @@ const { status } = spawnSync(...node('./writer.mjs', first, { stdio: 'inherit' }
 if (status !== 0) throw new Error(`making the store ended with ${status}`);
 common.base = lines(first).find(line => line.made).made;
 say(`made by plain: ${sizes(base)}`);
-const names = new Set(readdirSync(base));
 const indexSize = statSync(join(base, 'state-indexes.bin')).size;
 
 const check = (config, module, store) => {
@@ -96,7 +95,7 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
         if (round === 'between' && ino(state) !== was[0]) { hit = ino(index) === was[1] ? 'state.bin new, state-indexes.bin old' : 'missed: both are new'; break; }
         if (round === 'after' && ino(index) !== was[1]) { hit = 'both are new'; break; }
         if (round === 'index') {
-          const size = Math.max(0, ...readdirSync(store).filter(file => !names.has(file)).map(file => { try { return statSync(join(store, file)).size; } catch { return 0; } }));
+          const size = Math.max(0, ...readdirSync(store).filter(file => file.startsWith('.chronicle-checkpoint-')).map(file => { try { return statSync(join(store, file)).size; } catch { return 0; } }));
           if (size >= indexSize * share) { hit = `${size} bytes into the new state-indexes.bin of about ${indexSize}`; break; }
         }
       }
