@@ -2646,8 +2646,10 @@ impl Store {
 
     /// Let the current branch search a JSON field, named by a JSON pointer, of
     /// every item in a list state. Registering reads nothing: the field's
-    /// first search reads the list, and a later one reads only the parts of it
-    /// that writes changed since. Registering again changes nothing.
+    /// first search reads the list. While the list stays in the state cache, a
+    /// later one reads only the parts of it that writes changed since.
+    /// Registering a field again as the same kind changes nothing, and as
+    /// another kind replaces it.
     ///
     /// Unlike state registration, this doesn't checkpoint before returning: a
     /// crash before the next checkpoint loses only the registration. A query
@@ -2684,10 +2686,9 @@ impl Store {
     /// Returns `None` if the current branch hasn't registered the field as a
     /// `Number` (a branch starts with no registered fields, whatever its
     /// parent has), or if the state's value isn't a list of JSON items. That
-    /// is distinct from `Some(vec![])`, which says that nothing matched. A
-    /// caller that gets `None` for a field it expects calls
-    /// `register_state_field_index` again. An error is a failed read of the
-    /// log.
+    /// is distinct from `Some(vec![])`, which says that nothing matched.
+    /// `register_state_field_index` helps in the first case and not in the
+    /// second. An error is a NaN bound or a failed read of the log.
     #[allow(clippy::too_many_arguments)]
     pub fn query_state_index_range(
         &self,
@@ -3312,8 +3313,9 @@ impl Store {
     /// it once this call's checkpoint has saved the deletion: its cached
     /// state values, registered fields and chain heads, so neither memory nor
     /// `state.bin` keeps growing with branches that no longer exist. The last
-    /// two leave their files at the next `sync`. Records the branch wrote stay
-    /// in the append-only log.
+    /// two leave their files at the next `sync`, and stay there unused if the
+    /// process dies before it. Records the branch wrote stay in the
+    /// append-only log.
     ///
     /// If the checkpoint fails, the error is returned and the branch is
     /// still there, with what the store held for it. See [`Store::sync`] for
@@ -3591,8 +3593,9 @@ impl Store {
         self.state.checkpoint_encode_count()
     }
 
-    /// Drop every cached materialized state value. The next read of each
-    /// state rebuilds it from the log. For tests and memory pressure; never
+    /// Drop every cached materialized state value, and the field values that
+    /// searches found. The next read of each state rebuilds it from the log.
+    /// For tests and memory pressure; never
     /// needed for correctness.
     pub fn clear_state_caches(&self) {
         self.state.clear_cache()
@@ -4621,13 +4624,15 @@ mod tests {
         );
         assert!(decodes() > 0, "the counter sees the first search read the slot");
 
+        let last_two = || {
+            RECORD_DECODES.with(|decodes| decodes.set(0));
+            let found = store.query_state_index_range("messages", "/v", Some(62.0), None, None, None, false);
+            assert_eq!(found.unwrap(), Some(vec![62, 63]));
+            decodes()
+        };
+        assert_eq!(last_two(), 0, "a second search reads nothing");
         store.clear_state_caches();
-        RECORD_DECODES.with(|decodes| decodes.set(0));
-        assert_eq!(
-            store.query_state_index_range("messages", "/v", Some(62.0), None, None, None, false).unwrap(),
-            Some(vec![62, 63])
-        );
-        assert_eq!(decodes(), 0);
+        assert!(last_two() > 0, "clearing the caches forgets the field's values too");
     }
 
     #[test]
