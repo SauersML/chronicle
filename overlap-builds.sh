@@ -5,12 +5,15 @@ cd "$GITHUB_WORKSPACE"
 git clone -q https://github.com/anima-research/context-manager.git src
 cd src
 git fetch -q origin refs/pull/511/head refs/pull/530/head refs/pull/538/head refs/pull/540/head
+git fetch -q origin f21b50e2e529699a4c69bc0105b540af43588ff4 e89ef44f7af402a4e99ca44d26ba03ae98da9b8c
 mkdir -p ../b
-for b in "${@:2}"; do
+for b in $(printf '%s\n' "${@:2}" | sort -u); do
   case $b in
     inst) at=v0.25.1 ;;
     main) at=72f5d9ff66aae1577adda15aeb821b7ae22458b5 ;;
     ER|p538|p538a|p538a530) at=5a07c389d75e42f40a0470088f9f3cd65ba9d3da ;;
+    f21) at=f21b50e2e529699a4c69bc0105b540af43588ff4 ;;
+    e89) at=e89ef44f7af402a4e99ca44d26ba03ae98da9b8c ;;
     p540) at=11e067205502f16b4088b345efc1fbd10dc2a0e6 ;;
   esac
   git worktree add -q --detach "../b/$b" "$at"

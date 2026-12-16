@@ -57,7 +57,7 @@ jobs:
     if: ${{ !cancelled() && contains(github.event.head_commit.message, '[overlap]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy: { fail-fast: false, max-parallel: 2, matrix: { go: [ 'live main', 'live ER' ] } }
+    strategy: { fail-fast: false, max-parallel: 3, matrix: { go: [ 'late main', 'late e89', 'four main', 'four f21', 'four e89', 'run e89', 'sizes e89' ] } }
     env: { GIT_AUTHOR_NAME: probe, GIT_AUTHOR_EMAIL: probe@example.invalid, GIT_COMMITTER_NAME: probe, GIT_COMMITTER_EMAIL: probe@example.invalid }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -67,4 +67,4 @@ jobs:
       - name: builds
         run: bash probe/overlap-builds.sh ${{ matrix.go }}
       - name: sessions
-        run: node probe/overlap.mjs ${{ matrix.go }}
+        run: bash probe/overlap-go.sh ${{ matrix.go }}
