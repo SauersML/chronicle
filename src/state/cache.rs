@@ -21,7 +21,7 @@
 //! few entries, and the two versions keep sharing every untouched chunk.
 
 use super::field_index::{ChunkValues, FieldIndexKind, FieldValues};
-use super::places::Table;
+use super::places::{self, Table};
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use lru::LruCache;
@@ -292,7 +292,8 @@ pub(super) fn reserialized(item: &[u8]) -> Option<Vec<u8>> {
 
 #[derive(Debug, Default)]
 struct Chunk {
-    items: Vec<Item>,
+    /// Empty until `StateItems::load` reads them from `table`.
+    items: OnceLock<Vec<Item>>,
     /// The values searches read from these items, by field. They go when the
     /// items change, and a copy of the chunk, made to be changed, has none.
     fields: Mutex<Vec<(String, FieldIndexKind, Arc<FieldValues>)>>,
@@ -307,11 +308,9 @@ impl Clone for Chunk {
 }
 
 impl Chunk {
-    fn items_mut(self: &mut Arc<Self>) -> &mut Vec<Item> {
-        let chunk = Arc::make_mut(self);
-        chunk.fields.get_mut().clear();
-        chunk.table.take();
-        &mut chunk.items
+    /// The items, once they are loaded.
+    fn items(&self) -> &[Item] {
+        self.items.get().map_or(&[], Vec::as_slice)
     }
 
     /// A field's values in these items, whose bytes `read` gives.
@@ -375,7 +374,7 @@ impl StateItems {
     pub(super) fn from_items<'a>(items: impl Iterator<Item = &'a [u8]>, canonical: bool) -> Self {
         let mut out = StateItems { canonical, joins_exactly: canonical, ..Self::default() };
         for item in items {
-            out.push(Item::Held(Arc::from(item)));
+            out.push(Item::Held(Arc::from(item))).expect("nothing is read from a log");
         }
         out
     }
@@ -408,7 +407,8 @@ impl StateItems {
     /// The items at `indexes`, `None` for one past the end. Read in the order
     /// the log has them.
     pub(super) fn get_many(&self, indexes: &[usize]) -> Result<Vec<Option<Vec<u8>>>> {
-        let mut wanted: Vec<(usize, &Item)> = indexes.iter().filter_map(|&i| Some((i, self.item(i)?))).collect();
+        let wanted = indexes.iter().filter_map(|&i| Some(self.item(i).transpose()?.map(|item| (i, item))));
+        let mut wanted = wanted.collect::<Result<Vec<(usize, &Item)>>>()?;
         wanted.sort_by_key(|(i, item)| (if let Item::Logged { offset, .. } = item { *offset } else { 0 }, *i));
         wanted.dedup_by_key(|(i, _)| *i);
         let mut text = Vec::new();
@@ -465,22 +465,52 @@ impl StateItems {
         self.canonical
     }
 
-    pub(super) fn item(&self, index: usize) -> Option<&Item> {
-        self.chunks.get(index / CHUNK)?.items.get(index % CHUNK)
+    pub(super) fn item(&self, index: usize) -> Result<Option<&Item>> {
+        Ok(self.entries(index, index.saturating_add(1))?.next())
     }
 
-    /// The items by chunk, with where the log holds the chunk's table.
-    pub(super) fn blocks(&self) -> impl Iterator<Item = (&[Item], Option<&Table>)> {
-        self.chunks.iter().map(|chunk| (&chunk.items[..], chunk.table.get()))
+    /// Where the log holds each chunk's table, if it holds one.
+    pub(super) fn tables(&self) -> impl Iterator<Item = Option<&Table>> {
+        self.chunks.iter().map(|chunk| chunk.table.get())
     }
 
-    /// Append up to `CHUNK` items whose table the log holds.
-    pub(super) fn push_block(&mut self, items: Vec<Item>, table: Table) {
+    /// Append a list copy's blocks, each with how many items its table names.
+    /// Where they begin with a chunk, a table is read once an item is asked for.
+    pub(super) fn push_blocks(&mut self, blocks: Vec<(Table, usize)>) -> Result<()> {
         if self.len % CHUNK != 0 {
-            return items.into_iter().for_each(|item| self.push(item));
+            let log = self.log.as_deref().ok_or(StoreError::NotInitialized)?;
+            return places::read_tables(log, &blocks)?.into_iter().flatten().try_for_each(|item| self.push(item));
         }
-        self.len += items.len();
-        self.chunks.push(Arc::new(Chunk { items, table: table.into(), ..Chunk::default() }));
+        for (table, count) in blocks {
+            self.len += count;
+            self.chunks.push(Arc::new(Chunk { table: table.into(), ..Chunk::default() }));
+        }
+        Ok(())
+    }
+
+    /// Read the items of those `chunks` that have only their table so far.
+    fn load(&self, chunks: Range<usize>) -> Result<()> {
+        let unread = chunks.filter(|&i| self.chunks[i].items.get().is_none());
+        let (unread, blocks): (Vec<usize>, Vec<(Table, usize)>) = unread
+            .filter_map(|i| Some((i, (*self.chunks[i].table.get()?, CHUNK.min(self.len - i * CHUNK)))))
+            .unzip();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        let log = self.log.as_deref().ok_or(StoreError::NotInitialized)?;
+        for (i, items) in unread.into_iter().zip(places::read_tables(log, &blocks)?) {
+            let _ = self.chunks[i].items.set(items);
+        }
+        Ok(())
+    }
+
+    /// A chunk's items, to change them.
+    fn items_mut(&mut self, chunk: usize) -> Result<&mut Vec<Item>> {
+        self.load(chunk..chunk + 1)?;
+        let chunk = Arc::make_mut(&mut self.chunks[chunk]);
+        chunk.fields.get_mut().clear();
+        chunk.table.take();
+        chunk.items.get_mut().ok_or(StoreError::NotInitialized)
     }
 
     /// Note where a copy of this list put the table of each chunk.
@@ -490,15 +520,18 @@ impl StateItems {
         }
     }
 
-    fn entries(&self, start: usize, end: usize) -> impl Iterator<Item = &Item> + '_ {
+    /// Items `start..end`, clamped to the length.
+    pub(super) fn entries(&self, start: usize, end: usize) -> Result<impl Iterator<Item = &Item> + '_> {
         let end = end.min(self.len);
-        (start.min(end)..end).map(move |i| &self.chunks[i / CHUNK].items[i % CHUNK])
+        let start = start.min(end);
+        self.load(start / CHUNK..end.div_ceil(CHUNK))?;
+        Ok((start..end).map(move |i| &self.chunks[i / CHUNK].items()[i % CHUNK]))
     }
 
     /// Append items `start..end`, clamped to the length, to `text` with commas
     /// between them. Returns where each one is in it.
     pub(super) fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
-        self.read_items(&(start..).zip(self.entries(start, end)).collect::<Vec<_>>(), text)
+        self.read_items(&(start..).zip(self.entries(start, end)?).collect::<Vec<_>>(), text)
     }
 
     /// `read_into` for any items, each with its index.
@@ -591,8 +624,8 @@ impl StateItems {
             let mut text = Vec::new();
             let spans = self.read_into(i * CHUNK, (i + 1) * CHUNK, &mut text).ok()?;
             let mut unchanged = true;
-            let mut items = Vec::with_capacity(chunk.items.len());
-            for (item, span) in chunk.items.iter().zip(spans) {
+            let mut items = Vec::with_capacity(chunk.items().len());
+            for (item, span) in chunk.items().iter().zip(spans) {
                 let bytes = reserialized(&text[span.clone()])?;
                 if bytes == text[span] {
                     items.push(item.clone());
@@ -604,7 +637,7 @@ impl StateItems {
             chunks.push(if unchanged {
                 Arc::clone(chunk)
             } else {
-                Arc::new(Chunk { items, ..Chunk::default() })
+                Arc::new(Chunk { items: items.into(), ..Chunk::default() })
             });
         }
         Some(StateItems {
@@ -617,41 +650,41 @@ impl StateItems {
         })
     }
 
-    pub(super) fn push(&mut self, item: Item) {
-        match self.chunks.last_mut() {
-            Some(last) if last.items.len() < CHUNK => last.items_mut().push(item),
-            _ => {
-                let mut items = Vec::with_capacity(16);
-                items.push(item);
-                self.chunks.push(Arc::new(Chunk { items, ..Chunk::default() }));
-            }
+    pub(super) fn push(&mut self, item: Item) -> Result<()> {
+        if self.len % CHUNK == 0 {
+            let mut items = Vec::with_capacity(16);
+            items.push(item);
+            self.chunks.push(Arc::new(Chunk { items: items.into(), ..Chunk::default() }));
+        } else {
+            self.items_mut(self.chunks.len() - 1)?.push(item);
         }
         self.len += 1;
+        Ok(())
     }
 
     /// Replace the item at `index`. Returns `false` if out of range.
-    pub(super) fn set(&mut self, index: usize, item: Item) -> bool {
+    pub(super) fn set(&mut self, index: usize, item: Item) -> Result<bool> {
         if index >= self.len {
-            return false;
+            return Ok(false);
         }
-        self.chunks[index / CHUNK].items_mut()[index % CHUNK] = item;
-        true
+        self.items_mut(index / CHUNK)?[index % CHUNK] = item;
+        Ok(true)
     }
 
     /// Remove `start..end`, clamped to the length exactly as a `Redact`
     /// operation is when a state is materialized.
-    pub(super) fn remove_range(&mut self, start: usize, end: usize) {
+    pub(super) fn remove_range(&mut self, start: usize, end: usize) -> Result<()> {
         let start = start.min(self.len);
         let end = end.min(self.len);
         if start >= end {
-            return;
+            return Ok(());
         }
         // Chunks wholly before `start` are kept (and stay shared); the rest
         // is re-chunked from the surviving items.
         let keep_chunks = start / CHUNK;
         let kept = keep_chunks * CHUNK;
         let tail: Vec<Item> = self
-            .entries(kept, self.len)
+            .entries(kept, self.len)?
             .enumerate()
             .filter(|(i, _)| {
                 let index = kept + i;
@@ -661,9 +694,7 @@ impl StateItems {
             .collect();
         self.chunks.truncate(keep_chunks);
         self.len = kept;
-        for item in tail {
-            self.push(item);
-        }
+        tail.into_iter().try_for_each(|item| self.push(item))
     }
 }
 
@@ -808,18 +839,18 @@ mod tests {
         for step in 0..9000 {
             match next(100) {
                 0..=84 => {
-                    items.push(item(step));
+                    items.push(item(step)).unwrap();
                     model.push(format!("{step}"));
                 }
                 85..=94 if !model.is_empty() => {
                     let i = next(model.len());
-                    assert!(items.set(i, item(step + 1_000_000)));
+                    assert!(items.set(i, item(step + 1_000_000)).unwrap());
                     model[i] = format!("{}", step + 1_000_000);
                 }
                 95..=99 => {
                     let start = next(model.len() + 3);
                     let end = start + next(6);
-                    items.remove_range(start, end);
+                    items.remove_range(start, end).unwrap();
                     let s = start.min(model.len());
                     let e = end.min(model.len());
                     if s < e {
@@ -839,7 +870,7 @@ mod tests {
             assert_eq!(at(&items, i), expected.as_bytes());
         }
         assert_eq!(items.get(model.len()).unwrap(), None);
-        assert!(!items.set(model.len(), item(0)));
+        assert!(!items.set(model.len(), item(0)).unwrap());
         let json = |start, end| String::from_utf8(items.to_json(start, end).unwrap()).unwrap();
         assert_eq!(json(CHUNK - 2, CHUNK + 3), format!("[{}]", model[CHUNK - 2..CHUNK + 3].join(",")));
         assert_eq!(json(model.len() - 1, usize::MAX), format!("[{}]", model.last().unwrap()));
@@ -855,11 +886,11 @@ mod tests {
     fn state_items_versions_share_chunks() {
         let mut base = StateItems::from_items(std::iter::empty(), true);
         for i in 0..(CHUNK * 4 + 10) {
-            base.push(item(i));
+            base.push(item(i)).unwrap();
         }
         let mut child = base.clone();
-        child.push(item(999_999));
-        child.set(CHUNK + 5, item(888_888));
+        child.push(item(999_999)).unwrap();
+        child.set(CHUNK + 5, item(888_888)).unwrap();
 
         // Chunks 0, 2 and 3 are the same allocations; 1 (edited) and 4
         // (appended to) were copied — as pointers, the items are shared.
@@ -869,14 +900,14 @@ mod tests {
         for i in [1, 4] {
             assert!(!Arc::ptr_eq(&base.chunks[i], &child.chunks[i]));
         }
-        assert!(same(&base.chunks[1].items[0], &child.chunks[1].items[0]));
+        assert!(same(&base.chunks[1].items()[0], &child.chunks[1].items()[0]));
         assert_eq!(base.len() + 1, child.len());
         assert_eq!(at(&base, CHUNK + 5), format!("{}", CHUNK + 5).as_bytes());
         assert_eq!(at(&child, CHUNK + 5), b"888888");
 
         // A redact keeps the chunks before it shared.
         let mut redacted = base.clone();
-        redacted.remove_range(CHUNK * 2 + 1, CHUNK * 2 + 4);
+        redacted.remove_range(CHUNK * 2 + 1, CHUNK * 2 + 4).unwrap();
         assert!(Arc::ptr_eq(&base.chunks[0], &redacted.chunks[0]));
         assert!(Arc::ptr_eq(&base.chunks[1], &redacted.chunks[1]));
         assert_eq!(redacted.len(), base.len() - 3);
@@ -887,14 +918,14 @@ mod tests {
         let values = |items: &StateItems| items.field_values("", FieldIndexKind::Number).unwrap();
         let mut items = StateItems::from_items(std::iter::empty(), true);
         for i in 0..(CHUNK * 3 + 10) {
-            items.push(item(i));
+            items.push(item(i)).unwrap();
         }
         let before = values(&items);
         // The first write changes a chunk nothing else holds, the second one
         // that the version before it still shares.
-        items.push(item(7));
+        items.push(item(7)).unwrap();
         let parent = items.clone();
-        items.set(CHUNK + 5, item(7));
+        items.set(CHUNK + 5, item(7)).unwrap();
         let after = values(&items);
         for (i, kept) in [true, false, true, false].into_iter().enumerate() {
             assert_eq!(Arc::ptr_eq(&before[i], &after[i]), kept, "chunk {i}");
@@ -905,7 +936,7 @@ mod tests {
         let last = CHUNK as u32 * 3 + 10;
         assert_eq!(sevens(&items), [7, CHUNK as u32 + 5, last]);
         assert_eq!(sevens(&parent), [7, last]);
-        items.remove_range(0, 8);
+        items.remove_range(0, 8).unwrap();
         assert_eq!(sevens(&items), [CHUNK as u32 - 3, last - 8]);
         // A field read as one kind isn't served as the other.
         assert!(matches!(*items.field_values("", FieldIndexKind::String).unwrap()[0], FieldValues::Strings(ref s) if s.is_empty()));
@@ -934,7 +965,7 @@ mod tests {
         assert!(Arc::ptr_eq(&value.chunks[0], &first.chunks[0]));
         assert!(Arc::ptr_eq(&value.chunks[1], &first.chunks[1]));
         assert!(!Arc::ptr_eq(&value.chunks[2], &first.chunks[2]));
-        assert!(same(&value.chunks[2].items[0], &first.chunks[2].items[0]));
+        assert!(same(&value.chunks[2].items()[0], &first.chunks[2].items()[0]));
         assert_eq!(at(&first, CHUNK * 2 + 1), b"{\"b\":2,\"a\":1}");
         assert_eq!(at(&first, CHUNK * 2 + 3), b"100.0");
         // The original is untouched.

@@ -110,36 +110,40 @@ impl List<'_> {
         (tables.len() == self.count.div_ceil(CHUNK)).then_some(tables)
     }
 
-    /// The list's items by block, each where the log holds it.
-    pub(super) fn read(
-        &self,
-        log: &RecordLog,
-        payload: &[u8],
-        payload_at: u64,
-    ) -> Result<Vec<(Table, Vec<Item>)>> {
-        let unreadable = || StoreError::Corruption("a list copy names its items in no form this build reads".into());
+    /// The list's blocks: where the log holds each one's table, and how many
+    /// items that names.
+    pub(super) fn blocks(&self, payload: &[u8], payload_at: u64) -> Result<Vec<(Table, usize)>> {
         let tables = self.tables(payload, payload_at).ok_or_else(unreadable)?;
-        let mut blocks = Vec::with_capacity(tables.len());
-        // Tables that one copy wrote stand side by side: one read takes them.
-        for side_by_side in tables.chunk_by(|a, b| a.at + u64::from(a.len) == b.at) {
-            let mut bytes = vec![0; side_by_side.iter().map(|table| table.len as usize).sum()];
-            log.read_range(side_by_side[0].at, &mut bytes)?;
-            let mut rest = &bytes[..];
-            for table in side_by_side {
-                let bytes;
-                (bytes, rest) = rest.split_at(table.len as usize);
-                let count = CHUNK.min(self.count - blocks.len() * CHUNK);
-                let items = if crc32fast::hash(bytes) == table.crc {
-                    table.items(bytes, count).ok_or_else(unreadable)?
-                } else {
-                    // Only these items are lost, and the list says so when one is read.
-                    vec![Item::Lost { at: table.at }; count]
-                };
-                blocks.push((*table, items));
-            }
-        }
-        Ok(blocks)
+        let count = |i| CHUNK.min(self.count - i * CHUNK);
+        Ok(tables.into_iter().enumerate().map(|(i, table)| (table, count(i))).collect())
     }
+}
+
+fn unreadable() -> StoreError {
+    StoreError::Corruption("a list copy names its items in no form this build reads".into())
+}
+
+/// The items of each block, given where the log holds its table and how many
+/// items that names.
+pub(super) fn read_tables(log: &RecordLog, blocks: &[(Table, usize)]) -> Result<Vec<Vec<Item>>> {
+    let mut read = Vec::with_capacity(blocks.len());
+    // Tables that one copy wrote stand side by side: one read takes them.
+    for side_by_side in blocks.chunk_by(|(a, _), (b, _)| a.at + u64::from(a.len) == b.at) {
+        let mut bytes = vec![0; side_by_side.iter().map(|(table, _)| table.len as usize).sum()];
+        log.read_range(side_by_side[0].0.at, &mut bytes)?;
+        let mut rest = &bytes[..];
+        for (table, count) in side_by_side {
+            let bytes;
+            (bytes, rest) = rest.split_at(table.len as usize);
+            read.push(if crc32fast::hash(bytes) == table.crc {
+                table.items(bytes, *count).ok_or_else(unreadable)?
+            } else {
+                // Only these items are lost, and the list says so when one is read.
+                vec![Item::Lost { at: table.at }; *count]
+            });
+        }
+    }
+    Ok(read)
 }
 
 /// Where the log holds the table of each block of the list copy in `record`,
@@ -164,9 +168,7 @@ pub(crate) fn with_text(
     }
     let list = logged_items::list_in(record).ok_or(StoreError::NotInitialized)?;
     let mut items = StateItems::in_log(log);
-    for (table, block) in list.read(log, &record.payload, RecordLog::payload_offset(record, offset))? {
-        items.push_block(block, table);
-    }
+    items.push_blocks(list.blocks(&record.payload, RecordLog::payload_offset(record, offset))?)?;
     let text = items.to_json(0, items.len())?;
     Ok(match list.copied {
         Copied::Set => StateOperation::Set(text),
@@ -257,10 +259,11 @@ pub(crate) fn snapshot(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<
         return Ok(None);
     };
     let mut copy = Writer::default();
-    for (block, table) in items.blocks() {
+    for table in items.tables() {
+        let (start, end) = (copy.count, items.len().min(copy.count + CHUNK));
         match table {
-            Some(table) => copy.keep(table, block.len()),
-            None => copy.block((copy.count..).zip(block).map(Entry::of))?,
+            Some(table) => copy.keep(table, end - start),
+            None => copy.block((start..).zip(items.entries(start, end)?).map(Entry::of))?,
         }
     }
     Ok(Some(copy.finish(Copied::Snapshot)))
@@ -313,17 +316,20 @@ pub(crate) fn list_copy(
                 if !old.canonical && !block.iter().all(own_spelling) {
                     return Ok(None);
                 }
-                match old.blocks().nth(i) {
-                    Some((items, Some(table))) if items.len() == block.len() => copy.keep(table, block.len()),
-                    Some((items, _)) => copy.block((start..).zip(&items[..block.len()]).map(Entry::of))?,
-                    None => return Ok(None),
+                let end = start + block.len();
+                match old.tables().nth(i).flatten() {
+                    Some(table) if end == old.len().min(start + CHUNK) => copy.keep(table, block.len()),
+                    _ => copy.block((start..).zip(old.entries(start, end)?).map(Entry::of))?,
                 }
                 continue;
             }
         }
 
-        let finder = finder.get_or_insert_with(|| Finder::new(&old));
-        let mut found: Vec<Option<usize>> = block.iter().map(|value| finder.find(value)).collect();
+        let finder = match &mut finder {
+            Some(finder) => finder,
+            None => finder.insert(Finder::new(&old)?),
+        };
+        let mut found = block.iter().map(|value| finder.find(value)).collect::<Result<Vec<Option<usize>>>>()?;
         // A checksum can agree by chance, so the bytes decide.
         let mut first = 0;
         while first < found.len() {
@@ -347,9 +353,9 @@ pub(crate) fn list_copy(
         if !block.iter().zip(&found).all(checked) {
             return Ok(None);
         }
-        copy.block(block.iter().zip(&found).map(|(value, found)| match found.and_then(|i| old.item(i)) {
-            Some(item) => Entry::of((start, item)),
-            None => Ok(Entry::New(value)),
+        copy.block(block.iter().zip(&found).map(|(value, found)| {
+            let item = found.map(|i| old.item(i)).transpose()?.flatten();
+            item.map_or(Ok(Entry::New(value)), |item| Entry::of((start, item)))
         }))?;
     }
     Ok((copy.len() < text.len()).then(|| copy.finish(copied)))
@@ -364,21 +370,23 @@ struct Finder<'a> {
 }
 
 impl<'a> Finder<'a> {
-    fn new(old: &'a StateItems) -> Self {
+    fn new(old: &'a StateItems) -> Result<Self> {
         let mut first = HashMap::with_capacity(old.len());
-        for (i, item) in old.blocks().flat_map(|(items, _)| items).enumerate() {
+        for (i, item) in old.entries(0, old.len())?.enumerate() {
             if let Item::Logged { len, crc, .. } = item {
                 first.entry((*len, *crc)).or_insert(i);
             }
         }
-        Finder { old, first, next: 0 }
+        Ok(Finder { old, first, next: 0 })
     }
 
-    fn find(&mut self, value: &[u8]) -> Option<usize> {
+    fn find(&mut self, value: &[u8]) -> Result<Option<usize>> {
         let key = (value.len() as u32, crc32fast::hash(value));
-        let is_next = matches!(self.old.item(self.next), Some(Item::Logged { len, crc, .. }) if (*len, *crc) == key);
-        let found = if is_next { self.next } else { *self.first.get(&key)? };
-        self.next = found + 1;
-        Some(found)
+        let is_next = matches!(self.old.item(self.next)?, Some(Item::Logged { len, crc, .. }) if (*len, *crc) == key);
+        let found = if is_next { Some(self.next) } else { self.first.get(&key).copied() };
+        if let Some(found) = found {
+            self.next = found + 1;
+        }
+        Ok(found)
     }
 }

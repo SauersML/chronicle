@@ -38,6 +38,8 @@ thread_local! {
     /// How many records this thread has begun to decode, so unit tests can
     /// count the reads a pass over the log makes.
     pub(crate) static RECORD_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many bytes this thread has asked `read_range` for.
+    pub(crate) static RANGE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What an open-time scan of the log found and (if a torn tail was recovered)
@@ -703,6 +705,8 @@ impl RecordLog {
     /// Fill `bytes` from the log at `offset`. No checksum covers a part of a
     /// record, so the caller checks what it reads.
     pub(crate) fn read_range(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        #[cfg(test)]
+        RANGE_BYTES.with(|read| read.set(read.get() + bytes.len() as u64));
         // Reads at a given place share the file. Elsewhere they move its cursor.
         #[cfg(unix)]
         let file = self.file.read();

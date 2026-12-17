@@ -57,7 +57,7 @@ pub(super) fn list_in(record: &Record) -> Option<List<'_>> {
 /// What an operation does to the list, with its items as they are kept.
 enum Change {
     Add(Vec<Item>),
-    AddBlocks(Vec<(Table, Vec<Item>)>),
+    AddBlocks(Vec<(Table, usize)>),
     Remove(usize, usize),
     Replace(usize, Item),
 }
@@ -139,7 +139,7 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64, hold_lone: bool) -> R
             Operation::DeltaSnapshot(text) => list(text).map(Change::Add),
             Operation::List(list) => {
                 copied |= matches!(reach, Reach::Whole);
-                Some(Change::AddBlocks(list.read(log, &record.payload, payload)?))
+                Some(Change::AddBlocks(list.blocks(&record.payload, payload)?))
             }
             Operation::Append(text) => item(text).map(|item| Change::Add(vec![item])),
             Operation::AppendMany(texts) if !texts.is_empty() => {
@@ -164,11 +164,11 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64, hold_lone: bool) -> R
     items.joins_exactly = changed || copied || joins;
     for change in changes.into_iter().rev() {
         match change {
-            Change::Add(added) => added.into_iter().for_each(|item| items.push(item)),
-            Change::AddBlocks(blocks) => blocks.into_iter().for_each(|(table, block)| items.push_block(block, table)),
-            Change::Remove(start, end) => items.remove_range(start, end),
+            Change::Add(added) => added.into_iter().try_for_each(|item| items.push(item))?,
+            Change::AddBlocks(blocks) => items.push_blocks(blocks)?,
+            Change::Remove(start, end) => items.remove_range(start, end)?,
             Change::Replace(index, item) => {
-                if !items.set(index, item) {
+                if !items.set(index, item)? {
                     return Ok(None);
                 }
             }

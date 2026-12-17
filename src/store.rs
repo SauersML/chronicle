@@ -5069,6 +5069,53 @@ mod tests {
     }
 
     #[test]
+    fn a_long_list_reads_the_tables_of_the_blocks_it_is_asked_for() {
+        let bytes_read = |what: &dyn Fn()| {
+            crate::records::RANGE_BYTES.with(|read| read.set(0));
+            what();
+            crate::records::RANGE_BYTES.with(|read| read.get())
+        };
+        let dir = TempDir::new().unwrap();
+        let store = Store::create(test_config(&dir)).unwrap();
+        let (id, strategy) = ("list".to_string(), crate::types::StateStrategy::List);
+        store.register_state(StateRegistration { id, strategy, initial_value: None }).unwrap();
+        let append = |items: std::ops::Range<usize>| {
+            let items = items.map(|n| n.to_string().into_bytes()).collect();
+            store.update_state("list", StateOperation::AppendMany(items)).unwrap();
+        };
+        // Five blocks, whose tables take over 30 kB.
+        append(0..5_000);
+        store.compact_state("list").unwrap();
+
+        store.clear_state_caches();
+        let tail = || assert_eq!(store.get_state_tail("list", 3).unwrap().unwrap(), b"[4997,4998,4999]");
+        let read = bytes_read(&tail);
+        assert!((1..10_000).contains(&read), "the newest items read {read} bytes");
+        let read = bytes_read(&tail);
+        assert!(read < 100, "the table is read once, and not {read} bytes again");
+        let second = || assert_eq!(store.get_state_item("list", 1_024).unwrap().unwrap(), b"1024");
+        let read = bytes_read(&second);
+        assert!((1..10_000).contains(&read), "an item of the second block read {read} bytes");
+
+        // A copy names the tables it doesn't change, and reads the last alone.
+        append(5_000..5_001);
+        store.clear_state_caches();
+        let read = bytes_read(&|| assert!(store.compact_state("list").unwrap().is_some()));
+        assert!((1..10_000).contains(&read), "a copy read {read} bytes");
+
+        // Changed in a block that nobody read, then read whole.
+        store.clear_state_caches();
+        assert_eq!(store.get_state_len("list").unwrap(), Some(5_001));
+        store.update_state("list", StateOperation::Edit { index: 2_050, new_value: b"7".to_vec() }).unwrap();
+        store.update_state("list", StateOperation::Redact { start: 3_000, end: 3_001 }).unwrap();
+        let mut expected: Vec<usize> = (0..5_001).collect();
+        expected[2_050] = 7;
+        expected.remove(3_000);
+        let whole: Vec<usize> = serde_json::from_slice(&store.get_state("list").unwrap().unwrap()).unwrap();
+        assert!(whole == expected);
+    }
+
+    #[test]
     fn a_reopened_store_answers_a_length_without_reading_a_record() {
         use crate::records::RECORD_DECODES;
         let decodes = || RECORD_DECODES.with(|decodes| decodes.get());
