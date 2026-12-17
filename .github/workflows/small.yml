@@ -1,0 +1,36 @@
+name: Tests (throwaway, macOS)
+on:
+  push:
+    branches: [tmp/look-before-the-cut-mac]
+permissions:
+  contents: read
+concurrency:
+  group: look-before-the-cut-mac
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  tests:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - run: |
+          bad=0
+          cargo test --lib --tests --no-fail-fast > all.log 2>&1 || bad=1
+          grep -n -A14 "panicked at\|^error" all.log || true
+          grep -n "FAILED\|test result\|targets\? failed" all.log || true
+          exit $bad
+      - if: always()
+        run: npm ci && npx napi build --platform --features napi-bindings 2>&1 | tail -40
+      - if: always()
+        run: npm test 2>&1 | tail -60
