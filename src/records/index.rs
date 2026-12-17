@@ -132,6 +132,7 @@ struct Block {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct BranchRun {
     branch: BranchId,
+    rows: u32,
     min: u64,
     max: u64,
     /// False where the log holds a sequence of the branch out of order or
@@ -215,13 +216,14 @@ impl Tail {
         let branch = match block.branches.iter().position(|run| run.branch == record.branch) {
             Some(at) => {
                 let run = &mut block.branches[at];
+                run.rows += 1;
                 run.ascending &= sequence > run.max;
                 run.min = run.min.min(sequence);
                 run.max = run.max.max(sequence);
                 at
             }
             None => {
-                let run = BranchRun { branch: record.branch, min: sequence, max: sequence, ascending: true };
+                let run = BranchRun { branch: record.branch, rows: 1, min: sequence, max: sequence, ascending: true };
                 block.branches.push(run);
                 block.branches.len() - 1
             }
@@ -445,6 +447,13 @@ impl RecordIndex {
             *max = (*max).max(Sequence(run.max));
         }
         highest
+    }
+
+    /// How many records a branch has.
+    pub(crate) fn count_on(&self, branch: BranchId) -> u64 {
+        let inner = self.inner.read();
+        let runs = inner.summaries().flat_map(|block| &block.branches);
+        runs.filter(|run| run.branch == branch).map(|run| run.rows as u64).sum()
     }
 
     /// Get the highest sequence for a branch.
@@ -900,6 +909,7 @@ mod tests {
                 .collect();
             assert_eq!(index.max_sequences().get(&branch).copied(), model.keys().max().copied());
             assert_eq!(index.max_sequence(branch), model.keys().max().copied());
+            assert_eq!(index.count_on(branch), log.iter().filter(|record| record.branch == branch).count() as u64);
             for (from, to) in [(None, None), (Some(3), Some(9)), (Some(12), None), (None, Some(1)), (Some(90), None)] {
                 let (from, to) = (from.map(Sequence), to.map(Sequence));
                 for limit in [0, 1, 4, 100] {

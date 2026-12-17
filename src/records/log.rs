@@ -73,6 +73,17 @@ pub struct RecoveryReport {
     /// crash after creating one can leave its updates without it. 0 from
     /// [`RecordLog::recovery`].
     pub updates_on_missing_branches: u64,
+    /// Each branch that the log holds records of and that was made after
+    /// `branches.bin` was saved, so that nothing can read them, with how many
+    /// it holds. The disk brought back an older `branches.bin`, or the store
+    /// was put together from files of different times; a record that isn't
+    /// sealed can also have a damaged branch number. Empty from
+    /// [`RecordLog::recovery`].
+    pub missing_branches: Vec<(BranchId, u64)>,
+    /// One sentence on the records that a sync had saved and the log lacks:
+    /// how many on which branch. `None` when none are missing, and from
+    /// [`RecordLog::recovery`].
+    pub missing: Option<String>,
 }
 
 /// Where the log holds a record.
@@ -214,7 +225,7 @@ impl RecordLog {
     /// Corruption in the *middle* of the log — a bad record with valid records
     /// after it — is NOT auto-recoverable and fails with `StoreError::Corruption`.
     pub fn open_with_sync_interval(path: impl AsRef<Path>, sync_interval: u64) -> Result<Self> {
-        Ok(Self::open_from(path.as_ref(), sync_interval, None)?.0)
+        Ok(Self::open_from(path.as_ref(), sync_interval, None, |_, _| Ok(()))?.0)
     }
 
     /// Open or create the log at `path` with its record index, saved at
@@ -222,7 +233,18 @@ impl RecordLog {
     /// see that the two belong together. The records after them are
     /// validated as [`RecordLog::open`] validates all of them.
     pub(crate) fn open_indexed(path: &Path, index: PathBuf) -> Result<(Self, Arc<RecordIndex>)> {
-        let (log, index) = Self::open_from(path, Self::DEFAULT_SYNC_INTERVAL, Some(index))?;
+        Self::open_checked(path, index, |_, _| Ok(()))
+    }
+
+    /// `open_indexed`, but `check` sees the length of the file and the index
+    /// of the log's whole records before a torn tail is cut off, and no cut
+    /// is made if it refuses.
+    pub(crate) fn open_checked(
+        path: &Path,
+        index: PathBuf,
+        check: impl FnOnce(u64, &RecordIndex) -> Result<()>,
+    ) -> Result<(Self, Arc<RecordIndex>)> {
+        let (log, index) = Self::open_from(path, Self::DEFAULT_SYNC_INTERVAL, Some(index), check)?;
         let index = Arc::new(index);
         let find = Arc::clone(&index);
         log.find_with(move |id| find.get_offset_by_id(id));
@@ -258,7 +280,12 @@ impl RecordLog {
         Ok(Some(record))
     }
 
-    fn open_from(path: &Path, sync_interval: u64, index: Option<PathBuf>) -> Result<(Self, RecordIndex)> {
+    fn open_from(
+        path: &Path,
+        sync_interval: u64,
+        index: Option<PathBuf>,
+        check: impl FnOnce(u64, &RecordIndex) -> Result<()>,
+    ) -> Result<(Self, RecordIndex)> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -311,6 +338,7 @@ impl RecordLog {
         // tail record (crash mid-append) by truncating to the last valid
         // record; fails on mid-log corruption.
         Self::scan_log(&mut file, path, file_size, &index, &mut sealed_from)?;
+        check(file_size, &index)?;
         let valid_len = index.log_end();
         let recovery = if valid_len < file_size {
             let dropped = file_size - valid_len;
@@ -333,6 +361,8 @@ impl RecordLog {
                 unregistered_states: Vec::new(),
                 undecodable_state_updates: 0,
                 updates_on_missing_branches: 0,
+                missing_branches: Vec::new(),
+                missing: None,
             })
         } else {
             None

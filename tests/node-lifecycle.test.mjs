@@ -212,6 +212,7 @@ test('A copy with a torn tail recovers at its own path while the resident stays 
   const copy = keep(JsStore.open({ path: copyPath }));
   const report = copy.recovery();
   assert.deepEqual([report?.droppedBytes > 0, report?.validRecords], [true, 1]);
+  assert.match(report.missing, /the last 1 of branch 'main', after its sequence 1$/);
   assert.deepEqual([copy.getRecord(first.id)?.id, copy.getRecord(last.id)], [first.id, null]);
   assert.deepEqual(copy.getRecordIdsByType('journal'), [first.id]);
 
@@ -222,6 +223,25 @@ test('A copy with a torn tail recovers at its own path while the resident stays 
   const reopened = keep(JsStore.open({ path: residentPath }));
   assert.equal(reopened.recovery(), null);
   assert.deepEqual(reopened.getRecordIdsByType('journal'), [first.id, last.id]);
+});
+
+test('An open names a branch that was made after the branches.bin it finds', (t) => {
+  const { dir, keep } = workspace(t);
+  const path = join(dir, 'store');
+  const store = keep(JsStore.create({ path }));
+  store.sync();
+  const older = readFileSync(join(path, 'branches.bin'));
+  const { id } = store.createBranch('work');
+  store.switchBranch('work');
+  store.appendJson('journal', { n: 1 });
+  store.appendJson('journal', { n: 2 });
+  store.close();
+  writeFileSync(join(path, 'branches.bin'), older);
+
+  const reopened = keep(JsStore.open({ path }));
+  assert.deepEqual(reopened.listBranches().map((branch) => branch.name), ['main']);
+  assert.deepEqual(reopened.recovery().missingBranches, [{ id, records: 2 }]);
+  assert.equal(reopened.recovery().missing, undefined);
 });
 
 test('Clearing a slot whole advances the branch and leaves its earlier rows at the saved sequence', (t) => {
