@@ -1,0 +1,100 @@
+diff --git a/changelog.d/end-agent-tables.changed.md b/changelog.d/end-agent-tables.changed.md
+new file mode 100644
+index 00000000..3b732a01
+--- /dev/null
++++ b/changelog.d/end-agent-tables.changed.md
+@@ -0,0 +1,5 @@
++- With a chronicle that has `endStates`, the tables of an agent that has ended
++  and had a namespace of its own leave the store's checkpoint, which kept the
++  11 to 15 tables of every subagent for good and is written whole at every
++  save. They read as before, and a resumed agent goes on from them. A chronicle
++  without `endStates` can't open the store afterwards.
+diff --git a/src/framework.ts b/src/framework.ts
+index 478b60a0..0cf55adf 100644
+--- a/src/framework.ts
++++ b/src/framework.ts
+@@ -12143,7 +12143,8 @@ export class AgentFramework {
+       emitTrace: (e: UsageUpdatedEvent) => this.emitTrace({ ...e }),
+       restored: usage as PersistedUsageState,
+       wasEphemeral: (name) =>
+-        (states.has(`subagent/${name}/context`) || name === EPHEMERAL_USAGE_NAME) && !persistent(name),
++        (states.has(`subagent/${name}/context`) || name === EPHEMERAL_USAGE_NAME ||
++          this.store.getStateLen(`subagent/${name}/messages`) != null) && !persistent(name), // an ended one isn't listed
+     });
+   }
+ 
+@@ -14021,6 +14022,26 @@ export class AgentFramework {
+   private appendEndedAgentRecord(record: AgentRecord): void {
+     this.rewriteEndedRecovery([...this.endedRecovery, record]);
+     this.store.appendToStateJson(AGENT_REGISTRY_ENDED_ID, record);
++    this.endAgentTables(record);
++  }
++
++  /**
++   * End the tables of an ended agent that had a namespace of its own, where
++   * the store can (chronicle's endStates). Otherwise the store keeps each of
++   * them in the files it writes at every save, for good. They read as before,
++   * at every earlier moment too, and what is still written to them, by a
++   * resume say, goes on from where they were. One that a late write took back
++   * ends at the next start. A shared fork's tables are its branch's.
++   */
++  private endAgentTables(record: AgentRecord): void {
++    const store = this.store as { endStates?: (namespace: string) => number };
++    const own = record.ownSlot;
++    if (typeof store.endStates !== 'function' || typeof own?.namespace !== 'string' || own.branch !== undefined) return;
++    try {
++      store.endStates(own.namespace);
++    } catch (error) {
++      console.error(`[dendrite] the tables of ${record.name}, which has ended, stay in the store's saves until the next start ends them:`, error);
++    }
+   }
+ 
+   /**
+@@ -14188,6 +14209,7 @@ export class AgentFramework {
+     }
+     if (!Array.isArray(ended)) throw refuse(endedFrom, 'has an ended log that reads as something other than a list of records');
+     this.endedRecovery = (ended as AgentRecord[]).slice(-AGENT_REGISTRY_ENDED_RELOAD);
++    for (const record of this.endedRecovery) this.endAgentTables(record);
+     return this.registry.restore(snapshot as RegistrySnapshot | null, ended as AgentRecord[]).interrupted;
+   }
+ 
+diff --git a/test/dendrite-lifecycle.test.ts b/test/dendrite-lifecycle.test.ts
+index e72ee9bb..3d5635a1 100644
+--- a/test/dendrite-lifecycle.test.ts
++++ b/test/dendrite-lifecycle.test.ts
+@@ -841,6 +841,35 @@ describe('Dendrite restart', () => {
+     );
+   });
+ 
++  it("ends a finished agent's own tables where the store can, and the ones left over at the next start", async () => {
++    const calls: Array<{ namespace: string; recorded: boolean; running: boolean }> = [];
++    let framework: AgentFramework | undefined;
++    let failing = false;
++    Object.assign(store, { endStates: (namespace: string) => {
++      const ended = (store.getStateJson('framework/dendrite/ended') ?? []) as Array<{ name: string }>;
++      calls.push({ namespace, recorded: ended.some((record) => record.name === 'job'), running: framework?.getAgent('job') != null });
++      if (failing) throw new Error('disk full (test)');
++      return 1;
++    } });
++    const gates = new GateModule();
++    framework = await process(gates);
++    assert.deepEqual(calls, [], 'nothing has ended yet');
++    framework.start();
++    await blockedJob(framework, gates, 'job', workerSpec('job', { spawnedBy: 'mira' }));
++    assert.deepEqual(calls, [], 'nor while it works');
++    failing = true;
++    gates.release('job');
++    await until(() => framework!.getAgentRecord('job')?.ended !== undefined, 'the job to end, whatever its tables do');
++    assert.deepEqual(calls, [{ namespace: 'subagent/job', recorded: true, running: false }]);
++    await framework.stop();
++
++    failing = false;
++    framework = undefined;
++    calls.length = 0;
++    await process(new GateModule());
++    assert.deepEqual(calls.map((call) => call.namespace), ['subagent/job'], 'and no resident\'s');
++  });
++
+   it('tells a result recipient about bounded work a restart interrupted', async () => {
+     const gates1 = new GateModule();
+     const first = await process(gates1);
