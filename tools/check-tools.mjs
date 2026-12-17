@@ -483,6 +483,33 @@ try {
   assert.equal(patch.kind, 'Patch', 'the premise: the store ends with a patch');
   bothToolsStop(patched, 'a patch', `of kind Patch at offset ${patch.record}, `);
   if (process.platform !== 'win32') refuses(patched, 'a store with a patch', 'MANIFEST names format features');
+  const [named, killed] = ['named', 'killed'].map((name) => join(scratch, name));
+  const talk = JsStore.create({ path: named });
+  talk.registerState({ id: 'messages', strategy: 'append_log' });
+  talk.registerState({ id: WHOLE, strategy: 'patch_from_log' });
+  const said = Array.from({ length: 150 }, (_, n) => Buffer.from(JSON.stringify(createHash('sha512').update(`${n}`).digest('hex').repeat(4))));
+  const bodies = said.map((message, n) => {
+    talk.appendToState('messages', message);
+    if (n === 50) {
+      // A kill leaves state files that are older than the log's end.
+      talk.sync();
+      cpSync(named, killed, { recursive: true });
+    }
+    const value = Buffer.from(`[${said.slice(Math.max(0, n - 19), n + 1).join(',')}]`);
+    return { value, id: talk.setState(WHOLE, value).id };
+  });
+  talk.close();
+  const names = updates(named).filter(({ state }) => state === WHOLE);
+  assert.ok(names.slice(1).every(({ kind }) => kind === 'Patch'), 'the premise: no body but the first is stored whole');
+  bothToolsStop(named, 'a patch that names its text', 'of kind Patch at offset ');
+  if (process.platform !== 'win32') refuses(named, 'a store with patches that name their text', 'MANIFEST names format features');
+  cpSync(join(named, 'records.log'), join(killed, 'records.log'));
+  truncateSync(join(killed, 'records.log'), names[100].payload + 20);
+  assert.match(exitsZero('trim-records-log.py', join(killed, 'records.log'), '--apply').out, /^TRUNCATED to /m);
+  const trimmed = JsStore.open({ path: killed });
+  for (const { value, id } of bodies.slice(0, 100)) assert.ok(trimmed.getStateAtRecord(WHOLE, id).equals(value), `body ${id} reads back`);
+  trimmed.close();
+  console.log('ok: trim-records-log.py leaves every body before the cut whole, whose text stands in earlier records');
   const unread = 'Field';
   assert.ok(unread in notRead, `the premise: tools/chronicle_payload.py names ${unread} as not read`);
   const firstSetting = held.find(({ state }) => state === 'settings');

@@ -416,7 +416,8 @@ pub struct ListCopy {
     pub blocks: Vec<u8>,
 }
 
-/// The steps that make a value from the one before it.
+/// The steps that make a value from the one before it, or without a `Copy`
+/// among them, by themselves.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Patch {
     pub steps: Vec<PatchStep>,

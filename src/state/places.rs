@@ -12,7 +12,7 @@ use super::cache::{reserialized, Item, StateItems, CHUNK};
 use super::{logged_items, patch};
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
-use crate::types::{Copied, ListCopy, Record, StateOperation};
+use crate::types::{Copied, ListCopy, PatchStep, Record, StateOperation};
 use serde::Deserialize;
 use serde_bytes::Bytes;
 use serde_json::value::RawValue;
@@ -159,7 +159,15 @@ pub(crate) fn with_text(
 ) -> Result<StateOperation> {
     match operation {
         StateOperation::List(_) => {}
-        StateOperation::Patch(patch) => return patch::with_text(log, record.id, patch).map(StateOperation::Patch),
+        StateOperation::Patch(patch) => {
+            let patch = patch::with_text(log, record.id, patch)?;
+            // One that copies nothing is a whole value.
+            return Ok(if patch.steps.iter().any(|step| matches!(step, PatchStep::Copy(..))) {
+                StateOperation::Patch(patch)
+            } else {
+                StateOperation::Set(patch::apply(&[], &[patch])?)
+            });
+        }
         _ => return Ok(operation),
     }
     let list = logged_items::list_in(record).ok_or(StoreError::NotInitialized)?;

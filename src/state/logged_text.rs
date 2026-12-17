@@ -5,10 +5,12 @@
 //! mostly stands in the records between the two, and its patch can say where
 //! (`PatchStep::From`) instead of storing it again.
 
-use super::patch::{brought, with_text, Blocks, Limits, Steps};
-use crate::error::Result;
+use super::chain_walk::{ChainWalk, Reach, Step};
+use super::patch::{alone, apply, brought, check, with_entries, with_text, Blocks, Limits, Steps};
+use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
-use crate::types::{Patch, PatchStep, RecordId};
+use crate::types::{Patch, PatchStep, RecordId, StateOperation, StateUpdateRecord};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// The shortest text that a step names. Shorter text is stored again.
@@ -35,6 +37,72 @@ impl Patch {
         // A fault here costs a larger record and never a value.
         Patch::made(old, new, before, limits, &entries, read).or_else(|| Patch::between(old, new, before, limits))
     }
+
+    /// This patch as one that copies nothing from the value before it, which
+    /// the update at `head` holds. A read ends with it as with a whole value.
+    ///
+    /// It names what the patches since the last whole value named, and what
+    /// that value named if it's such a patch too. Text that stands only in
+    /// them is stored again, so nothing names a patch or a whole value, and
+    /// damage to one ends here. So is what's left of a message (`mostly`).
+    /// `None` where it would take as much as the value, or where a text can't
+    /// be read.
+    pub(crate) fn alone(self, log: &RecordLog, head: u64, own: RecordId) -> Option<Patch> {
+        let mut parts = vec![self.steps];
+        for steps in ChainWalk::decoding(log, head, None, |record, _, _| {
+            let update = StateUpdateRecord::decode(record)?;
+            let steps = match update.operation {
+                StateOperation::Set(value) | StateOperation::Snapshot(value) => vec![PatchStep::Insert(value)],
+                StateOperation::Patch(patch) => check(&patch, record.id).map(|()| patch.steps)?,
+                _ => return Err(StoreError::InvalidOperation("only a whole value can be patched".into())),
+            };
+            let copies = steps.iter().any(|step| matches!(step, PatchStep::Copy(..)));
+            let reach = if copies { Reach::Patch } else { Reach::Whole };
+            Ok(Step { prev: update.prev_update_offset, reach, value: steps })
+        }) {
+            parts.push(steps.ok()?);
+        }
+        parts.reverse();
+        let alone = Patch { steps: alone(parts).ok()?, patch_sum: 0, patches: 0, ..self };
+        let (read, lens) = with_entries(log, own, alone.clone()).ok()?;
+        let mostly = mostly(&alone.steps, &lens);
+        let mut out = Steps::default();
+        for (step, text) in alone.steps.into_iter().zip(&read.steps) {
+            let keep = matches!(&step, PatchStep::From { record, .. } if mostly.contains(record));
+            out.add(if keep { step } else { text.clone() });
+        }
+        (out.size < alone.len && apply(&[], &[read]).is_ok()).then_some(Patch { steps: out.steps, ..alone })
+    }
+}
+
+/// The records of which `steps` take more than half of every entry. `lens`
+/// are the lengths of the entries that each record brought.
+///
+/// The others are what a value kept of a message that has left it, such as
+/// what every message starts with, or a passage that a summary quotes. For
+/// that the value shouldn't need its record. One checksum covers a record, so
+/// a message that has left counts too if it shares its record with one that
+/// hasn't.
+fn mostly(steps: &[PatchStep], lens: &HashMap<RecordId, Vec<u64>>) -> HashSet<RecordId> {
+    let mut parts: HashMap<_, Vec<Range<u64>>> = HashMap::new();
+    for step in steps {
+        if let PatchStep::From { record, item, at, len } = step {
+            parts.entry((*record, *item)).or_default().push(*at..at + len);
+        }
+    }
+    let mut taken = |entry| {
+        let mut parts = parts.remove(&entry).unwrap_or_default();
+        parts.sort_by_key(|part| part.start);
+        let mut end = 0;
+        let new = parts.iter().map(|part| {
+            let from = part.start.max(end);
+            end = end.max(part.end);
+            end - from
+        });
+        new.sum::<u64>()
+    };
+    let mut most = |record, lens: &[u64]| (0..).zip(lens).all(|(item, len)| *len == 0 || taken((record, item)) * 2 > *len);
+    lens.iter().filter(|(record, lens)| most(**record, lens)).map(|(record, _)| *record).collect()
 }
 
 /// What some records brought to the log, one entry behind the other.
@@ -228,6 +296,24 @@ mod tests {
         let stored = PatchStep::Insert(texts[..2].concat());
         assert_eq!(patch(&right).steps, [copy, stored, from(3, &texts[2]), from(4, &texts[3])]);
         assert!(patch(&right).patch_sum + texts[2].len() as u64 + texts[3].len() as u64 == patch(&wrong).patch_sum + 2 * 40);
+    }
+
+    #[test]
+    fn a_value_keeps_the_names_of_records_it_has_most_of() {
+        let from = |record: u64, item, at, len| PatchStep::From { record: RecordId(record), item, at, len };
+        let kept = |steps: &[PatchStep], lens: &[u64]| mostly(steps, &HashMap::from([(RecordId(1), lens.to_vec())])).len() == 1;
+        assert!(kept(&[from(1, 0, 0, 90)], &[100]));
+        assert!(!kept(&[from(1, 0, 0, 50), PatchStep::Insert(b"x".to_vec())], &[100]));
+        // Most of it, in two parts.
+        assert!(kept(&[from(1, 0, 60, 40), from(1, 0, 0, 30)], &[100]));
+        // The same part three times.
+        assert!(!kept(&[from(1, 0, 10, 40), from(1, 0, 10, 40), from(1, 0, 20, 30)], &[100]));
+        // Two messages in one record: both, and only the longer or the shorter.
+        assert!(kept(&[from(1, 0, 0, 100), from(1, 1, 0, 900)], &[100, 900]));
+        assert!(!kept(&[from(1, 1, 0, 900)], &[100, 900]));
+        assert!(!kept(&[from(1, 0, 0, 100)], &[100, 900]));
+        // An empty one can't be named, and nothing of it can be missing.
+        assert!(kept(&[from(1, 1, 0, 90)], &[0, 100]));
     }
 
     proptest! {

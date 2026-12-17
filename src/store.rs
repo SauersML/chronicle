@@ -3995,8 +3995,15 @@ impl Store {
         if !matches!(self.state.get_strategy(state_id)?, crate::types::StateStrategy::PatchFromLog) {
             return crate::types::Patch::between(&old, value, before.as_ref(), Default::default());
         }
-        let own = self.log.peek_next_id();
-        crate::types::Patch::naming(&self.log, head?, own, &old, value, before.as_ref(), Default::default())
+        let (log, head, own) = (&self.log, head?, self.log.peek_next_id());
+        let named = |before: Option<&crate::types::Patch>| {
+            crate::types::Patch::naming(log, head, own, &old, value, before, Default::default())
+        };
+        named(before.as_ref()).or_else(|| {
+            // Due to be whole again, which it also is made of what the log holds.
+            before.as_ref()?;
+            named(None)?.alone(log, head, own)
+        })
     }
 
     /// Finish a failed metadata checkpoint, or retry a failed fsync of the
