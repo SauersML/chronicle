@@ -520,7 +520,9 @@ mod tests {
             ["plain", "names", "patches", "back", "straight"].map(|name| dir.path().join(name));
         let states = [("body", StateStrategy::PatchFromLog), ("list", LIST), ("table", StateStrategy::Snapshot)];
         let text = |n: u64| {
-            let words = (1..=12).map(|k| format!("{:016x}", (n * 64 + k).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            // Turned, as the last digits of the product are the same for every `n`.
+            let word = |k: u64| (n * 64 + k).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(32);
+            let words = (1..=12).map(|k| format!("{:016x}", word(k)));
             format!(r#"{{"n":{n},"text":"{}"}}"#, words.collect::<String>())
         };
         let json = |rows: &[String]| StateOperation::Set(format!("[{}]", rows.join(",")).into_bytes());
@@ -543,7 +545,8 @@ mod tests {
                 };
                 store.update_state("list", list).unwrap();
                 recent.drain(..recent.len().saturating_sub(12));
-                if n == 60 {
+                // Soon after a whole value, so this one is a patch.
+                if n == 62 {
                     recent.extend([first.clone(), second.clone()]);
                 }
                 store.update_state("body", json(&recent)).unwrap();
@@ -577,7 +580,8 @@ mod tests {
         });
         let steps = named(&names);
         let is = |id: Option<RecordId>| steps.iter().any(|step| matches!(step, PatchStep::From { record, .. } if Some(*record) == id));
-        assert!(steps.len() > 80 && is(twice), "{}", steps.len());
+        assert!(steps.len() > 100, "{}", steps.len());
+        assert!(is(twice), "no step names the ID that two records have");
         assert!(steps.iter().any(|step| matches!(step, PatchStep::From { item: 1, .. })));
         let moments = every_moment(&plain, &states);
         assert!(moments == every_moment(&names, &states));
@@ -613,6 +617,33 @@ mod tests {
             assert!(copy_records(&from, &to, Form::Whole).is_err() && convert(&from, &to, Form::Whole).is_err());
             assert!(!to.exists());
         }
+    }
+
+    #[test]
+    fn a_list_with_fractions_is_copied_as_places() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [from, copy] = ["from", "copy"].map(|name| dir.path().join(name));
+        let states = [("list", LIST)];
+        let entry = |n: usize| format!(r#"{{"n":{n},"text":"{:0200x}","part":0.09090909090909091}}"#, n * 7919);
+        {
+            let store = new_store(&from, &states);
+            for n in 0..60 {
+                store.update_state("list", StateOperation::Append(entry(n).into_bytes())).unwrap();
+            }
+            let list = (10..61).map(entry).collect::<Vec<_>>().join(",");
+            store.update_state("list", StateOperation::Set(format!("[{list}]").into_bytes())).unwrap();
+        }
+        let done = convert(&from, &copy, Form::Patches(Limits::default())).unwrap();
+        assert!(done.changed > 10 && done.respelled == 0, "{done:?}");
+        let is_whole = |update: &StateUpdateRecord| {
+            matches!(
+                update.operation,
+                StateOperation::Set(_) | StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_)
+            )
+        };
+        assert!(updates(&from).iter().filter(|update| is_whole(update)).count() > 10);
+        assert!(!updates(&copy).iter().any(is_whole));
+        assert!(every_moment(&from, &states) == every_moment(&copy, &states));
     }
 
     #[test]

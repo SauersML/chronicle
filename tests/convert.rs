@@ -47,8 +47,8 @@ fn fill(store: &Store) {
         let set = |id: &str, value: Vec<u8>| store.update_state_on(branch, id, StateOperation::Set(value)).unwrap();
         store.append(RecordInput::raw("message", format!("message {n}").into_bytes())).unwrap();
         let at = n * 7919 % table.len();
-        // serde_json reads this number as 1.4, and a value keeps its bytes.
-        table[at] = format!(r#"{{"id":"changed-{n}","score":1.4000000000000001}}"#);
+        // serde_json writes this number as 1.4, and a value keeps its bytes.
+        table[at] = format!(r#"{{"id":"changed-{n}","score":1.40}}"#);
         set("table", json(&table));
         set("patched", json(&table));
         set("object", format!(r#"{{"n":{n},"table":[{}]}}"#, table[..99].join(", ")).into_bytes());

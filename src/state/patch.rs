@@ -383,7 +383,7 @@ mod tests {
         use crate::types::{BranchId, RecordInput, Sequence, Timestamp};
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("records.log");
-        let (log, _) = RecordLog::open_indexed(&path, dir.path().join("records.idx")).unwrap();
+        let log = RecordLog::open(&path).unwrap();
         let update = |operation| {
             let update = StateUpdateRecord {
                 record_id: RecordId(0),
@@ -408,6 +408,9 @@ mod tests {
             log.append(input, BranchId(1), Sequence(1)).unwrap();
         }
         log.sync().unwrap();
+        drop(log);
+        // A store puts each record it writes in the index, and an open those it lacks.
+        let (log, _) = RecordLog::open_indexed(&path, dir.path().join("records.idx")).unwrap();
         let read = |log: &RecordLog, own: u64, steps: &[(u64, u32, u64, u64)]| {
             let steps = steps.iter().map(|&(id, item, at, len)| PatchStep::From { record: RecordId(id), item, at, len });
             let patch =
