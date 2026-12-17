@@ -460,6 +460,16 @@ try {
   assert.deepEqual(states(keeps), written, 'this build should keep the record as an ordinary one and read each state as written');
   keeps.close();
   console.log('ok: chain-report.py and scan-delta-poison.py skip a record typed state_update that isn\'t one and say so, as this build keeps it');
+  const inPlaces = join(scratch, 'in-places');
+  const placed = JsStore.create({ path: inPlaces });
+  placed.registerState({ id: WHOLE, strategy: 'list' });
+  placed.appendManyToStateJson(WHOLE, Array.from({ length: 100 }, (_, n) => ({ n, text: `an item of some length ${n}` })));
+  placed.compactState(WHOLE);
+  placed.close();
+  const copy = updates(inPlaces).at(-1);
+  assert.equal(copy.kind, 'List', 'the premise: the store ends with a list copy');
+  bothToolsStop(inPlaces, 'a list copy', `of kind List at offset ${copy.record}, `);
+  if (process.platform !== 'win32') refuses(inPlaces, 'a store with a list copy', 'MANIFEST names format features');
   const unread = 'Field';
   assert.ok(unread in notRead, `the premise: tools/chronicle_payload.py names ${unread} as not read`);
   const firstSetting = held.find(({ state }) => state === 'settings');
