@@ -3,13 +3,11 @@ on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
 concurrency: { group: ts-changes, cancel-in-progress: false }
 jobs:
-  one:
+  digits:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { repository: SauersML/chronicle, ref: f48f8b3f2f8491691ed6bf683f4bd2d2d1ff97b3, path: merge, persist-credentials: false }
       - uses: actions/checkout@v4
         with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
       - uses: actions/setup-node@v4
@@ -28,6 +26,34 @@ jobs:
           echo '{"private":true,"type":"module"}' > package.json
           npm install --no-audit --no-fund --loglevel=error @animalabs/agent-framework@0.37.2 @animalabs/context-manager@0.30.1 @animalabs/chronicle@0.8.1 @animalabs/membrane
           timeout 600 node --experimental-transform-types --no-warnings real-values.mjs mock-membrane.ts
+      - if: '!cancelled()'
+        name: the repair of the digits, on 0.8.1
+        working-directory: ch
+        run: |
+          R=$PWD/../rel/0.8.1; W=$PWD
+          git apply ../patches/chronicle.patch && grep -n '^serde_json' Cargo.toml
+          npm ci > /dev/null && npx napi build --platform --release --features napi-bindings 2>&1 | tail -3
+          cd $R; node inlog.mjs repaired $W; node ways.mjs repaired $W
+          node old.mjs write released-0.8.1 $R/old; node old.mjs more repaired $R/old $W
+          for n in 1 2 3; do node floats.mjs released-0.8.1; node floats.mjs repaired $W; done
+      - if: '!cancelled()'
+        name: its suite, and its own test without the switch
+        working-directory: ch
+        run: |
+          cargo test --no-fail-fast > ../ch.log 2>&1 && echo "0.8.1 WITH THE REPAIR GREEN" || echo "0.8.1 WITH THE REPAIR RED"
+          grep -E '^test .*FAILED|^error|panicked' ../ch.log | cut -c1-300 | head -40 || true
+          grep -E '^test result' ../ch.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
+          sed -i 's/, "float_roundtrip"//' Cargo.toml && grep -n '^serde_json' Cargo.toml
+          cargo test --test number_digits 2>&1 | grep -E 'panicked|test result|^value|^list' || true
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: SauersML/chronicle, ref: f48f8b3f2f8491691ed6bf683f4bd2d2d1ff97b3, path: merge, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.12.0' }
       - if: '!cancelled()'
         name: the ended states on the common branch
         working-directory: merge
@@ -52,25 +78,6 @@ jobs:
           red=0
           while read -r t; do sh -c "$t" < /dev/null > ../node.log 2>&1 && echo "green: $t" | cut -c1-160 || { red=1; echo "RED: $t" | cut -c1-160; grep -nE '^ *not ok|Error|^ +(error|expected|actual): ' ../node.log | cut -c1-260 | head -40; tail -4 ../node.log | cut -c1-300; }; done < ../groups.txt
           exit $red
-      - if: '!cancelled()'
-        name: the repair of the digits, on 0.8.1
-        working-directory: ch
-        run: |
-          R=$PWD/../rel/0.8.1; W=$PWD
-          git apply ../patches/chronicle.patch && grep -n '^serde_json' Cargo.toml
-          npm ci > /dev/null && npx napi build --platform --release --features napi-bindings 2>&1 | tail -3
-          cd $R; node inlog.mjs repaired $W; node ways.mjs repaired $W
-          node old.mjs write released-0.8.1 $R/old; node old.mjs more repaired $R/old $W
-          for n in 1 2 3; do node floats.mjs released-0.8.1; node floats.mjs repaired $W; done
-      - if: '!cancelled()'
-        name: its suite, and its own test without the switch
-        working-directory: ch
-        run: |
-          cargo test --no-fail-fast > ../ch.log 2>&1 && echo "0.8.1 WITH THE REPAIR GREEN" || echo "0.8.1 WITH THE REPAIR RED"
-          grep -E '^test .*FAILED|^error|panicked' ../ch.log | cut -c1-300 | head -40 || true
-          grep -E '^test result' ../ch.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
-          sed -i 's/, "float_roundtrip"//' Cargo.toml && grep -n '^serde_json' Cargo.toml
-          cargo test --test number_digits 2>&1 | grep -E 'panicked|test result|^value|^list' || true
       - if: '!cancelled()'
         name: the repair of the digits, on the common branch
         working-directory: merge
