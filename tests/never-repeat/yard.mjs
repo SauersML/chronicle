@@ -259,6 +259,39 @@ function halfAtEnd(log) {
   const type = log.toString('latin1', last.at + 40, last.named).replace(/\0+$/, '');
   return log[last.named] < 2 ? type || 'no type' : null;
 }
+/** MessagePack as branches.bin uses it: whole numbers, text, lists, maps, nil, true and false. */
+function unpack(data, spot = { at: 0 }) {
+  const kind = data[spot.at++], number = size => { let n = 0; for (let i = 0; i < size; i++) n = n * 256 + data[spot.at++]; return n; };
+  const many = (low, mask, wide) => (kind & ~mask & 0xff) === low ? kind & mask : wide[kind] ? number(wide[kind]) : null;
+  if (kind < 0x80) return kind;
+  if (kind === 0xc0) return null;
+  if (kind === 0xc2 || kind === 0xc3) return kind === 0xc3;
+  if (kind >= 0xcc && kind <= 0xcf) return number(1 << (kind & 3));
+  const text = many(0xa0, 0x1f, { 0xd9: 1, 0xda: 2, 0xdb: 4 });
+  if (text !== null) { spot.at += text; return data.toString('utf8', spot.at - text, spot.at); }
+  const list = many(0x90, 0x0f, { 0xdc: 2, 0xdd: 4 });
+  if (list !== null) return Array.from({ length: list }, () => unpack(data, spot));
+  const pairs = many(0x80, 0x0f, { 0xde: 2, 0xdf: 4 });
+  if (pairs !== null) return Array.from({ length: pairs }, () => [unpack(data, spot), unpack(data, spot)]);
+  throw new Error(`branches.bin holds the kind ${kind.toString(16)}`);
+}
+/** Branches whose saved number in branches.bin the log doesn't reach. That is the trace of something promised and lost, until the next sync. */
+function aheadOfLog(store, log) {
+  const path = join(store, 'branches.bin');
+  if (!existsSync(path)) return [];
+  const newest = new Map();
+  for (let at = 0; at + 40 <= log.length && log.toString('latin1', at, at + 4) === 'REC\0';) {
+    const named = at + 40 + log.readUInt16LE(at + 38);
+    if (named + 5 > log.length) break;
+    let end = named + 5 + log.readUInt32LE(named + 1);
+    for (let list = 0; list < 2 && end + 2 <= log.length; list++) end += 2 + 8 * log.readUInt16LE(end);
+    if (end + 4 > log.length) break;
+    const branch = Number(log.readBigUInt64LE(at + 22));
+    newest.set(branch, Math.max(newest.get(branch) ?? 0, Number(log.readBigUInt64LE(at + 14))));
+    at = end + 4;
+  }
+  return unpack(readFileSync(path).subarray(21))[0].filter(([id, one]) => one[2] > Math.max(newest.get(id) ?? 0, one[4] ?? 0)).map(([, one]) => one[1]);
+}
 /** Files that only describe the log. They are never synced, so anything may have happened to them, and it may cost time but no data. */
 const INDEX = ['records.rows', 'records.idx'];
 function spoilIndex(store, key) {
@@ -469,9 +502,9 @@ async function power(images, plain) {
       const j = chosen.get(i), mode = Object.keys(MODES)[j % 4], to = join(DIR, `image-${n}-${j}`);
       writeImage(disk, store, to, mode, { next: () => Math.random(), int: most => Math.floor(rand('part', n, j, most) * most) });
       const left = existsSync(join(to, 'records.log')) ? readFileSync(join(to, 'records.log')) : Buffer.alloc(0);
-      points.push({ to, mode, lines: lines.slice(), i, half: halfAtEnd(left), alone: [...alone], lone: promised?.lone, gone: Boolean(promised) && !left.subarray(0, promised.bytes.length).equals(promised.bytes) });
+      points.push({ to, mode, lines: lines.slice(), i, half: halfAtEnd(left), ahead: aheadOfLog(to, left).length, alone: [...alone], lone: promised?.lone, gone: Boolean(promised) && !left.subarray(0, promised.bytes.length).equals(promised.bytes) });
     } });
-    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i, half, alone, lone, gone }) => {
+    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i, half, ahead, alone, lone, gone }) => {
       count('power', 'images');
       if (existsSync(join(to, 'state.journal'))) count('power', 'with a state.journal');
       if (half) { count('power', 'the log ends in an unfinished record that passes for a whole one'); say(`ENDS UNFINISHED: life ${n}, call ${i}, unsynced part ${mode}, type ${half}`); }
@@ -506,7 +539,9 @@ async function power(images, plain) {
         if (message || entry) count('power', `of the opened ones, missing: ${[message && 'a promised message', entry && 'a promised journal entry'].filter(Boolean).join(' and ')}${/every state is right$/.test(result.bad) ? ' alone' : ''}`);
         if (!refuses) count('power', result.behind ? 'of the opened ones, the newest record number is below the promised one' : 'of the opened ones, NO lower record number');
         if (!noticed) { missed++; say(`MISSED power ${detail}`); }
+        count('power', `LOSS: ${refuses ? 'the open refuses' : `it opens, and before that branches.bin ${ahead ? 'shows' : 'does NOT show'} that something is gone`}`);
       }
+      if (ahead && !gone) { count('power', 'branches.bin is ahead of the log, and the promised bytes are all there'); say(`AHEAD without a loss: power ${detail}, hole at the end or in it: ${mode}`); }
       if (result.tells) { count('power', `it says that something saved is missing, and promised bytes are ${gone ? 'gone' : 'NOT gone'}`); if (!gone) note('power', { bad: `it says that something saved is missing, and nothing is: ${result.tells}` }, detail); }
       if (rest) { count('power', `it keeps the rest of a damaged record, and promised bytes are ${gone ? 'gone' : 'NOT gone'}`); if (!gone) note('power', { bad: 'it keeps the rest of a record, and nothing promised is damaged' }, detail); }
       if (!result.tells && gone && !/^it does not open/.test(result.bad ?? '')) count('power', 'promised bytes are gone, it opens and says nothing');

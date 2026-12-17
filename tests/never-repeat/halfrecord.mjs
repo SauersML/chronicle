@@ -74,6 +74,7 @@ if (process.argv[2] === '--write') {
   if (last === 'a journal entry') store.appendJson(JOURNAL, { n: 'last', text: 'made up '.repeat(9) });
   if (last.startsWith('a raw one')) store.append('made-up/raw', Buffer.from('made up '.repeat(9)));
   if (last === 'a message') store.appendToStateJson('messages', { n: 'last', text: 'made up '.repeat(9) });
+  if (last === 'a promised journal entry') { store.appendJson(JOURNAL, { n: 'last', text: 'made up '.repeat(9) }); store.sync(); }
   if (last === 'a whole state') store.setStateJson('whole', { n: 'last', text: 'made up '.repeat(9) });
   process.kill(process.pid, 'SIGKILL');
 }
@@ -95,7 +96,7 @@ mkdirSync(o.dir, { recursive: true });
 const DIR = join(realpathSync(o.dir), `half-${process.pid}`), me = fileURLToPath(import.meta.url), builds = positionals.map(one => one.split('='));
 mkdirSync(DIR);
 const run = (command, args) => spawnSync(command, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
-const tail = (path, ...more) => run('python3', ['-I', o.tail, path, ...more]);
+const tail = (path, ...more) => { if (more.length) writeFileSync(join(path, 'THIS-IS-A-COPY'), ''); return run('python3', ['-I', o.tail, path, ...more]); };
 const gone = path => { if (!path.startsWith(`${DIR}/`)) throw new Error(`not mine: ${path}`); rmSync(path, { recursive: true, force: true }); };
 let emptyOnes = 0;
 /** All these stores, looked at by one build in one process. */
@@ -221,6 +222,26 @@ if (!o.kept && !o.mark) for (const last of ['a journal entry', 'a message', 'a w
   }
   gone(store);
   for (const path of older) gone(path);
+}
+
+// The disk loses something that was promised, and the front of that very record is left. The tool may not cut anything then.
+if (!o.kept && !o.mark) for (const [name, where] of builds) {
+  const store = join(DIR, 'store');
+  const wrote = run(process.execPath, [me, '--write', where, store, 'a promised journal entry']);
+  if (wrote.signal !== 'SIGKILL') throw new Error(`the writer ended with ${wrote.status}: ${wrote.stderr.slice(-500)}`);
+  const log = readFileSync(join(store, 'records.log')), record = records(log).at(-1), named = record.named - record.at, said = {};
+  for (let n = 0; n < named + 8; n++) {
+    const path = join(DIR, `promised-${n}`);
+    cpSync(store, path, { recursive: true });
+    truncateSync(join(path, 'records.log'), record.at + n); truncateSync(join(path, 'records.log'), log.length + 5000);
+    const got = tail(path, '--cut'), words = got.stdout.trim().split('\n').at(-1), what = /^CUT/.test(words) ? 'CUTS' : /promised is gone/.test(words) ? 'says that something promised is gone' : /none of them is unfinished/.test(words) ? 'says NO, there is no unfinished record' : `OTHERWISE: ${words.slice(0, 150)} ${got.stderr.slice(-250)}`;
+    said[what] = (said[what] ?? 0) + 1;
+    if (/^CUTS|^OTHERWISE/.test(what) || readFileSync(join(path, 'records.log')).length !== log.length + 5000) red++;
+    gone(path);
+  }
+  if (!said['says that something promised is gone']) red++;
+  say(`\n${name}: the last record was promised and lost: the tool ${JSON.stringify(said)}`);
+  gone(store);
 }
 
 // The images of real recordings that a power-cut round kept: the same check by every build, before and after the cut.
