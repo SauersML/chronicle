@@ -1165,6 +1165,13 @@ fn headers_where_the_new_kind_begins() {
             }
         }
     }
+    // Beside the store that never had that record.
+    let (good, empty) = (at("old"), at("old, an empty record"));
+    let cut = opened(&empty, &with_flags(&log_of(&empty), old, kinds[old]), &good);
+    println!("ATTACK new kind, old, an empty record with flags {} cut off, beside the store without it: {cut}", kinds[old]);
+    if strict && !(cut.starts_with("opened, says that it cut") && cut.ends_with(NO_DIFFERENCE)) {
+        broken.push(format!("cutting off an empty record changes others: {cut}"));
+    }
     // From the first new record on it's the other way round.
     for (from, n, what) in [("mixed", old, "the first new record"), ("mixed", old + 9, "a later new record"), ("mixed, saved index", old, "the first new record"), ("mixed, saved index", old + 9, "a later new record")] {
         let outcomes: Vec<_> = all_values(from, n).into_iter().filter(|(value, _)| *value != kinds[old]).collect();
@@ -1196,6 +1203,13 @@ fn headers_where_the_new_kind_begins() {
     let whole = count("the first new record is the last, undamaged", vec![opened(&before, &log_with_one, &before)]);
     assert!(torn.keys().chain(whole.keys()).all(|outcome| outcome.starts_with("opened")), "a crash that keeps the store shut");
     if strict {
+        // What was there before the crash reads as before.
+        if !torn.keys().chain(hurt.keys()).all(|outcome| outcome == ALL_AS_BEFORE || outcome.ends_with(NO_DIFFERENCE)) {
+            broken.push("a cut first new record changes what was there before it".into());
+        }
+        if torn.get(ALL_AS_BEFORE) != Some(&1) {
+            broken.push("a cut first new record goes without a word".into());
+        }
         if !hurt.keys().all(|outcome| outcome.starts_with("opened, says that it cut")) {
             broken.push("damage in a first new record at the end of the log isn't cut off and reported".into());
         }

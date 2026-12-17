@@ -16,19 +16,19 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: mine }
       - uses: actions/checkout@v4
-        with: { path: 5002460f, ref: 5002460f3517375d86a37b9cb79550666213f17b }
-      - name: headers and numbers, 5002460f
+        with: { path: 53deb545, ref: 53deb545c77bfa15b4ebd4406f06aaaedbc672c9 }
+      - name: headers and numbers, 53deb545
         if: always()
         run: |
-          cp mine/header.rs 5002460f/src/header.rs
-          printf '\n#[cfg(test)]\nmod header;\n' >> 5002460f/src/lib.rs
-          cat mine/compiled_from.rs >> 5002460f/src/lib.rs
-          if grep -q 'fn save_at' 5002460f/src/branches/manager.rs; then
-            cp mine/attack5.rs 5002460f/src/attack.rs
-            if grep -q 'fn seal' 5002460f/src/records/log.rs; then sed -i 's|// SEALED: ||' 5002460f/src/attack.rs; fi
-            printf '\n#[cfg(test)]\nmod attack;\n' >> 5002460f/src/lib.rs
-            CHECKSUM_COVERS_ALL=1 bash mine/attack.sh 5002460f header --release
-            bash mine/attack.sh 5002460f attack::an_id_that --release
+          cp mine/header.rs 53deb545/src/header.rs
+          printf '\n#[cfg(test)]\nmod header;\n' >> 53deb545/src/lib.rs
+          cat mine/compiled_from.rs >> 53deb545/src/lib.rs
+          if grep -q 'fn save_at' 53deb545/src/branches/manager.rs; then
+            cp mine/attack5.rs 53deb545/src/attack.rs
+            if grep -q 'fn seal' 53deb545/src/records/log.rs; then sed -i 's|// SEALED: ||' 53deb545/src/attack.rs; fi
+            printf '\n#[cfg(test)]\nmod attack;\n' >> 53deb545/src/lib.rs
+            CHECKSUM_COVERS_ALL=1 bash mine/attack.sh 53deb545 header --release
+            bash mine/attack.sh 53deb545 attack::an_id_that --release
           else
-            bash mine/attack.sh 5002460f header:: --release
+            bash mine/attack.sh 53deb545 header:: --release
           fi
