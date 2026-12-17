@@ -73,7 +73,8 @@ fn type_lists_ascend_after_a_torn_tail_issues_its_id_again() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("store");
     let newest_layout = {
-        let store = Store::create(config(&path)).unwrap();
+        let running = dir.path().join("running");
+        let store = Store::create(config(&running)).unwrap();
         for i in 0..10 {
             append(&store, if i % 2 == 0 { "layout" } else { "message" }, i);
         }
@@ -81,7 +82,12 @@ fn type_lists_ascend_after_a_torn_tail_issues_its_id_again() {
         // Two more layouts; the second is torn below, as a crash mid-append
         // would leave it.
         append(&store, "layout", 10);
-        append(&store, "layout", 11)
+        let newest = append(&store, "layout", 11);
+        std::fs::create_dir_all(path.join("blobs")).unwrap();
+        for file in ["MANIFEST", "records.log", "state.bin", "branches.bin"] {
+            std::fs::copy(running.join(file), path.join(file)).unwrap();
+        }
+        newest
     };
     let log_path = path.join("records.log");
     let len = std::fs::metadata(&log_path).unwrap().len();

@@ -195,6 +195,36 @@ pub struct JsRecoveryReport {
     /// checkpoint doesn't hold, which open didn't replay, since nothing can
     /// read that branch: an earlier release saved a branch only at sync.
     pub updates_on_missing_branches: i64,
+    /// The saved records `openToLastWholeRecord` went on without, if any were
+    /// missing.
+    pub lost: Option<JsLostRecords>,
+}
+
+/// Records that a sync had saved and that were missing at the end of the log.
+#[napi(object)]
+pub struct JsLostRecords {
+    /// One sentence: how many are missing on which branch, and up to when
+    /// everything is whole.
+    pub message: String,
+    /// The branches that lack records, by name. Empty when only a state's
+    /// saved head names a missing one, which doesn't say how many there were.
+    pub branches: Vec<JsLostOnBranch>,
+    /// When the last whole record was written, in microseconds since 1970 as
+    /// a record's `timestamp`, if the log still holds one.
+    pub whole_until: Option<i64>,
+    /// The folder in the store that keeps the log's damaged end and the other
+    /// files as they were.
+    pub kept_in: String,
+}
+
+/// How much of a branch is missing.
+#[napi(object)]
+pub struct JsLostOnBranch {
+    pub branch: String,
+    /// How many of its records are missing.
+    pub records: i64,
+    /// The branch's newest sequence without them.
+    pub last_whole: i64,
 }
 
 /// A state whose updates `open` replayed without a registration.
@@ -532,7 +562,25 @@ impl JsStore {
         Ok(Self::root(store))
     }
 
-    /// Open an existing store.
+    /// Open a store that `open` and `openOrCreate` refuse because saved
+    /// records are missing at the end of its log, up to its last whole record.
+    /// The log's damaged end and the files that name the missing records are
+    /// first copied to a new folder in the store, `lost-records-<n>`, and
+    /// `recovery().lost` says what is missing. Refuses too, changing nothing,
+    /// if a state's value before the missing records can't be known.
+    #[napi(factory)]
+    pub fn open_to_last_whole_record(config: JsStoreConfig) -> Result<JsStore> {
+        let store_config = StoreConfig {
+            path: config.path.into(),
+            blob_cache_size: config.blob_cache_size.map(|s| s as usize).unwrap_or(1000),
+            create_if_missing: false,
+        };
+        let store = Store::open_to_last_whole_record(store_config).map_err(to_napi_error)?;
+        Ok(Self::root(store))
+    }
+
+    /// Open an existing store. Refuses one whose log lacks records that a
+    /// sync had saved: see `openToLastWholeRecord`.
     #[napi(factory)]
     pub fn open(config: JsStoreConfig) -> Result<JsStore> {
         let store_config = StoreConfig {
@@ -681,6 +729,20 @@ impl JsStore {
                 .collect(),
             undecodable_state_updates: r.undecodable_state_updates as i64,
             updates_on_missing_branches: r.updates_on_missing_branches as i64,
+            lost: r.lost.map(|lost| JsLostRecords {
+                message: lost.message,
+                branches: lost
+                    .branches
+                    .into_iter()
+                    .map(|on| JsLostOnBranch {
+                        branch: on.branch,
+                        records: on.records as i64,
+                        last_whole: on.last_whole.0 as i64,
+                    })
+                    .collect(),
+                whole_until: lost.whole_until.map(|time| time.0),
+                kept_in: lost.kept_in.to_string_lossy().into_owned(),
+            }),
         }))
     }
 

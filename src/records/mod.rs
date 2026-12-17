@@ -6,7 +6,7 @@
 mod log;
 mod index;
 
-pub use log::{RecordLog, RecoveryReport};
+pub use log::{LostOnBranch, LostRecords, RecordLog, RecoveryReport};
 #[cfg(test)]
 pub(crate) use log::RECORD_DECODES;
 pub use index::RecordIndex;

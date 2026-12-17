@@ -3,7 +3,7 @@
 use crate::blobs::BlobStorage;
 use crate::branches::BranchManager;
 use crate::error::{Result, StoreError};
-use crate::records::{RecordIndex, RecordLog, RecoveryReport};
+use crate::records::{LostOnBranch, LostRecords, RecordIndex, RecordLog, RecoveryReport};
 use crate::state::{StateManager, StateSelection};
 use crate::subscriptions::{SubscriptionConfig, SubscriptionHandle, SubscriptionId, SubscriptionManager};
 use crate::types::{
@@ -459,8 +459,28 @@ impl Store {
         })
     }
 
-    /// Open an existing store.
+    /// Open an existing store. Refuses one whose log lacks records that a
+    /// sync had saved, and changes nothing in it.
     pub fn open(config: StoreConfig) -> Result<Self> {
+        Self::open_with(config, false)
+    }
+
+    /// Open a store that [`Store::open`] refuses because saved records are
+    /// missing at the end of its log, up to its last whole record.
+    ///
+    /// The log's damaged end and the files that name the missing records are
+    /// first copied to a new folder in the store, `lost-records-<n>`.
+    /// [`Store::recovery`] says what is missing and where the copies are, after
+    /// this open only. A store that lacks nothing opens as with `open`.
+    ///
+    /// Refuses as well, changing nothing, if a missing record was the first
+    /// change of a state on its branch since the fork: the store doesn't say
+    /// whether the branch had inherited a value.
+    pub fn open_to_last_whole_record(config: StoreConfig) -> Result<Self> {
+        Self::open_with(config, true)
+    }
+
+    fn open_with(config: StoreConfig, without_lost: bool) -> Result<Self> {
         // Verify manifest
         Self::verify_manifest(&config.path)?;
 
@@ -494,7 +514,10 @@ impl Store {
         crate::atomic_file::remove_staging_files(&config.path);
 
         // Open components
-        let log = Arc::new(RecordLog::open(config.path.join("records.log"))?);
+        let log = Arc::new(RecordLog::open_uncut(
+            config.path.join("records.log"),
+            RecordLog::DEFAULT_SYNC_INTERVAL,
+        )?);
         let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
         blobs.remove_staging_files();
         let mut state = StateManager::load(config.path.join("state.bin"))?;
@@ -503,15 +526,15 @@ impl Store {
         // Reconcile branch heads against what the durable log actually holds.
         // `branches.bin` is only flushed on sync/Drop, so after an unclean
         // shutdown it can be stale-low (log has newer records -> next append
-        // would reuse a durable sequence) or point past a truncated torn tail.
-        // Both are corrected here from the sequences the log scan collected.
+        // would reuse a durable sequence), or name records the log lost. Both
+        // are corrected here from the sequences the log scan collected.
         let reconciliation = branches.reconcile_heads(log.max_sequences());
         for fix in &reconciliation.head_fixes {
             tracing::warn!(
                 branch = %fix.name,
                 old_head = fix.old_head.0,
                 new_head = fix.new_head.0,
-                "reconciled branch head to match durable log (stale branches.bin or torn tail)"
+                "reconciled branch head to match durable log (stale branches.bin or lost records)"
             );
         }
         for orphan in &reconciliation.orphaned_branch_ids {
@@ -521,6 +544,23 @@ impl Store {
                  (orphaned by a crash before metadata flush); its records are unreachable \
                  and next_id was clamped so the id is never reissued"
             );
+        }
+
+        // Decided before the torn tail is cut below, which may be all that is
+        // left of a saved record.
+        let mut lost = Self::lost_records(&log, &state, &reconciliation);
+        if let Some(lost) = &mut lost {
+            if !without_lost {
+                return Err(StoreError::Corruption(format!(
+                    "{}. Nothing in the store was changed. If this is a copy made while a program had the store \
+                     open, close the store and copy all of it again. Otherwise put all of its files back from one \
+                     backup, or open it without the missing records with openToLastWholeRecord \
+                     (Store::open_to_last_whole_record in Rust), which keeps the damaged end",
+                    lost.message
+                )));
+            }
+            Self::take_back_heads(&log, &state, &branches, &lost.message)?;
+            lost.kept_in = Self::keep_lost_end(&config.path, log.size())?;
         }
 
         // A crash between the state and branch checkpoint publications can
@@ -534,6 +574,7 @@ impl Store {
         // Fail loudly if state metadata points past the (possibly truncated)
         // valid log — its offsets would otherwise dereference to garbage.
         state.validate_offsets(log.size())?;
+        log.cut_torn_tail()?;
 
         // Surface any torn-tail recovery the log performed on open.
         if let Some(rec) = log.recovery() {
@@ -651,17 +692,26 @@ impl Store {
             features |= missing;
             Self::write_manifest_features(&config.path, features)?;
         }
+        if lost.is_some() {
+            // Last, so that an open that stops before this finds them missing
+            // again.
+            log.sync()?;
+            state.save()?;
+            branches.save()?;
+        }
         let unregistered_states: Vec<_> = unregistered.into_iter().collect();
         let recovery = match log.recovery() {
             Some(torn) => Some(RecoveryReport {
                 unregistered_states,
                 undecodable_state_updates: undecodable,
                 updates_on_missing_branches: on_missing_branches,
+                lost,
                 ..torn.clone()
             }),
             None if !unregistered_states.is_empty()
                 || undecodable > 0
-                || on_missing_branches > 0 =>
+                || on_missing_branches > 0
+                || lost.is_some() =>
             {
                 Some(RecoveryReport {
                     truncated_at: log.size(),
@@ -670,6 +720,7 @@ impl Store {
                     unregistered_states,
                     undecodable_state_updates: undecodable,
                     updates_on_missing_branches: on_missing_branches,
+                    lost,
                 })
             }
             None => None,
@@ -694,12 +745,148 @@ impl Store {
         })
     }
 
+    /// What a sync had saved and the log lacks, by `branches.bin` and
+    /// `state.bin`, which are saved only once the log is synced.
+    fn lost_records(
+        log: &RecordLog,
+        state: &StateManager,
+        heads: &crate::branches::ReconciliationReport,
+    ) -> Option<LostRecords> {
+        let mut branches: Vec<LostOnBranch> = heads
+            .head_fixes
+            .iter()
+            .filter(|fix| fix.old_head > fix.new_head)
+            .map(|fix| LostOnBranch {
+                branch: fix.name.clone(),
+                records: fix.old_head.0 - fix.new_head.0,
+                last_whole: fix.new_head,
+            })
+            .collect();
+        branches.sort_by(|a, b| a.branch.cmp(&b.branch));
+        let what = if branches.is_empty() {
+            let (_, state_id, _) = state.heads_past(log.size()).into_iter().next()?;
+            format!("at least one, a change of state '{state_id}'")
+        } else {
+            let each: Vec<_> = branches
+                .iter()
+                .map(|lost| format!("{} on branch '{}'", lost.records, lost.branch))
+                .collect();
+            each.join(", ")
+        };
+        let whole = match log.last_timestamp {
+            Some(time) => format!("everything up to {time} is whole"),
+            None => "no whole record is left".to_string(),
+        };
+        Some(LostRecords {
+            message: format!("saved records are missing at the end of the log ({what}); {whole}"),
+            branches,
+            whole_until: log.last_timestamp,
+            kept_in: PathBuf::new(),
+        })
+    }
+
+    /// Move each state whose newest change is missing back to the change
+    /// before it. Only in memory.
+    fn take_back_heads(
+        log: &RecordLog,
+        state: &StateManager,
+        branches: &BranchManager,
+        lost: &str,
+    ) -> Result<()> {
+        // A fork copies heads, so several branches can hold one lost change.
+        let mut changes = BTreeMap::<(String, u64), Vec<BranchId>>::new();
+        for (branch, state_id, offset) in state.heads_past(log.size()) {
+            changes.entry((state_id, offset)).or_default().push(branch);
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut newest = BTreeMap::<String, BTreeMap<BranchId, u64>>::new();
+        for entry in log.iter() {
+            let (offset, record) = entry?;
+            if record.record_type == "state_update" {
+                if let Ok(update) = StateUpdateRecord::decode(&record) {
+                    newest.entry(update.state_id).or_default().insert(record.branch, offset);
+                }
+            }
+        }
+        for ((state_id, _), holders) in changes {
+            // A holder with an earlier change of its own wrote the lost one: a
+            // copied head is older than every change on the copy's branch.
+            let before = newest
+                .get(&state_id)
+                .and_then(|own| holders.iter().find_map(|branch| own.get(branch)));
+            if let Some(&before) = before {
+                let strategy = state.get_strategy(&state_id);
+                let end = Sequence(u64::MAX);
+                if let Some(head) = Self::chain_head_from(log, before, strategy.as_ref(), end, None)? {
+                    for branch in holders {
+                        state.insert_head_for_branch(branch, &state_id, head.clone());
+                    }
+                }
+                continue;
+            }
+            // Without one, the state had no value before if no branch had one
+            // to pass on, or if a holder isn't a fork.
+            let live: Vec<_> = holders.iter().filter_map(|id| branches.get_branch_by_id(*id)).collect();
+            if newest.contains_key(&state_id) && live.iter().all(|branch| branch.branch_point.is_some()) {
+                if let Some(branch) = live.first() {
+                    return Err(StoreError::Corruption(format!(
+                        "{lost}. The store can't be opened without them either: the first change of state \
+                         '{state_id}' on branch '{}' since its fork is among them, and nothing says which value it \
+                         had before. Nothing in the store was changed. Put all of its files back from one backup",
+                        branch.name
+                    )));
+                }
+            }
+            for branch in holders {
+                state.remove_head(branch, &state_id);
+            }
+        }
+        state.prune_field_indexes();
+        Ok(())
+    }
+
+    /// Copy the log from `log_end` on, and the files that name what it lost,
+    /// to a new folder in the store. Returns the folder.
+    fn keep_lost_end(store: &Path, log_end: u64) -> Result<PathBuf> {
+        use std::io::{Seek, SeekFrom};
+        let mut number = 1;
+        let kept = loop {
+            let folder = store.join(format!("lost-records-{number}"));
+            match fs::create_dir(&folder) {
+                Ok(()) => break folder,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let mut log = File::open(store.join("records.log"))?;
+        log.seek(SeekFrom::Start(log_end))?;
+        let mut end = File::create(kept.join(format!("records.log.from-{log_end}")))?;
+        end.set_permissions(log.metadata()?.permissions())?;
+        std::io::copy(&mut log, &mut end)?;
+        end.sync_all()?;
+        for name in ["state.bin", "state-indexes.bin", "branches.bin"] {
+            match fs::copy(store.join(name), kept.join(name)) {
+                Ok(_) => OpenOptions::new().write(true).open(kept.join(name))?.sync_all()?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        #[cfg(unix)]
+        for folder in [kept.as_path(), store] {
+            crate::atomic_file::sync_directory_at(folder)?;
+        }
+        Ok(kept)
+    }
+
     /// What the most recent open had to recover, if anything: a torn tail
     /// record it truncated (crash during append), updates it replayed for a
     /// state whose registration isn't in `state.bin`, records typed
     /// `state_update` it skipped because they don't decode as state updates,
     /// and updates it didn't replay because their branch isn't in
-    /// `branches.bin`.
+    /// `branches.bin`. After [`Store::open_to_last_whole_record`], also the
+    /// saved records that are missing.
     ///
     /// `None` when none of these happened. A report doesn't by itself mean a
     /// tail was torn: `dropped_bytes` is 0 when nothing was. Nor does a state
@@ -1738,19 +1925,30 @@ impl Store {
         at_sequence: Sequence,
         known_full: Option<(u64, usize)>,
     ) -> Result<Option<crate::state::StateChainHead>> {
-        let head = match self.state.get_head(branch_id, state_id) {
-            Some(h) => h,
-            None => return Ok(None),
-        };
+        match self.state.get_head(branch_id, state_id) {
+            Some(head) => {
+                let strategy = self.state.get_strategy(state_id);
+                Self::chain_head_from(&self.log, head.head_offset, strategy.as_ref(), at_sequence, known_full)
+            }
+            None => Ok(None),
+        }
+    }
 
-        let strategy = self.state.get_strategy(state_id);
+    /// `find_chain_head_at` for the chain whose newest record is at `newest`.
+    fn chain_head_from(
+        log: &RecordLog,
+        newest: u64,
+        strategy: Option<&crate::types::StateStrategy>,
+        at_sequence: Sequence,
+        known_full: Option<(u64, usize)>,
+    ) -> Result<Option<crate::state::StateChainHead>> {
         let schedules_snapshots = !matches!(
             strategy,
             None | Some(crate::types::StateStrategy::Snapshot)
         );
 
         // Walk chain to find the last update at or before target sequence
-        let mut current_offset = Some(head.head_offset);
+        let mut current_offset = Some(newest);
         let mut found_offset: Option<u64> = None;
 
         // Value reconstruction (same collection rule as reconstruct_from_disk),
@@ -1786,7 +1984,7 @@ impl Store {
                 }
             }
 
-            let record = self.log.read_at(offset)?;
+            let record = log.read_at(offset)?;
 
             let update = StateUpdateRecord::decode(&record)?;
 
@@ -1880,7 +2078,7 @@ impl Store {
             None if known_full.is_some() => {
                 // Not decidable from lengths: redo the walk reading the
                 // snapshot, so the value can be materialized.
-                return self.find_chain_head_at(branch_id, state_id, at_sequence, None);
+                return Self::chain_head_from(log, newest, strategy, at_sequence, None);
             }
             None => {
                 let state = crate::state::materialize_operations(operations)?;
@@ -5811,7 +6009,7 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, StoreError::Corruption(_)), "{error:?}");
-        assert!(error.to_string().contains("newer than the durable log"), "{error}");
+        assert!(error.to_string().contains("saved records are missing"), "{error}");
     }
 
     fn run_fsync_failure_child(config: &StoreConfig, writes: &str, failures: &str) {

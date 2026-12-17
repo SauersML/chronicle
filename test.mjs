@@ -1,4 +1,5 @@
-import { rmSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { JsStore } from './index.js';
 
 // A run that failed mid-way leaves ./test-store behind, and the next run's
@@ -373,6 +374,30 @@ store2.unsubscribe(subId3);
 console.log('✓ pollSubscriptionTimeout works correctly');
 
 store2.close();
+rmSync(STORE, { recursive: true, force: true });
+
+// Test 41: a log that lacks saved records
+console.log('\n41. Testing a log that lacks saved records...');
+const whole = JsStore.openOrCreate({ path: STORE });
+for (const text of ['one', 'two', 'three']) whole.appendJson('message', { text });
+whole.close();
+const cutLog = readFileSync(`${STORE}/records.log`).subarray(0, -3);
+writeFileSync(`${STORE}/records.log`, cutLog);
+for (const open of ['open', 'openOrCreate']) {
+  assert.throws(() => JsStore[open]({ path: STORE }), /1 on branch 'main'.*openToLastWholeRecord/);
+}
+assert.deepEqual(readFileSync(`${STORE}/records.log`), cutLog);
+const without = JsStore.openToLastWholeRecord({ path: STORE });
+const { lost } = without.recovery();
+assert.deepEqual(lost.branches, [{ branch: 'main', records: 1, lastWhole: 2 }]);
+assert.match(lost.message, /1 on branch 'main'.*everything up to \d{4}-\d\d-\d\dT[\d:]{8}Z is whole/);
+assert.equal(typeof lost.wholeUntil, 'number');
+assert.ok(readdirSync(lost.keptIn).includes('branches.bin'));
+without.close();
+const after = JsStore.open({ path: STORE });
+assert.equal(after.recovery(), null);
+after.close();
+console.log('✓ Refused by open, and opened up to the last whole record');
 rmSync(STORE, { recursive: true, force: true });
 
 console.log('\n✅ All tests passed!');

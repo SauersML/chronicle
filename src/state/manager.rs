@@ -528,6 +528,32 @@ impl StateManager {
         Ok(())
     }
 
+    /// Every head at or past `log_len`, with its offset.
+    pub(crate) fn heads_past(&self, log_len: u64) -> Vec<(BranchId, String, u64)> {
+        let index = self.index.read();
+        index
+            .heads
+            .iter()
+            .filter(|(_, head)| head.head_offset >= log_len)
+            .map(|((branch, state_id), head)| (branch, state_id.clone(), head.head_offset))
+            .collect()
+    }
+
+    /// Leave `state_id` without a value on `branch`.
+    pub(crate) fn remove_head(&self, branch: BranchId, state_id: &str) {
+        if let Some(heads) = self.index.write().heads.by_branch.get_mut(&branch) {
+            heads.remove(state_id);
+        }
+    }
+
+    /// Drop each field index that isn't at its state's present head.
+    pub(crate) fn prune_field_indexes(&self) {
+        let index = self.index.read();
+        self.field_indexes.write().prune_stale(|state_id, branch| {
+            index.heads.get(branch, state_id).map(|head| head.head_offset)
+        });
+    }
+
     /// Last state update included in this metadata checkpoint.
     ///
     /// Store serializes mutations and checkpoints under its write lock. Heads

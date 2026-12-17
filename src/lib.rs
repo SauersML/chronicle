@@ -51,7 +51,7 @@ pub use branches::{
     BranchGcOptions, BranchGcResult, BranchManager, HeadReconciliation, ReconciliationReport,
 };
 pub use error::{Result, StoreError};
-pub use records::{RecordIndex, RecordLog, RecoveryReport};
+pub use records::{LostOnBranch, LostRecords, RecordIndex, RecordLog, RecoveryReport};
 pub use state::{
     apply_operation, materialize_operations, BranchHeads, ChainStats, CompactionStats,
     FieldIndexKind, FieldIndexManager, SnapshotNeeded, StateChainHead, StateIndex, StateItems,
