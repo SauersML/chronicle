@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { JOURNAL, Life, SLOTS, apply, digest, onlyDigits, readFractions } from './life.mjs';
+import { JOURNAL, Life, SLOTS, apply, digest, onlyDigits, readFractions, slots } from './life.mjs';
 
 const STATES = Object.keys(SLOTS);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 24);
@@ -250,7 +250,7 @@ export async function check(params) {
 }
 async function checked({ module, store: path, config, acks, lines = readFileSync(acks, 'utf8').split('\n').filter(Boolean), history = 12, power = false }, seen) {
   const JsStore = load(module);
-  const said = acknowledged(lines);
+  const said = acknowledged(lines), states = Object.keys(slots(config));
   let store;
   try { store = JsStore.open({ path }); } catch (error) {
     return said.synced < 0 && !said.opened ? { unborn: error.message } : { bad: `it does not open: ${error.message}` };
@@ -264,7 +264,7 @@ async function checked({ module, store: path, config, acks, lines = readFileSync
     for (const name of names) {
       const handle = at(store, name);
       found[name] = {};
-      for (const state of STATES) {
+      for (const state of states) {
         let value;
         try { value = handle.getState(state); } catch (error) { if (!/not (registered|found)|unknown state/i.test(error.message)) return { bad: `${state} on ${name} can't be read: ${error.message}` }; }
         found[name][state] = digest(value);
@@ -275,7 +275,7 @@ async function checked({ module, store: path, config, acks, lines = readFileSync
     const pick = [...said.seqs.keys()].filter(i => i <= said.synced);
     const wanted = new Set(Array.from({ length: Math.min(history, pick.length) }, (_, n) => pick[createHash('sha256').update(`${said.begun}/${n}`).digest().readUInt32LE(0) % pick.length]));
     const bodies = new Map();
-    const same = () => names.length === Object.keys(life.branches).length && names.every(name => life.branches[name] && STATES.every(state => life.digest(state, name) === found[name][state]));
+    const same = () => names.length === Object.keys(life.branches).length && names.every(name => life.branches[name] && states.every(state => life.digest(state, name) === found[name][state]));
     let match = null, near = null;
     const entries = [];
     if (said.synced < 0 && same()) match = -1;
@@ -284,7 +284,7 @@ async function checked({ module, store: path, config, acks, lines = readFileSync
       if (op.kind === 'body' && (said.bodies.has(life.i) || life.i === said.begun)) bodies.set(life.i, op.make());
       if (op.kind === 'record' && life.i <= said.synced) entries.push({ i: life.i, n: op.n, want: digest(Buffer.from(op.text)) });
       if (life.i >= said.synced && same()) match = life.i;
-      if (life.i === said.synced) near = names.flatMap(name => STATES.filter(state => life.branches[name] && life.digest(state, name) !== found[name][state]).map(state => `${state} on ${name}`));
+      if (life.i === said.synced) near = names.flatMap(name => states.filter(state => life.branches[name] && life.digest(state, name) !== found[name][state]).map(state => `${state} on ${name}`));
     }
     // Journal entries show in no state, so each promised one is looked for by itself.
     // One that can't be read is named and doesn't end the look: a promised one is missing below in any case.
@@ -312,7 +312,7 @@ async function checked({ module, store: path, config, acks, lines = readFileSync
       if (some.some(i => !ask('/key', messages[i].key))) { indexes = 'made again'; handle.registerStateFieldIndex('messages', '/key', 'string'); }
       for (const i of some) { const hits = ask('/key', messages[i].key); if (String(hits) !== String(i)) return { bad: `the index of ${name} finds message ${i} at ${hits}` }; }
     }
-    for (const one of past) for (const state of STATES) {
+    for (const one of past) for (const state of states) {
       let value, error;
       try { value = at(store, one.branch).getStateAt(state, one.seq); } catch (problem) { error = problem.message; }
       if (error || digest(value) !== one.want[state]) return { bad: `${state} on ${one.branch} at the earlier moment ${one.seq} (operation ${one.i}): ${error ?? (value ? 'other bytes' : 'nothing')}` };

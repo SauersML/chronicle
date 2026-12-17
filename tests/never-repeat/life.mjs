@@ -20,6 +20,8 @@ export const SLOTS = {
   framework: { strategy: 'snapshot' },
   resolutions: { strategy: 'snapshot' },
 };
+/** The states of this life. With `body: 'state'` each request is set as one, and its messages are text that the log holds already. */
+export const slots = config => (config.body === 'state' ? { ...SLOTS, requests: { strategy: 'patch_from_log' } } : SLOTS);
 /** The type of the plain records: a host keeps journals and receipts in them, which no state shows. Messages are state changes. */
 export const JOURNAL = 'made-up/journal';
 export const INDEXES = [['messages', '/at', 'number'], ['messages', '/from', 'string']];
@@ -118,7 +120,7 @@ export class Life {
     slot.digest ??= digest(listBytes(slot.items));
     return slot.digest;
   }
-  digests(branch = this.on) { return Object.fromEntries(Object.keys(SLOTS).map(state => [state, this.digest(state, branch)])); }
+  digests(branch = this.on) { return Object.fromEntries(Object.keys(slots(this.config)).map(state => [state, this.digest(state, branch)])); }
 
   /** The state's items, to be changed now. A fork shares them until one side writes. */
   change(state) {
@@ -175,6 +177,11 @@ export class Life {
     // The messages in it are in the store already, so only the head is new.
     const fresh = head.length + (this.sent ? 0 : system.length);
     this.sent = true;
+    if (config.body === 'state') {
+      const items = this.change('requests');
+      items.splice(0, items.length, `${head.slice(0, head.lastIndexOf(','))}}`, `"${system}"`, ...window);
+      return this.set('requests', fresh);
+    }
     return { kind: 'body', chunked: config.body === 'chunked', make: () => Buffer.from(`${head}${system}","messages":[${window.join(',')}]}`, 'latin1'), fresh };
   }
   seen(item) {
@@ -264,7 +271,7 @@ export class Life {
 
   *live() {
     const { config } = this;
-    for (const [id, slot] of Object.entries(SLOTS)) yield { kind: 'register', slot: { id, ...slot, ...(config.strategies?.[id] && { strategy: config.strategies[id] }) }, fresh: 0 };
+    for (const [id, slot] of Object.entries(slots(config))) yield { kind: 'register', slot: { id, ...slot, ...(config.strategies?.[id] && { strategy: config.strategies[id] }) }, fresh: 0 };
     // With a crowd the store starts with that many short messages, each with a long key of its own that is indexed. That
     // makes the files a store saves beside its log large, as they are in a real one: some builds only then save them less often.
     if (config.crowd) {

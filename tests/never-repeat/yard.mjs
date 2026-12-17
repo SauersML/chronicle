@@ -4,7 +4,7 @@
 //                       [--from <package> [--convert '<command>']]
 //   node yard.mjs damage --build <package> --name <text> --age month --dir <folder> [--hurts 60] [--looks 100] [--set '{...}']
 //   node yard.mjs kills --build <package> --name <text> --dir <folder> [--kills 1000] [--rounds write,open,steps,power,convert]
-//                       [--wide] [--journal] [--beside <package>] [--body whole|chunked] [--broken late|nosync|nologsync|lonelog] [--from <package> [--convert '<command>']]
+//                       [--wide] [--journal] [--beside <package>] [--body whole|chunked|state] [--broken late|nosync|nologsync|lonelog] [--from <package> [--convert '<command>']]
 // `--wide` makes the files beside the log larger than 1 MiB. `--beside` opens a copy of each killed store too, and it is BAD if
 // only --build refuses it. With one round alone, all of --kills go to it.
 // `--from` lives the life with an older package and then converts: `--convert` gets the store's path as its last word. Without
@@ -19,7 +19,7 @@ import { parseArgs } from 'node:util';
 import { acknowledged } from './drive.mjs';
 import { CALLS, MODES, follow, loneLogSyncs, parse, writeImage } from './images.mjs';
 import { settings } from './life.mjs';
-import { ANSWERS, ask, counted, counts, gone as goneOf, unclear, walk, kind } from './truth.mjs';
+import { ANSWERS, ask, counted, counts, gone as goneOf, unclear, walk, held, kind } from './truth.mjs';
 
 const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, repairs: { type: 'string' }, ends: { type: 'boolean', default: false }, look: { type: 'string' }, first: { type: 'string', default: '0' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
@@ -75,6 +75,7 @@ const CONVERTER = o.convert ? null : fileURLToPath(new URL('./first-open.mjs', i
 const convertCommand = store => (o.convert ? ['sh', ['-c', `${o.convert} "$0"`, store]] : [process.execPath, [CONVERTER, BUILD, store]]);
 
 async function age() {
+  if (o.body === 'state') throw new Error('--body state is for `kills`');
   const config = settings(o.age, o.shape, { body: o.body, ...JSON.parse(o.set) });
   const store = join(DIR, 'store'), moments = join(DIR, 'moments.json');
   say(`=== ${o.name}, ${o.age}, ${o.shape}, bodies ${o.body}: ${config.days} days, ${config.lived} of them lived in full`);
@@ -508,6 +509,9 @@ async function power(images, plain) {
       const newer = kind(to);
       if (newer.some) count('power', newer.torn ? 'the log ends in the front of a record of the newer kind' : 'the log holds records of the newer kind');
       if (newer.some && !newer.named) note('power', { bad: 'a record of the newer kind, without the MANIFEST naming it' }, detail);
+      const says = held(to);
+      if (says) count('power', !says.whole ? 'what branches.bin says of the log is torn' : says.more ? 'branches.bin says that the log held more' : 'branches.bin says what the log holds');
+      if (says?.more && !o.broken) note('power', { bad: `branches.bin says that the log holds ${says.records} records up to number ${says.newest}, and it doesn't` }, detail);
       const logThere = join(to, 'records.log'), logWas = existsSync(logThere) ? readFileSync(logThere) : null;
       const [result, other] = await Promise.all([step('check', { module: BUILD, store: to, ...asked }), BESIDE ? step('check', { module: BESIDE, store: `${to}-beside`, ...asked }) : null]);
       // A build may keep what is left of a promised record that is damaged. On any other image it has nothing to keep.

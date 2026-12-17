@@ -13,9 +13,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CALLS, follow, parse, writeImage } from './images.mjs';
-import { bytes, change, kind, SEALED, walk } from './truth.mjs';
+import { bytes, change, held, kind, SEALED, walk } from './truth.mjs';
 
-const JOURNAL = 'made-up/journal', TORN = 'TORN-HALF', MORE = [1000001, 1000002, 1000003], JOBS = ['job/7/result', 'job/7/notes'], me = fileURLToPath(import.meta.url);
+const JOURNAL = 'made-up/journal', TORN = 'TORN-HALF', MORE = [1000001, 1000002, 1000003], JOBS = ['job/7/result', 'job/7/notes'], ASIDE = 'made-up-aside', me = fileURLToPath(import.meta.url);
 const load = where => createRequire(join(realpathSync(where), 'package.json'))(realpathSync(where)).JsStore;
 
 if (process.argv[2] === '--act') {
@@ -41,6 +41,15 @@ if (process.argv[2] === '--act') {
     if (what === 'set') { store.setStateJson('patched', { text: 'made up '.repeat(30), v: ++value }); say(`v patched ${value}`); }
     if (what === 'end') { store.endStates('job/7'); say('q'); }
     if (what === 'sync') for (let left = 4; left; left--) try { store.sync(); say('s'); break; } catch (error) { say(`x ${error.message.slice(0, 80).replaceAll('\n', ' ')}`); }
+    if (what === 'aside') {
+      // Messages on a branch of their own, each promised by a sync of its own.
+      if (!store.listBranches().some(one => one.name === ASIDE)) { store.createBranch(ASIDE); say(`k ${ASIDE}`); }
+      if (store.currentBranch().name !== ASIDE) store.switchBranch(ASIDE);
+      store.appendToStateJson('messages', { g: i }); say(`g ${i}`);
+      store.sync(); say('s');
+      if (i === many - 1) store.switchBranch('main');
+    }
+    if (what === 'delete') { say(`D ${ASIDE}`); store.deleteBranch(ASIDE); say(`d ${ASIDE}`); }
     if (what === 'save') {
       // A save with nothing new in the log.
       const name = `made-up-${named++}`;
@@ -75,6 +84,7 @@ if (process.argv[2] === '--look') {
       if (seen.current !== 'main') store.switchBranch('main');
       seen.values = Object.fromEntries([...JOBS, 'patched'].map(id => { try { return [id, store.getStateJson(id)?.v ?? null]; } catch (error) { return [id, error.message.slice(0, 120)]; } }));
       seen.ns = [...(seen.states.includes('messages') ? store.getStateJson('messages') ?? [] : []), ...store.getRecordIdsByType(JOURNAL).map(id => store.getRecord(id).payload).filter(payload => payload.length).map(payload => JSON.parse(payload))].map(one => one.n).sort((a, b) => a - b);
+      if (seen.branches.includes(ASIDE)) { store.switchBranch(ASIDE); seen.aside = (store.getStateJson('messages') ?? []).filter(one => 'g' in one).map(one => one.g); store.switchBranch('main'); }
       seen.size = statSync(join(path, 'records.log')).size;
       if (process.argv[6] === 'on') for (const n of MORE) store.appendJson(JOURNAL, { n });
       store.close();
@@ -150,7 +160,7 @@ function cut({ room, store, acks, parts }, modes, less = () => true, newer = fal
     }
   } });
   if (!images.length) throw new Error('premise: the last process changed nothing on the disk');
-  const logs = images.map(({ to }) => bytes(to, 'records.log')), kinds = newer ? images.map(({ to }) => kind(to)) : [], changes = waits ? images.map(({ to }) => change(to)) : [];
+  const logs = images.map(({ to }) => bytes(to, 'records.log')), kinds = newer ? images.map(({ to }) => kind(to)) : [], changes = waits ? images.map(({ to }) => change(to)) : [], says = images.map(({ to }) => held(to));
   // The old release comes first, and only to stores that it has to refuse and leave alone.
   const barred = images.filter((_, k) => kinds[k]?.named), refused = barred.length ? looked(o.old, room, barred.map(one => one.to)) : [];
   const tally = {}, bad = [], count = what => { tally[what] = (tally[what] ?? 0) + 1; };
@@ -159,15 +169,17 @@ function cut({ room, store, acks, parts }, modes, less = () => true, newer = fal
     if (refused[k].refuses && same) count('the old release refuses it and leaves it alone'); else { count('BAD'); bad.push(`after call ${call}, unsynced part ${mode}: the old release ${refused[k].refuses ? 'changed the log' : 'opened it'}`); }
   });
   looked(o.build, room, images.map(one => one.to), newer ? 'on' : '').forEach((one, k) => {
-    const { mode, lines: heard, torn: was, call } = images[k];
+    const { to, mode, lines: heard, torn: was, call } = images[k];
     count('images');
     const done = [], states = [], branches = ['main'];
     let promised = 0, synced = -1;
-    heard.forEach((line, at) => { const [mark, name] = line.split(' '); if (mark === 'a') done.push(Number(name)); if (mark === 's') { promised = done.length; synced = at; } if (mark === 'r') states.push(name); if (mark === 'k') branches.push(name); });
+    heard.forEach((line, at) => { const [mark, name] = line.split(' '); if (mark === 'a') done.push(Number(name)); if (mark === 's') { promised = done.length; synced = at; } if (mark === 'r') states.push(name); if (mark === 'k') branches.push(name); if (mark === 'D') branches.splice(branches.indexOf(name), 1); });
     // Only a sync of the last process, after the tearing, promises that the torn end is gone for good.
     const cleaned = was && synced > heard.indexOf('t');
     const wrong = [], is = kinds[k], named = changes[k];
     if (named) count('branches.bin names a state change');
+    if (says[k]) count(!says[k].whole ? 'what branches.bin says of the log is torn' : 'branches.bin says what the log holds');
+    if (says[k]?.more) wrong.push(`branches.bin says that the log holds ${says[k].records} records up to number ${says[k].newest}, and it doesn't`);
     if (named && !named.there && mode !== 'hole') wrong.push(`branches.bin names state change ${named.sequence} on branch ${named.branch}, and the log lacks it`);
     if (waits && images[k].between) count("between the log's sync and the next branches.bin");
     if (is?.some && !is.named) wrong.push('a record of the newer kind, without the MANIFEST naming it');
@@ -183,6 +195,10 @@ function cut({ room, store, acks, parts }, modes, less = () => true, newer = fal
       for (const [id, v] of values) if (!(one.values[id] >= Number(v))) wrong.push(`promised: ${id} has the value ${v}. It reads as ${one.values[id]}`);
       if (is?.torn && mode !== 'hole' && one.dropped !== is.torn) wrong.push(`${is.torn} bytes of a torn newer record, and the open reports ${one.dropped}`);
       if (newer) wrong.push(...wentOn(to, one));
+      const aside = heard.slice(0, synced + 1).filter(line => line.startsWith('g ')).map(line => Number(line.slice(2)));
+      if (one.aside && aside.some((g, at) => one.aside[at] !== g)) wrong.push(`the branch is there, and of its messages ${aside.join(' ')} it has ${one.aside.join(' ') || 'none'}`);
+      if (heard.includes(`d ${ASIDE}`)) { count('after the deletion'); if (one.aside) wrong.push('the deleted branch is back'); }
+      else if (heard.includes(`D ${ASIDE}`)) count(`while it is deleted: the branch is ${one.aside ? 'whole' : 'gone'}`);
       if (lost.length) wrong.push(`registered or created, and missing: ${lost.slice(0, 4).join(' ')}`);
     }
     if (cleaned && logs[k].includes(TORN)) wrong.push('the torn end is back after a sync');
@@ -288,6 +304,14 @@ if (o.waits) {
   const good = o.waits === 'yes' ? !silent.length && refused.length : silent.length;
   say(`${good ? 'CONTROL as it should be' : 'CONTROL FAILED'}, state.bin waits, the log's lone syncs left out: ${broken.tally.images} images, a promised state change is missing and the store opens ${silent.length} times, it refuses ${refused.length} times${silent.length ? `, for example ${silent[0].slice(0, 200)}` : ''}`);
   if (!good) red++;
+  // A branch is deleted while state.bin waits. Its heads may leave state.bin only once branches.bin has it no more.
+  const away = record([[['open'], ['first'], ['crowd'], ['put', 13], ['sync'], ['close']], [['open'], ['aside', 3], ['put', 3], ['sync'], ['put', 1], ['sync'], ['delete'], ['put', 2], ['sync'], ['put', 2], ['sync'], ['put', 1], ['sync'], ['kill']]]), gave = cut(away, ALL, undefined, false, true);
+  report('a branch is deleted', gave);
+  for (const part of ['after the deletion', 'while it is deleted: the branch is whole']) if (!gave.tally[part]) { say(`NO RESULT, a branch is deleted: in no image: ${part}`); red++; }
+  const calls = away.parts.at(-1), began = calls.findIndex(call => call.name === 'write' && nameIn(call) === away.acks && textIn(call).startsWith('D ')), hex = Buffer.from('/branches.bin"').toString('hex').replace(/../g, '\\x$&').slice(0, -4);
+  const names = new Set(calls.slice(began).filter(call => call.name.startsWith('rename') && call.args.includes(hex)));
+  if (began < 0 || !names.size) throw new Error('premise: the deletion saves branches.bin');
+  control('a branch is deleted, and branches.bin is never saved again', cut(away, ['lost', 'cut'], call => !names.has(call), false, true), /it refuses to open|is back|of its messages/);
   // A release that doesn't know the name opens the store and writes on, and after it this build again. The power goes in either of the two.
   const large = [['open'], ['first'], ['crowd'], ['put', 13], ['sync'], ['close']], named = [['open'], ['put', 2], ['sync'], ['put', 3], ['sync'], ['kill']];
   for (const [name, build] of o.older.map(one => one.split('='))) {

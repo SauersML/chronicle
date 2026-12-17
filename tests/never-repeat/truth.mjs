@@ -64,6 +64,17 @@ export function change(path) {
   const [branch, sequence] = [at, at + 8].map(spot => Number(data.readBigUInt64LE(spot)));
   return { branch, sequence, there: walk(bytes(path, 'records.log')).some(one => one.branch === branch && one.sequence >= sequence) };
 }
+/**
+ * What a sync that only flushes the log says of it behind the end of branches.bin: how many records it holds, the newest one's number, and that
+ * of the newest state change. The log was synced first, so a power cut may leave these bytes old, torn or not at all, but never ahead of it (`more`).
+ */
+export function held(path) {
+  const data = bytes(path, 'branches.bin'), at = data.length >= 21 ? 21 + Number(data.readBigUInt64LE(13)) : 0, rest = data.subarray(at);
+  if (!at || !rest.length || rest.length === 16) return null;
+  if (rest.length !== 32 || rest.toString('latin1', 0, 4) !== 'HLD\0' || crc32(rest.subarray(0, 28)) !== rest.readUInt32LE(28)) return { whole: false };
+  const [records, newest, change] = [4, 12, 20].map(spot => Number(rest.readBigUInt64LE(spot))), all = walk(bytes(path, 'records.log')), last = all.reduce((most, one) => Math.max(most, one.id), 0);
+  return { whole: true, records, newest, change, more: all.length < records || last < Math.max(newest, change) };
+}
 /** One file of a store, or nothing. */
 export const bytes = (path, name) => (existsSync(join(path, name)) ? readFileSync(join(path, name)) : Buffer.alloc(0));
 /** How a record begins whose checksum covers its header too. */
