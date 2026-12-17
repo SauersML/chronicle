@@ -21,6 +21,8 @@ jobs:
         with: { path: f789035a, ref: f789035a7369dbd76f00898e0d2a3f292ddcac30 }
       - uses: actions/checkout@v4
         with: { path: 4e572fc5, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b }
+      - uses: actions/checkout@v4
+        with: { path: 53deb545, ref: 53deb545c77bfa15b4ebd4406f06aaaedbc672c9 }
       - name: attacks on f789035a
         run: |
           cp mine/header.rs f789035a/src/header.rs
@@ -37,3 +39,13 @@ jobs:
         run: |
           cat mine/compiled_from.rs mine/old_refuses.rs >> 4e572fc5/src/lib.rs
           bash mine/attack.sh 4e572fc5 old_refuses --release
+      - name: where the new kind begins, alone, 53deb545
+        if: always()
+        run: |
+          cp mine/header.rs 53deb545/src/header.rs
+          cp mine/attack5.rs 53deb545/src/attack.rs
+          sed -i 's|// SEALED: ||' 53deb545/src/attack.rs
+          printf '\n#[cfg(test)]\nmod header;\n#[cfg(test)]\nmod attack;\n' >> 53deb545/src/lib.rs
+          cat mine/compiled_from.rs >> 53deb545/src/lib.rs
+          CHECKSUM_COVERS_ALL=1 bash mine/attack.sh 53deb545 attack::headers_where --release
+          bash mine/attack.sh 53deb545 attack::lock_held --release
