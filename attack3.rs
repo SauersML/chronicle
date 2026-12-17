@@ -1,0 +1,610 @@
+//! Throwaway attacks on patches that name bytes of other records (`PatchStep::From`), on made-up data. Every read has to give the
+//! right value or an error: never a wrong value, a panic or a hang.
+use crate::convert::{convert, Form, Limits};
+use crate::records::RecordLog;
+use crate::state::{patch, StateManager};
+use crate::types::*;
+use crate::{Store, StoreConfig};
+use std::collections::HashMap;
+use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::time::Instant;
+
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn text(&mut self, most: usize) -> String {
+        let len = self.below(most);
+        let mut out = String::new();
+        while out.len() < len {
+            out += &format!("{:x} ", self.next() >> self.below(60));
+        }
+        out
+    }
+}
+
+fn open(path: &Path) -> Store {
+    Store::open_or_create(StoreConfig { path: path.into(), blob_cache_size: 10, create_if_missing: true }).unwrap()
+}
+
+/// A body as it was written: where, and what a read has to give.
+struct Written {
+    branch: BranchId,
+    state: &'static str,
+    record: RecordId,
+    sequence: Sequence,
+    value: Vec<u8>,
+}
+
+const LIST: StateStrategy = StateStrategy::AppendLog { delta_snapshot_every: 5, full_snapshot_every: 4 };
+
+/// Messages, lists, bodies made of them, on branches that come and go.
+fn history(path: &Path, dice: &mut Dice, turns: usize) -> Vec<Written> {
+    history_saved_halfway(path, dice, turns, None)
+}
+
+/// With `saved`, the store as its last checkpoint before a crash left it is copied there halfway, and later turns make no branch.
+fn history_saved_halfway(path: &Path, dice: &mut Dice, turns: usize, saved: Option<&Path>) -> Vec<Written> {
+    let store = open(path);
+    let states = [
+        ("body", StateStrategy::PatchFromLog),
+        ("other body", StateStrategy::PatchFromLog),
+        ("list", LIST),
+        ("places", StateStrategy::List),
+        ("table", StateStrategy::Snapshot),
+    ];
+    for (id, strategy) in states {
+        store.register_state(StateRegistration { id: id.into(), strategy, initial_value: None }).unwrap();
+    }
+    let mut known: Vec<Vec<u8>> = Vec::new();
+    let mut written = Vec::new();
+    let mut branches = vec![store.current_branch()];
+    for n in 0..turns {
+        if let (Some(saved), true) = (saved, n == turns / 2) {
+            store.sync().unwrap();
+            copy_all(path, saved);
+        }
+        let branch = branches[dice.below(branches.len())].clone();
+        let item = |known: &mut Vec<Vec<u8>>, dice: &mut Dice| {
+            let item = format!("\"{n} {}\"", dice.text(400)).into_bytes();
+            known.push(item.clone());
+            item
+        };
+        match dice.below(12) {
+            0..=3 => {
+                let id = ["list", "places"][dice.below(2)];
+                let len = store.get_state_len_on(branch.id, id).unwrap().unwrap_or(0);
+                let operation = match dice.below(4) {
+                    0 => StateOperation::AppendMany((0..1 + dice.below(4)).map(|_| item(&mut known, dice)).collect()),
+                    1 if len > 0 => StateOperation::Edit { index: dice.below(len), new_value: item(&mut known, dice) },
+                    _ => StateOperation::Append(item(&mut known, dice)),
+                };
+                store.update_state_on(branch.id, id, operation).unwrap();
+            }
+            4 => {
+                let item = item(&mut known, dice);
+                store.append_on(branch.id, RecordInput::raw("message", item)).unwrap();
+            }
+            5 => {
+                store.update_state_on(branch.id, "table", StateOperation::Set(dice.text(900).into_bytes())).unwrap();
+            }
+            6 if branches.len() < 6 && n > 20 && (saved.is_none() || n < turns / 2) => {
+                let name = format!("branch {n}");
+                let made = match dice.below(2) {
+                    0 => store.create_branch(&name, Some(&branch.name)),
+                    _ => {
+                        let head = store.list_branches().into_iter().find(|b| b.id == branch.id).unwrap().head;
+                        store.create_branch_at(&name, &branch.name, Sequence(head.0 - head.0 * dice.below(50) as u64 / 100))
+                    }
+                };
+                branches.push(made.unwrap());
+            }
+            _ => {
+                let state = ["body", "other body"][dice.below(2)];
+                let mut value = store.get_state_on(branch.id, state).unwrap().unwrap_or_default();
+                if value.len() > 9_000 || dice.below(9) == 0 {
+                    value.drain(..value.len() * 2 / 3);
+                }
+                for _ in 0..1 + dice.below(8) {
+                    let Some(from) = known.get(known.len().wrapping_sub(1 + dice.below(40.min(known.len())))) else { break };
+                    let start = dice.below(from.len());
+                    let end = start + dice.below(from.len() - start + 1);
+                    let place = if dice.below(3) == 0 { dice.below(value.len() + 1) } else { value.len() };
+                    drop(value.splice(place..place, from[start..end].iter().copied()));
+                    value.extend_from_slice(dice.text(12).as_bytes());
+                }
+                let record = store.update_state_on(branch.id, state, StateOperation::Set(value.clone())).unwrap();
+                written.push(Written { branch: branch.id, state, record: record.id, sequence: record.sequence, value });
+            }
+        }
+    }
+    // One branch goes. What it brought to the log may still be named elsewhere.
+    if saved.is_none() && branches.len() > 2 {
+        let gone = branches.swap_remove(1 + dice.below(branches.len() - 1));
+        if store.delete_branch(&gone.name).is_ok() {
+            written.retain(|body| body.branch != gone.id);
+        }
+    }
+    store.sync().unwrap();
+    written
+}
+
+/// The store at `from` with each record as `change` leaves it.
+fn rewrite(from: &Path, to: &Path, mut change: impl FnMut(&mut Record, Option<&mut StateUpdateRecord>)) {
+    fs::create_dir_all(to.join("blobs")).unwrap();
+    let mut moved = HashMap::new();
+    let source = RecordLog::open_to_read(&from.join("records.log")).unwrap();
+    let log = RecordLog::open(to.join("records.log")).unwrap();
+    for read in source.iter() {
+        let (offset, mut record) = read.unwrap();
+        let mut update = (record.record_type == "state_update").then(|| StateUpdateRecord::decode(&record).unwrap());
+        change(&mut record, update.as_mut());
+        if let Some(mut update) = update {
+            update.prev_update_offset = update.prev_update_offset.map(|prev| moved[&prev]);
+            record.payload = update.encode().unwrap().0;
+        }
+        moved.insert(offset, log.append_record(&record).unwrap());
+    }
+    StateManager::load(from.join("state.bin")).unwrap().save_moved(&to.join("state.bin"), &moved, false).unwrap();
+    for name in ["branches.bin", "MANIFEST", "LOCK"] {
+        fs::copy(from.join(name), to.join(name)).unwrap();
+    }
+}
+
+/// Everything that earlier records brought, by its first eight bytes at every place.
+#[derive(Default)]
+struct Entries {
+    entries: Vec<(RecordId, u32, Vec<u8>)>,
+    places: HashMap<[u8; 8], Vec<(usize, usize)>>,
+}
+
+impl Entries {
+    fn add(&mut self, record: &Record) {
+        for (item, entry) in patch::brought(record).unwrap_or_default().into_iter().enumerate() {
+            for (at, bytes) in entry.windows(8).enumerate() {
+                self.places.entry(bytes.try_into().unwrap()).or_default().push((self.entries.len(), at));
+            }
+            self.entries.push((record.id, item as u32, entry));
+        }
+    }
+
+    /// `text` as steps that name some of it, in ways a writer could choose.
+    fn naming(&self, text: &[u8], dice: &mut Dice) -> Vec<PatchStep> {
+        let mut steps = Vec::new();
+        let (mut at, mut done) = (0, 0);
+        while at + 8 <= text.len() {
+            let found = self.places.get(&text[at..at + 8]).filter(|_| dice.below(8) > 0);
+            let Some(found) = found else {
+                at += 1;
+                continue;
+            };
+            let (entry, from) = found[dice.below(found.len())];
+            let (record, item, bytes) = &self.entries[entry];
+            let most = bytes[from..].iter().zip(&text[at..]).take_while(|(a, b)| a == b).count();
+            let len = if dice.below(4) == 0 { 1 + dice.below(most) } else { most };
+            if at > done {
+                steps.push(PatchStep::Insert(text[done..at].to_vec()));
+            }
+            steps.push(PatchStep::From { record: *record, item: *item, at: from as u64, len: len as u64 });
+            if dice.below(20) == 0 {
+                steps.push(PatchStep::From { record: *record, item: *item, at: bytes.len() as u64, len: 0 });
+            }
+            at += len;
+            done = at;
+        }
+        if done < text.len() {
+            steps.push(PatchStep::Insert(text[done..].to_vec()));
+        }
+        steps
+    }
+}
+
+/// The store at `from` with patches that name what they can. Returns how many steps do.
+fn name_all(from: &Path, to: &Path, dice: &mut Dice) -> usize {
+    let mut entries = Entries::default();
+    let mut named = 0;
+    rewrite(from, to, |record, update| {
+        if let Some(StateUpdateRecord { operation: StateOperation::Patch(patch), .. }) = update {
+            let steps = std::mem::take(&mut patch.steps).into_iter().flat_map(|step| match step {
+                PatchStep::Insert(text) => entries.naming(&text, dice),
+                step => vec![step],
+            });
+            patch.steps = steps.collect();
+            named += patch.steps.iter().filter(|step| matches!(step, PatchStep::From { .. })).count();
+        }
+        entries.add(record);
+    });
+    named
+}
+
+#[derive(Default, Debug)]
+struct Outcome {
+    right: usize,
+    errors: usize,
+    wrong: usize,
+    panics: Vec<String>,
+    slowest: f64,
+}
+
+fn read_all(store: &Store, written: &[Written], outcome: &mut Outcome) {
+    for body in written {
+        let began = Instant::now();
+        let read = catch_unwind(AssertUnwindSafe(|| store.get_state_at_record_on(body.branch, body.state, body.record)));
+        outcome.slowest = outcome.slowest.max(began.elapsed().as_secs_f64());
+        match read {
+            Ok(Ok(value)) if value == body.value => outcome.right += 1,
+            Ok(Ok(_)) => outcome.wrong += 1,
+            Ok(Err(_)) => outcome.errors += 1,
+            Err(panic) => outcome.panics.push(match (panic.downcast_ref::<String>(), panic.downcast_ref::<&str>()) {
+                (Some(text), _) => text.clone(),
+                (_, Some(text)) => text.to_string(),
+                _ => "?".into(),
+            }),
+        }
+    }
+}
+
+fn all_right(path: &Path, written: &[Written], what: &str) {
+    let store = open(path);
+    let mut outcome = Outcome::default();
+    read_all(&store, written, &mut outcome);
+    assert_eq!((outcome.right, outcome.errors, outcome.wrong, outcome.panics.len()), (written.len(), 0, 0, 0), "{what}: {outcome:?}");
+    for body in written {
+        let at = store.get_state_at_on(body.branch, body.state, body.sequence).unwrap();
+        assert!(at.as_ref() == Some(&body.value), "{what}: {} at sequence {}", body.state, body.sequence.0);
+    }
+}
+
+#[test]
+fn random_histories_read_right_and_go_there_and_back() {
+    let (mut bodies, mut steps) = (0, 0);
+    for seed in 0..40 {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [plain, names, patches, back, straight] = ["plain", "names", "patches", "back", "straight"].map(|n| dir.path().join(n));
+        let mut dice = Dice(seed);
+        let written = history(&plain, &mut dice, 300);
+        let named = name_all(&plain, &names, &mut dice);
+        all_right(&plain, &written, "plain");
+        all_right(&names, &written, &format!("seed {seed}, names"));
+        convert(&names, &patches, Form::Patches(Limits::default())).unwrap();
+        all_right(&patches, &written, &format!("seed {seed}, patches"));
+        convert(&patches, &back, Form::Whole).unwrap();
+        convert(&names, &straight, Form::Whole).unwrap();
+        assert!(fs::read(back.join("records.log")).unwrap() == fs::read(straight.join("records.log")).unwrap(), "seed {seed}");
+        all_right(&back, &written, &format!("seed {seed}, back"));
+        bodies += written.len();
+        steps += named;
+    }
+    println!("ATTACK histories: 40 stores, {bodies} bodies, {steps} steps that name a record: all right in all four forms");
+}
+
+#[test]
+fn damage_gives_an_error_or_the_right_value() {
+    let mut outcome = Outcome::default();
+    let mut lost = HashMap::<&str, (usize, usize)>::new();
+    for seed in 100..110 {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [plain, names] = ["plain", "names"].map(|n| dir.path().join(n));
+        let mut dice = Dice(seed);
+        let written = history(&plain, &mut dice, 300);
+        name_all(&plain, &names, &mut dice);
+        let store = open(&names);
+        store.sync().unwrap();
+        let log = names.join("records.log");
+        let good = fs::read(&log).unwrap();
+        for _ in 0..120 {
+            let mut bytes = good.clone();
+            let kind = ["one byte", "three bytes", "a hole of zeros", "two places swapped", "a piece from elsewhere"][dice.below(5)];
+            let at = dice.below(bytes.len() - 600);
+            match kind {
+                "one byte" => bytes[at] ^= 1 + dice.below(255) as u8,
+                "three bytes" => (0..3).for_each(|_| { let at = dice.below(good.len()); bytes[at] ^= 1 + dice.below(255) as u8 }),
+                "a hole of zeros" => bytes[at..at + 1 + dice.below(500)].fill(0),
+                "two places swapped" => bytes.swap(at, at + 1 + dice.below(300)),
+                _ => { let from = dice.below(good.len() - 600); let len = 1 + dice.below(500); bytes[at..at + len].copy_from_slice(&good[from..from + len]) }
+            }
+            fs::write(&log, &bytes).unwrap();
+            let before = outcome.errors;
+            read_all(&store, &written, &mut outcome);
+            let share = lost.entry(kind).or_default();
+            *share = (share.0 + outcome.errors - before, share.1 + written.len());
+        }
+        fs::write(&log, &good).unwrap();
+        let mut healed = Outcome::default();
+        read_all(&store, &written, &mut healed);
+        assert_eq!(healed.right, written.len(), "seed {seed}: with the good bytes back every body reads again: {healed:?}");
+    }
+    println!("ATTACK damage: {outcome:?}, lost by kind (bodies, of) {lost:?}");
+    assert!(outcome.wrong == 0 && outcome.panics.is_empty() && outcome.errors > 0);
+}
+
+#[test]
+fn steps_that_name_nonsense_give_an_error() {
+    let mut outcome = Outcome::default();
+    for seed in 200..230 {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [plain, names, evil] = ["plain", "names", "evil"].map(|n| dir.path().join(n));
+        let mut dice = Dice(seed);
+        let written = history(&plain, &mut dice, 300);
+        name_all(&plain, &names, &mut dice);
+        rewrite(&names, &evil, |record, update| {
+            let Some(StateUpdateRecord { operation: StateOperation::Patch(patch), .. }) = update else { return };
+            if dice.below(4) > 0 || patch.steps.is_empty() {
+                return;
+            }
+            let odd = |dice: &mut Dice, near: u64| match dice.below(8) {
+                0 => 0,
+                1 => u64::MAX,
+                2 => u64::MAX - dice.below(500) as u64,
+                3 => 1 << 63,
+                4 => (1 << 63) - 1,
+                5 => 1 << 32,
+                _ => (near + dice.below(40) as u64).saturating_sub(20),
+            };
+            let step = match dice.below(5) {
+                0 => PatchStep::Copy(odd(&mut dice, 100), odd(&mut dice, 100)),
+                1 => PatchStep::From { record: record.id, item: 0, at: 0, len: 5 },
+                _ => PatchStep::From {
+                    record: RecordId(odd(&mut dice, record.id.0)),
+                    item: odd(&mut dice, 0) as u32,
+                    at: odd(&mut dice, 50),
+                    len: odd(&mut dice, 50),
+                },
+            };
+            let at = dice.below(patch.steps.len());
+            if dice.below(2) == 0 { patch.steps[at] = step } else { patch.steps.insert(at, step) }
+            // Half of them get the length that their steps add up to, so a check of the sum lets them on.
+            if dice.below(2) == 0 {
+                patch.len = patch.steps.iter().fold(0, |sum: u64, step| {
+                    sum.wrapping_add(match step {
+                        PatchStep::Copy(_, len) | PatchStep::From { len, .. } => *len,
+                        PatchStep::Insert(bytes) => bytes.len() as u64,
+                    })
+                });
+            }
+        });
+        read_all(&open(&evil), &written, &mut outcome);
+        // The converter meets the same steps. It may refuse, and must not die.
+        let to = dir.path().join("whole");
+        let converted = catch_unwind(AssertUnwindSafe(|| convert(&evil, &to, Form::Whole).map(|_| ())));
+        match converted {
+            Ok(Ok(())) => read_all(&open(&to), &written, &mut outcome),
+            Ok(Err(_)) => {}
+            Err(_) => outcome.panics.push("in the converter".into()),
+        }
+    }
+    let mut kinds = HashMap::<&str, usize>::new();
+    outcome.panics.iter().for_each(|text| *kinds.entry(text).or_default() += 1);
+    println!("ATTACK nonsense: right {}, errors {}, wrong {}, slowest {:.3} s, panics {kinds:?}", outcome.right, outcome.errors, outcome.wrong, outcome.slowest);
+    assert!(outcome.wrong == 0 && outcome.panics.is_empty() && outcome.errors > 0);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn an_id_that_a_later_record_has_too_never_gives_a_wrong_value() {
+    let (mut outcome, mut live, mut converted_right) = (Outcome::default(), 0, 0);
+    for seed in 300..330 {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [plain, names, twice, whole] = ["plain", "names", "twice", "whole"].map(|n| dir.path().join(n));
+        let mut dice = Dice(seed);
+        let written = history(&plain, &mut dice, 300);
+        name_all(&plain, &names, &mut dice);
+        // From some record on, messages get IDs that earlier records have.
+        rewrite(&names, &twice, |record, _| {
+            if record.record_type == "message" && record.id.0 > 60 && dice.below(2) == 0 {
+                record.id = RecordId(1 + dice.below(record.id.0 as usize - 1) as u64);
+            }
+        });
+        live += written.len();
+        let store = open(&twice);
+        read_all(&store, &written, &mut outcome);
+        drop(store);
+        if convert(&twice, &whole, Form::Whole).is_ok() {
+            let mut after = Outcome::default();
+            read_all(&open(&whole), &written, &mut after);
+            assert!(after.wrong == 0 && after.panics.is_empty(), "{after:?}");
+            converted_right += after.right;
+        }
+    }
+    println!("ATTACK same ID twice: of {live} bodies {} right, {} errors, {} wrong, panics {:?}; right after the converter: {converted_right}", outcome.right, outcome.errors, outcome.wrong, outcome.panics);
+    assert!(outcome.wrong == 0 && outcome.panics.is_empty());
+}
+
+/// A log of messages of `size` bytes, and one body per turn that names `names` of them.
+fn long_chain(path: &Path, turns: usize, names: usize, size: usize) -> Vec<Written> {
+    let plain = path.join("plain");
+    let mut dice = Dice(7);
+    let mut written = Vec::new();
+    {
+        let store = open(&plain);
+        store.register_state(StateRegistration { id: "body".into(), strategy: StateStrategy::PatchFromLog, initial_value: None }).unwrap();
+        let mut value: Vec<u8> = (0..1_000_000 / 17).flat_map(|_| format!("{:016x} ", dice.next()).into_bytes()).collect();
+        for _ in 0..turns {
+            for _ in 0..names {
+                let text: String = (0..size / 17).map(|_| format!("{:016x} ", dice.next())).collect();
+                store.append(RecordInput::raw("message", text.clone().into_bytes())).unwrap();
+                value.extend_from_slice(text.as_bytes());
+            }
+            let record = store.update_state("body", StateOperation::Set(value.clone())).unwrap();
+            written.push(Written { branch: record.branch, state: "body", record: record.id, sequence: record.sequence, value: value.clone() });
+        }
+    }
+    let named = name_all(&plain, &path.join("names"), &mut Dice(8));
+    println!("ATTACK long chain: {turns} turns, {named} steps, {} bytes of log instead of {}", fs::metadata(path.join("names/records.log")).unwrap().len(), fs::metadata(plain.join("records.log")).unwrap().len());
+    written
+}
+
+#[test]
+fn a_long_chain_of_names_reads_in_time() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let written = long_chain(dir.path(), 200, 7, 2_000);
+    for name in ["plain", "names"] {
+        let store = open(&dir.path().join(name));
+        let mut times: Vec<f64> = Vec::new();
+        for body in written.iter().step_by(10) {
+            let began = Instant::now();
+            assert!(store.get_state_at_record("body", body.record).unwrap() == body.value);
+            times.push(began.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("ATTACK long chain, {name}: a body's read, warm: first {:.1} ms, middle {:.1}, last {:.1}", times[0], times[times.len() / 2], times[times.len() - 1]);
+    }
+}
+
+#[test]
+fn steps_that_go_back_and_forth_between_two_large_records() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let [plain, names] = ["plain", "names"].map(|n| dir.path().join(n));
+    let mut dice = Dice(9);
+    let mut large = |_| -> Vec<u8> { (0..8_000_000 / 17).flat_map(|_| format!("{:016x} ", dice.next()).into_bytes()).collect() };
+    let two = [large(0), large(1)];
+    let (first, second, value) = {
+        let store = open(&plain);
+        store.register_state(StateRegistration { id: "body".into(), strategy: StateStrategy::PatchFromLog, initial_value: None }).unwrap();
+        let ids = [&two[0], &two[1]].map(|text| store.append(RecordInput::raw("message", text.clone())).unwrap().id);
+        store.update_state("body", StateOperation::Set(vec![b'x'; 100_000])).unwrap();
+        let mut value = vec![b'x'; 100_000];
+        (0..100).for_each(|i| value.extend_from_slice(&two[i % 2][i * 1000..i * 1000 + 500]));
+        let record = store.update_state("body", StateOperation::Set(value.clone())).unwrap();
+        (ids, record.id, value)
+    };
+    rewrite(&plain, &names, |_, update| {
+        if let Some(StateUpdateRecord { operation: StateOperation::Patch(patch), .. }) = update {
+            let steps = (0..100).map(|i| PatchStep::From { record: first[i % 2], item: 0, at: i as u64 * 1000, len: 500 });
+            patch.steps = std::iter::once(PatchStep::Copy(0, 100_000)).chain(steps).collect();
+        }
+    });
+    let store = open(&names);
+    let began = Instant::now();
+    assert!(store.get_state_at_record("body", second).unwrap() == value);
+    println!("ATTACK back and forth: 100 steps between two records of 8 MB: {:.2} s", began.elapsed().as_secs_f64());
+}
+
+fn copy_all(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() { copy_all(&entry.path(), &to) } else { drop(fs::copy(entry.path(), to).unwrap()) }
+    }
+}
+
+fn try_open(path: &Path) -> Result<Store, String> {
+    let config = StoreConfig { path: path.into(), blob_cache_size: 10, create_if_missing: false };
+    match catch_unwind(AssertUnwindSafe(|| Store::open_or_create(config))) {
+        Ok(opened) => opened.map_err(|error| format!("refused: {error}")),
+        Err(panic) => Err(format!("panic: {}", panic.downcast_ref::<String>().cloned().unwrap_or_default())),
+    }
+}
+
+fn expect_all(store: &Store, written: &[Written], what: &str) {
+    let mut outcome = Outcome::default();
+    read_all(store, written, &mut outcome);
+    assert!(outcome.right == written.len() && outcome.panics.is_empty(), "{what}: {} bodies, {outcome:?}", written.len());
+}
+
+#[test]
+fn a_crash_after_the_last_checkpoint() {
+    let (mut kept, mut lost, mut added, mut wrong) = (0, 0, 0, 0);
+    let mut ends = std::collections::BTreeMap::<String, usize>::new();
+    for seed in 500..512 {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [plain, saved, names] = ["plain", "saved", "names"].map(|n| dir.path().join(n));
+        let mut dice = Dice(seed);
+        let written = history_saved_halfway(&plain, &mut dice, 300, Some(&saved));
+        let records = RecordLog::open_to_read(&saved.join("records.log")).unwrap().iter().count();
+        for file in ["state.bin", "branches.bin"] {
+            fs::copy(saved.join(file), plain.join(file)).unwrap();
+        }
+        name_all(&plain, &names, &mut dice);
+        let bytes = fs::read(names.join("records.log")).unwrap();
+        let mut starts: Vec<(RecordId, usize)> = Vec::new();
+        for read in RecordLog::open_to_read(&names.join("records.log")).unwrap().iter() {
+            let (offset, record) = read.unwrap();
+            starts.push((record.id, offset as usize));
+        }
+        let end_of: HashMap<RecordId, usize> = starts
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, starts.get(i + 1).map_or(bytes.len(), |next| next.1)))
+            .collect();
+        let after = starts[records].1;
+        // Nothing damaged: the open replays every patch since the checkpoint.
+        let whole = dir.path().join("whole");
+        copy_all(&names, &whole);
+        expect_all(&open(&whole), &written, &format!("seed {seed}, replayed"));
+        for n in 0..40 {
+            let hurt = dir.path().join(format!("hurt {n}"));
+            copy_all(&names, &hurt);
+            let mut bytes = bytes.clone();
+            let at = after + dice.below(bytes.len() - after);
+            let kind = ["cut", "zeros to the end", "cut, then noise", "one byte"][dice.below(4)];
+            match kind {
+                "cut" => bytes.truncate(at),
+                "zeros to the end" => bytes[at..].fill(0),
+                "cut, then noise" => {
+                    bytes.truncate(at);
+                    (0..1 + dice.below(300)).for_each(|_| bytes.push(dice.next() as u8));
+                }
+                _ => bytes[at] ^= 1 + dice.below(255) as u8,
+            }
+            fs::write(hurt.join("records.log"), &bytes).unwrap();
+            let what = format!("seed {seed}, case {n}, {kind} at {at}");
+            let store = match try_open(&hurt) {
+                Ok(store) => store,
+                Err(why) => {
+                    // A debug build asserts in the index that IDs rise, as 0.8.1 does. No checksum covers an ID.
+                    let id = cfg!(debug_assertions) && why.contains("ascending order");
+                    assert!(kind == "one byte" && (id || why.starts_with("refused")), "{what}: {why}");
+                    *ends.entry(format!("{kind}, {}", if id { "ID assertion" } else { "refused" })).or_default() += 1;
+                    continue;
+                }
+            };
+            *ends.entry(format!("{kind}, opened")).or_default() += 1;
+            if kind == "one byte" {
+                let mut outcome = Outcome::default();
+                read_all(&store, &written, &mut outcome);
+                assert!(outcome.panics.is_empty(), "{what}: {outcome:?}");
+                wrong += outcome.wrong;
+                continue;
+            }
+            let mut left: Vec<Written> = Vec::new();
+            for body in written.iter().filter(|body| end_of[&body.record] <= at) {
+                left.push(Written { branch: body.branch, state: body.state, record: body.record, sequence: body.sequence, value: body.value.clone() });
+            }
+            lost += written.len() - left.len();
+            kept += left.len();
+            expect_all(&store, &left, &what);
+            // The store goes on, and its new records take the IDs that the lost ones had.
+            let branch = store.current_branch().id;
+            for _ in 0..6 {
+                store.append_on(branch, RecordInput::raw("message", dice.text(300).into_bytes())).unwrap();
+                let state = ["body", "other body"][dice.below(2)];
+                let mut value = store.get_state_on(branch, state).unwrap().unwrap_or_default();
+                value.extend_from_slice(dice.text(200).as_bytes());
+                let record = store.update_state_on(branch, state, StateOperation::Set(value.clone())).unwrap();
+                left.push(Written { branch, state, record: record.id, sequence: record.sequence, value });
+                added += 1;
+            }
+            expect_all(&store, &left, &format!("{what}, written on"));
+            drop(store);
+            all_right(&hurt, &left, &format!("{what}, opened again"));
+            if n % 4 == 0 {
+                let to = dir.path().join(format!("converted {n}"));
+                convert(&hurt, &to, Form::Whole).unwrap();
+                all_right(&to, &left, &format!("{what}, converted"));
+            }
+        }
+    }
+    println!("ATTACK crash: {ends:?}; {kept} bodies before the cut all right, {lost} lost with it, {added} written afterwards all right; after one damaged byte {wrong} wrong");
+    assert_eq!(wrong, 0);
+}
