@@ -39,6 +39,47 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// What a sync left in `records.log` alone. `branches.bin` ends with it, where
+/// an earlier release doesn't look:
+///
+/// ```text
+/// HLD\0 | records u64 | newest u64 | change u64 | CRC-32 of these
+/// ```
+///
+/// Every number is little-endian. The log is synced first, so whichever of
+/// these a power loss leaves, the log held as much.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// How many records the log holds.
+    pub records: u64,
+    /// The newest one's ID.
+    pub newest: u64,
+    /// The ID of the newest state change, 0 if the state files have it.
+    pub change: u64,
+}
+
+impl Held {
+    const MAGIC: &'static [u8; 4] = b"HLD\0";
+
+    fn section(self) -> Vec<u8> {
+        let numbers = [self.records, self.newest, self.change].map(u64::to_le_bytes);
+        let mut bytes = [Self::MAGIC.as_slice(), numbers.as_flattened()].concat();
+        bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+        bytes
+    }
+
+    /// `None` for one that a power loss tore.
+    fn read(section: &[u8]) -> Option<Self> {
+        let (fields, checksum) = section.split_last_chunk::<4>()?;
+        let numbers = fields.strip_prefix(Self::MAGIC.as_slice())?;
+        if numbers.len() != 3 * 8 || crc32fast::hash(fields).to_le_bytes() != *checksum {
+            return None;
+        }
+        let number = |n: usize| u64::from_le_bytes(numbers[n * 8..][..8].try_into().expect("eight bytes"));
+        Some(Self { records: number(0), newest: number(1), change: number(2) })
+    }
+}
+
 /// Magic bytes for branch index file.
 const BRANCH_INDEX_MAGIC: &[u8; 4] = b"BRI\0";
 
@@ -107,6 +148,9 @@ pub struct BranchManager {
 
     /// How far the state files have to go, by the file this manager loaded.
     needed: Extent,
+
+    /// What the loaded file ends with.
+    held: Option<Held>,
 }
 
 impl BranchManager {
@@ -137,6 +181,7 @@ impl BranchManager {
             index: RwLock::new(index),
             current: RwLock::new(main_id),
             needed: Extent::default(),
+            held: None,
         })
     }
 
@@ -150,6 +195,7 @@ impl BranchManager {
             index: RwLock::new(BranchIndex::default()),
             current: RwLock::new(BranchId(1)),
             needed: Extent::default(),
+            held: None,
         };
 
         if path.exists() {
@@ -750,6 +796,27 @@ impl BranchManager {
         self.needed
     }
 
+    /// What the log held at the last sync, if the file was not saved then.
+    pub(crate) fn held(&self) -> Option<Held> {
+        self.held
+    }
+
+    /// Name what the log holds, in the file as this manager last saved it. The
+    /// next save leaves it out again.
+    pub(crate) fn note_held(&self, held: Held) -> Result<()> {
+        Ok(self.checkpoint.note(&self.path, &held.section())?)
+    }
+
+    /// Whether `note_held` is to be called again although the log didn't grow.
+    pub(crate) fn note_is_due(&self) -> bool {
+        self.checkpoint.note_is_due()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pretend_synced(&self, at: std::time::Instant) {
+        self.checkpoint.pretend_synced(at);
+    }
+
     /// Save the branches at `path`, for a copy of the store whose state files
     /// are new and have no journal.
     pub(crate) fn save_at(mut self, path: PathBuf) -> Result<()> {
@@ -823,7 +890,9 @@ impl BranchManager {
         let mut section = Vec::new();
         file.read_to_end(&mut section)?;
         let before: [&[u8]; 5] = [&magic, &version, &current_bytes, &len_bytes, &encoded];
-        self.needed = Mark::read(&section, &before, &self.path)?.map(|mark| mark.extent).unwrap_or_default();
+        let (mark, held) = Mark::split(&section);
+        self.needed = Mark::read(mark, &before, &self.path)?.map(|mark| mark.extent).unwrap_or_default();
+        self.held = Held::read(held);
 
         Ok(())
     }

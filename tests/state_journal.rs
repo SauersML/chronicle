@@ -542,10 +542,15 @@ fn files_that_dont_belong_together_are_refused() {
         bytes[at] = b'r';
         fs::write(copy.join("branches.bin"), bytes).unwrap();
     });
-    refusal("neither state file", &|copy| {
+    let without_state_files = |copy: &Path| {
         for file in ["state.bin", "state.journal"] {
             fs::rename(copy.join(file), copy.join(format!("moved-{file}"))).unwrap();
         }
+    };
+    refusal("neither state file", &without_state_files);
+    refusal("neither state file, and a torn note behind branches.bin", &|copy| {
+        without_state_files(copy);
+        fs::write(copy.join("branches.bin"), [read(copy, "branches.bin"), vec![0; 32]].concat()).unwrap();
     });
     refusal("a changed byte in state.bin", &|copy| {
         let mut bytes = read(copy, "state.bin");

@@ -47,7 +47,6 @@ pub(crate) struct Extent {
 }
 
 const MARK_MAGIC: &[u8; 4] = b"SJB\0";
-const MARK_LEN: usize = 4 + 3 * 8 + 4;
 
 /// Ends the `state.bin` that a journal continues, with that file's own
 /// extent, and `branches.bin` beside it, with the one it needs.
@@ -59,6 +58,13 @@ pub(crate) struct Mark {
 }
 
 impl Mark {
+    const LEN: usize = 4 + 3 * 8 + 4;
+
+    /// The mark that may start `section`, and what follows it.
+    pub fn split(section: &[u8]) -> (&[u8], &[u8]) {
+        section.split_at(if section.starts_with(MARK_MAGIC) { section.len().min(Self::LEN) } else { 0 })
+    }
+
     /// The mark of a file that holds `before` and then the mark.
     pub fn new(extent: Extent, before: &[&[u8]]) -> Self {
         let mut hasher = crc32fast::Hasher::new();
@@ -71,8 +77,8 @@ impl Mark {
         Self { extent, checksum: hasher.finalize() }
     }
 
-    pub fn section(self) -> [u8; MARK_LEN] {
-        let mut bytes = [0; MARK_LEN];
+    pub fn section(self) -> [u8; Self::LEN] {
+        let mut bytes = [0; Self::LEN];
         bytes[..4].copy_from_slice(MARK_MAGIC);
         bytes[4..12].copy_from_slice(&self.extent.number.to_le_bytes());
         bytes[12..20].copy_from_slice(&self.extent.end.to_le_bytes());
@@ -84,7 +90,7 @@ impl Mark {
     /// The mark in `section`, which ends the file at `path` after `before`.
     /// `None` without one.
     pub fn read(section: &[u8], before: &[&[u8]], path: &Path) -> Result<Option<Self>> {
-        let Some(fields) = section.strip_prefix(MARK_MAGIC.as_slice()).filter(|rest| rest.len() == MARK_LEN - 4) else {
+        let Some(fields) = section.strip_prefix(MARK_MAGIC.as_slice()).filter(|rest| rest.len() == Self::LEN - 4) else {
             return Ok(None);
         };
         let extent = Extent { number: u64_at(fields, 0), end: u64_at(fields, 8), deleted: u64_at(fields, 16) };

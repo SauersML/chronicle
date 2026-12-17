@@ -2159,7 +2159,9 @@ impl JsStore {
     /// Flush pending record/state contents and publish metadata checkpoints.
     /// Large checkpoints (over 1 MiB) wait until the log has grown by their
     /// size or by 10,000 state updates, and until then an open replays the
-    /// updates from the log.
+    /// updates from the log. A call that leaves them notes behind the end of
+    /// `branches.bin` how much the log holds, so that an open notices if the
+    /// disk lost it.
     /// `close()` always publishes them.
     /// A failure to save field indexes is only logged, since they are derived.
     /// Once an fsync of the record log has failed, this call's own or a

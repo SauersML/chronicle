@@ -5,6 +5,7 @@
 
 mod manager;
 
+pub(crate) use manager::Held;
 pub use manager::{
     BranchGcOptions, BranchGcResult, BranchManager, HeadReconciliation, ReconciliationReport,
 };

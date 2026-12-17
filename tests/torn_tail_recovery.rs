@@ -180,6 +180,92 @@ fn a_copy_of_a_store_in_use_opens_as_of_its_log() {
     }
 }
 
+/// A sync that saves no file whole says behind the end of `branches.bin` what
+/// the log holds.
+#[test]
+fn what_a_sync_left_in_the_log_alone_is_missed_too() {
+    for journaled in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store");
+        let store = Store::create(config(&path)).unwrap();
+        let set = |id: &str| store.update_state(id, StateOperation::Set(b"1".to_vec())).unwrap();
+        if journaled {
+            register(&store, "list", StateStrategy::List);
+        } else {
+            // More than 1 MiB of state files.
+            (0..1100).for_each(|n| drop(set(&format!("{n:01000}"))));
+        }
+        store.create_branch("deleted", None).unwrap();
+        store.delete_branch("deleted").unwrap();
+        store.checkpoint().unwrap();
+        store.checkpoint().unwrap();
+        let files = || ["state.bin", "state.journal", "branches.bin"].map(|file| std::fs::read(path.join(file)).unwrap_or_default());
+        let saved = files();
+        let append = || {
+            store.append(RecordInput::raw("message", b"text".to_vec())).unwrap();
+            store.sync().unwrap();
+            log_of(&path).len()
+        };
+        let without = log_of(&path).len();
+        let (one, two) = (append(), append());
+        let left = files();
+        assert!(left[..2] == saved[..2], "setup: the syncs leave the state files");
+        assert_eq!((left[2].starts_with(&saved[2]), left[2].len()), (true, saved[2].len() + 32));
+
+        let log = log_of(&path);
+        let copy = |what: &str, len: usize| with_log(&path, &dir.path().join(what), &log_of(&path)[..len]);
+        for (len, lost) in [(two, 0), (two - 3, 1), (one, 1), (one - 3, 2), (without, 2)] {
+            let config = copy(&format!("{len} of {}", log.len()), len);
+            let opened = Store::open(config.clone()).unwrap();
+            let log = config.path.join("records.log");
+            let says = format!("{} lacks records that a sync had saved: the last {lost} of the log", log.display());
+            assert_eq!(missing(&opened), (lost > 0).then_some(says));
+            drop(opened);
+            assert_eq!(missing(&Store::open(config).unwrap()), None, "said once");
+        }
+
+        set("mode");
+        store.sync().unwrap();
+        let changed = log_of(&path).len();
+        append();
+        let opened = Store::open(copy("the state change is there", changed)).unwrap();
+        assert!(missing(&opened).unwrap().ends_with("the last 1 of the log"));
+        assert_eq!(opened.get_state("mode").unwrap(), Some(b"1".to_vec()));
+        let config = copy("the state change is gone", changed - 3);
+        for _ in 0..2 {
+            assert!(refusal(&config).contains("the last 2 of the log"));
+        }
+
+        // What a power loss leaves of the 32 bytes can say nothing, and takes
+        // nothing before them along.
+        let branches = std::fs::read(path.join("branches.bin")).unwrap();
+        let whole = saved[2].len();
+        let flipped = |at: usize| [&branches[..at], &[branches[at] ^ 1], &branches[at + 1..]].concat();
+        let cuts = [0, 1, 16, 31].map(|left| branches[..whole + left].to_vec());
+        for (n, torn) in cuts.into_iter().chain([[&branches[..whole], &[0; 32]].concat(), flipped(whole + 27)]).enumerate() {
+            let config = copy(&format!("torn {n}"), changed - 3);
+            std::fs::write(config.path.join("branches.bin"), torn).unwrap();
+            assert_eq!(missing(&Store::open(config).unwrap()), None, "{n}");
+        }
+
+        // A crash and a new open: the first sync saves whole, the second one
+        // writes behind that.
+        let again = copy("opened again", log_of(&path).len());
+        let reopened = Store::open(again.clone()).unwrap();
+        for (what, says) in [("first", "the last 1 of branch 'main'"), ("second", "the last 1 of the log")] {
+            reopened.update_state("mode", StateOperation::Set(what.into())).unwrap();
+            reopened.sync().unwrap();
+            let log = log_of(&again.path);
+            let lost = with_log(&again.path, &dir.path().join(format!("lost after the {what}")), &log[..log.len() - 3]);
+            let refused = refusal(&lost);
+            assert!(refused.contains(says), "{what}: {refused}");
+        }
+
+        store.checkpoint().unwrap();
+        assert_eq!(files()[2].len(), whole, "a whole save leaves them out");
+    }
+}
+
 /// The order README gives under "Copying a store", while branches are made.
 #[test]
 fn a_copy_in_the_order_readme_gives_names_the_branches_made_meanwhile() {
