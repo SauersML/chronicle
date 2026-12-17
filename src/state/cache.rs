@@ -205,6 +205,62 @@ const MAX_READ: u64 = 4 << 20;
 /// appended one at a time have the rest of their records between them.
 const MAX_GAP: u64 = 16 << 10;
 
+/// How many threads read items that lie apart in the log.
+const READERS: usize = 8;
+
+/// Items side by side in a list that one read of the log takes.
+struct Part<'a> {
+    items: &'a [&'a Item],
+    read: Range<u64>,
+    /// Where they go, with a comma between them.
+    into: &'a mut [u8],
+}
+
+/// How many of `items` one read takes from the first on, and what it reads.
+fn one_read(items: &[&Item]) -> (usize, Range<u64>) {
+    let mut read = 0..0;
+    for (i, item) in items.iter().enumerate() {
+        let Item::Logged { offset, len, .. } = item else { continue };
+        let end = offset + u64::from(*len);
+        if read.is_empty() {
+            read = *offset..end;
+            continue;
+        }
+        let near = *offset >= read.end && offset - read.end <= MAX_GAP;
+        if !near || end - read.start > MAX_READ {
+            return (i, read);
+        }
+        read.end = end;
+    }
+    (items.len(), read)
+}
+
+impl Part<'_> {
+    fn fill(&mut self, log: Option<&RecordLog>, buffer: &mut Vec<u8>) -> Result<()> {
+        buffer.resize((self.read.end - self.read.start) as usize, 0);
+        if !buffer.is_empty() {
+            log.ok_or(StoreError::NotInitialized)?.read_range(self.read.start, buffer)?;
+        }
+        let mut to = 0;
+        for item in self.items {
+            let bytes = match item {
+                Item::Held(bytes) => &bytes[..],
+                Item::Logged { offset, len, crc } => {
+                    let bytes = &buffer[(offset - self.read.start) as usize..][..*len as usize];
+                    let got = crc32fast::hash(bytes);
+                    if got != *crc {
+                        return Err(StoreError::ChecksumMismatch { expected: *crc, got, offset: None });
+                    }
+                    bytes
+                }
+            };
+            self.into[to..to + bytes.len()].copy_from_slice(bytes);
+            to += bytes.len() + 1;
+        }
+        Ok(())
+    }
+}
+
 /// One item of a [`StateItems`].
 #[derive(Clone, Debug)]
 pub(super) enum Item {
@@ -390,45 +446,51 @@ impl StateItems {
     /// Append items `start..end`, clamped to the length, to `text` with commas
     /// between them. Returns where each one is in it.
     pub(super) fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
-        text.reserve(self.entries(start, end).map(|item| item.len() + 1).sum());
-        let mut spans = Vec::with_capacity(end.min(self.len).saturating_sub(start));
-        // The part of the log read last, and where it starts there.
-        let mut read: Vec<u8> = Vec::new();
-        let mut read_at = 0;
-        for (i, item) in self.entries(start, end).enumerate() {
-            if i > 0 {
-                text.push(b',');
-            }
-            let from = text.len();
-            match item {
-                Item::Held(bytes) => text.extend_from_slice(bytes),
-                Item::Logged { offset, len, crc } => {
-                    let end_of_item = offset + u64::from(*len);
-                    if *offset < read_at || end_of_item > read_at + read.len() as u64 {
-                        let mut read_end = end_of_item;
-                        for next in self.entries(start + i + 1, end) {
-                            let Item::Logged { offset: next, len, .. } = next else { continue };
-                            let next_end = next + u64::from(*len);
-                            let near = *next >= read_end && next - read_end <= MAX_GAP;
-                            if !near || next_end - offset > MAX_READ {
-                                break;
-                            }
-                            read_end = next_end;
-                        }
-                        read_at = *offset;
-                        read.resize((read_end - offset) as usize, 0);
-                        let log = self.log.as_ref().ok_or(StoreError::NotInitialized)?;
-                        log.read_range(*offset, &mut read)?;
+        let mut to = text.len();
+        let spans: Vec<Range<usize>> = self
+            .entries(start, end)
+            .map(|item| {
+                let span = to..to + item.len();
+                to = span.end + 1;
+                span
+            })
+            .collect();
+        let Some(last) = spans.last() else { return Ok(spans) };
+        let (from, to) = (text.len(), last.end);
+        text.resize(to, b',');
+
+        // The items by what one read of the log takes.
+        let items: Vec<&Item> = self.entries(start, end).collect();
+        let mut parts: Vec<Part> = Vec::new();
+        let mut rest = &mut text[from..];
+        let mut first = 0;
+        while first < items.len() {
+            let (count, read) = one_read(&items[first..]);
+            let len = spans[first + count - 1].end - spans[first].start;
+            let (into, behind) = std::mem::take(&mut rest).split_at_mut(len);
+            rest = behind.get_mut(1..).unwrap_or_default();
+            parts.push(Part { items: &items[first..first + count], read, into });
+            first += count;
+        }
+        let log = self.log.as_deref();
+        // A disk serves many small reads together far faster than in turn.
+        if parts.len() < 4 * READERS {
+            let mut buffer = Vec::new();
+            parts.iter_mut().try_for_each(|part| part.fill(log, &mut buffer))?;
+        } else {
+            let parts = Mutex::new(parts.into_iter());
+            std::thread::scope(|scope| {
+                let read = || -> Result<()> {
+                    let mut buffer = Vec::new();
+                    loop {
+                        let part = parts.lock().next();
+                        let Some(mut part) = part else { return Ok(()) };
+                        part.fill(log, &mut buffer)?;
                     }
-                    let bytes = &read[(offset - read_at) as usize..][..*len as usize];
-                    let got = crc32fast::hash(bytes);
-                    if got != *crc {
-                        return Err(StoreError::ChecksumMismatch { expected: *crc, got, offset: None });
-                    }
-                    text.extend_from_slice(bytes);
-                }
-            }
-            spans.push(from..text.len());
+                };
+                let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(read)).collect();
+                readers.into_iter().try_for_each(|reader| reader.join().expect("a reader doesn't panic"))
+            })?;
         }
         Ok(spans)
     }

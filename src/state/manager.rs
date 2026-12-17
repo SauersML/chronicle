@@ -1662,7 +1662,7 @@ impl StateManager {
                 if head.delta_snapshots_since_full > 0 {
                     return Some(SnapshotNeeded::Full);
                 }
-                if changes == 0 || changes % 64 != 0 {
+                if changes < 64 {
                     return None;
                 }
                 let blocks = head.item_count.div_ceil(CHUNK) as u64;

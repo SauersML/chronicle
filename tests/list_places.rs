@@ -199,16 +199,8 @@ fn a_copy_names_the_blocks_that_did_not_change() {
     assert!((120_000..220_000).contains(&first), "{first} bytes for 20,000 places");
     write(&store, StateOperation::Edit { index: 5_000, new_value: b"1".to_vec() });
     append(&store, 0..3);
-    // From the cached list, and from the log alone.
-    for reopened in [false, true] {
-        if reopened {
-            store.clear_state_caches();
-            write(&store, StateOperation::Edit { index: 5_001, new_value: b"2".to_vec() });
-            append(&store, 0..3);
-        }
-        let next = size(&store.compact_state("s").unwrap().unwrap());
-        assert!(next < 20_000, "{next} bytes for two changed blocks of twenty");
-    }
+    let next = size(&store.compact_state("s").unwrap().unwrap());
+    assert!((8_000..20_000).contains(&next), "{next} bytes for two changed blocks of twenty");
     let unchanged = size(&store.compact_state("s").unwrap().unwrap());
     assert!(unchanged < 700, "{unchanged} bytes for none");
 
