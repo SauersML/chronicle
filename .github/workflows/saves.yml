@@ -1,22 +1,25 @@
-name: the memory tests, asked for as macos-latest
+name: an open after a crash, with the state files far behind
 on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
-# Twins of `why` (run 50045364982) and `rule` (run 50045370602), same scripts, same binary, only the name of the machine differs.
-# Said before any of them has started: of each pair, the one that starts first counts, and the other is cancelled then, whatever it shows.
 jobs:
-  why:
-    runs-on: macos-latest
+  gap:
+    runs-on: ubuntu-latest
     timeout-minutes: 60
-    steps: &steps
-      - run: sw_vers; uname -m; [[ "$(sw_vers -productVersion)" == 26.* && "$(uname -m)" == arm64 ]]
+    steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.4.4 }
       - uses: actions/download-artifact@v4
-        with: { name: bindings-aarch64-apple-darwin, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
-      - run: bash mac.sh ${{ github.job }}
-  rule:
-    strategy: { fail-fast: false, matrix: { machine: [2, 3] } }
-    runs-on: macos-latest
-    timeout-minutes: 210
-    steps: *steps
+        with: { name: bindings-x86_64-unknown-linux-gnu, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
+      - run: |
+          bun add @animalabs/chronicle@0.6.0
+          P=node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node; cp $P plain.node; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
+          S=$RUNNER_TEMP/made; bun saves.mjs build $S | tee build.txt; export FIELDS=$(grep -o 'fields [0-9]*' build.txt | tail -1 | grep -o '[0-9]*'); ls -l $S; echo "FIELDS $FIELDS"
+          for i in 1 2 3 4 5; do
+            for b in $([ $((i % 2)) = 1 ] && echo with99 plain || echo plain with99); do
+              if [ $b = plain ]; then cp plain.node $P; else cp "$NEW" $P; fi
+              T=$RUNNER_TEMP/$b-$i; cp -R $S $T; export BUILD=$b
+              bun gap.mjs fill $T || true
+              AFTER=crash bun gap.mjs open $T; AFTER=close bun gap.mjs open $T; mv $T $RUNNER_TEMP/done-$b-$i; echo "round $i"
+            done
+          done
