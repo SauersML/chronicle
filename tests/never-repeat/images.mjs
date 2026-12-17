@@ -37,6 +37,21 @@ const write = (data, at, bytes) => {
 const replayed = (data, change) => change.cut === undefined ? write(data, change.at, change.bytes)
   : change.cut <= data.length ? data.subarray(0, change.cut) : write(data, change.cut, Buffer.alloc(0));
 
+/** Broken on purpose: a sync that writes no state file doesn't sync the log either. The calls without those, and how many they were. */
+export function withoutLoneLogSyncs(calls, acks) {
+  const on = call => { const [, target] = /^\d+<([^>]*)>/.exec(call.args) ?? []; return target && nameOf(target); };
+  let [all, gone, saves] = [0, 0, false];
+  const left = [];
+  // From behind: what follows a sync of the log, up to the next answer to the caller, says whether the state files were saved with it.
+  for (const call of [...calls].reverse()) {
+    if (call.name === 'write' && on(call) === acks) saves = false;
+    if (call.path?.split('/').at(-1).startsWith('state.bin')) saves = true;
+    if (['fsync', 'fdatasync'].includes(call.name) && on(call)?.endsWith('/records.log')) { all++; if (!saves) { gone++; continue; } }
+    left.push(call);
+  }
+  return { calls: left.reverse(), all, gone };
+}
+
 /** Follows the calls that touch `root`, and calls `at(disk, n)` after each one. `line(text)` gets what is written to `acks`. */
 export function follow(calls, { root, acks, line, at, start = new Map() }) {
   const under = path => path === root || path?.startsWith(`${root}/`);

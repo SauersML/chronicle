@@ -413,11 +413,14 @@ async function throwing(builds, folded, rows, more) {
   const differences = (one, other) => {
     const found = [];
     const walk = (a, b, where) => {
-      if (found.length > 4 || same(a, b)) return;
+      if (found.length > 11 || same(a, b)) return;
       if (a && b && typeof a === 'object' && typeof b === 'object') { for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) walk(a[key], b[key], `${where}/${key}`); return; }
       found.push(`${where}: ${String(JSON.stringify(a)).slice(0, 90)} and not ${String(JSON.stringify(b)).slice(0, 90)}`);
     };
-    walk(one, other, '');
+    // Entries are compared by their id, and the order they stand in apart from that.
+    const byId = value => (Array.isArray(value) && value.length && value.every(entry => entry?.id) ? { order: value.map(entry => entry.id).join(' '), ...Object.fromEntries(value.map(entry => [entry.id, entry])) } : value);
+    const named = lists => Object.fromEntries(Object.entries(lists).map(([list, value]) => [list, byId(value)]));
+    walk(named(one), named(other), '');
     return found.join('; ') || 'only in how they are written down';
   };
   const started = async (path, build) => {

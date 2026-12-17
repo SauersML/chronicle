@@ -4,7 +4,7 @@
 //                       [--from <package> [--convert '<command>']]
 //   node yard.mjs damage --build <package> --name <text> --age month --dir <folder> [--hurts 60] [--looks 100] [--set '{...}']
 //   node yard.mjs kills --build <package> --name <text> --dir <folder> [--kills 1000] [--rounds write,open,steps,power,convert]
-//                       [--wide] [--beside <package>] [--body whole|chunked] [--broken late|nosync|nologsync] [--from <package> [--convert '<command>']]
+//                       [--wide] [--beside <package>] [--body whole|chunked] [--broken late|nosync|nologsync|lonelog] [--from <package> [--convert '<command>']]
 // `--wide` makes the files beside the log larger than 1 MiB. `--beside` opens a copy of each killed store too, and it is BAD if
 // only --build refuses it. With one round alone, all of --kills go to it.
 // `--from` lives the life with an older package and then converts: `--convert` gets the store's path as its last word. Without
@@ -17,7 +17,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { acknowledged } from './drive.mjs';
-import { CALLS, MODES, follow, parse, writeImage } from './images.mjs';
+import { CALLS, MODES, follow, parse, withoutLoneLogSyncs, writeImage } from './images.mjs';
 import { settings } from './life.mjs';
 
 const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
@@ -181,9 +181,10 @@ async function damage() {
 
 // ---- kills ----
 const tally = {}, bad = [], where = {};
+let silent = 0;
 const count = (round, outcome) => { (tally[round] ??= {})[outcome] = (tally[round][outcome] ?? 0) + 1; };
 const note = (round, result, detail) => {
-  if (result.bad || result.failed) { count(round, 'BAD'); bad.push(`${round} ${detail}: ${result.bad ?? result.failed}`); if (bad.length <= 12) say(`BAD ${bad.at(-1)}`.slice(0, 900)); return false; }
+  if (result.bad || result.failed) { const opened = !/^it does not open/.test(result.bad ?? 'it does not open'); count(round, 'BAD'); if (opened) silent++; bad.push(`${round} ${detail}: ${result.bad ?? result.failed}`); if (bad.length <= 12 || (opened && silent <= 6)) say(`BAD ${bad.at(-1)}`.slice(0, 900)); return false; }
   count(round, result.unborn ? 'nothing there yet' : 'right');
   if (result.unsyncedLost) count(round, 'of these, writes after the last sync gone');
   if (result.softBodies) count(round, 'of these, a body gone that was stored after the last sync');
@@ -385,6 +386,7 @@ async function kills() {
   if (rounds.includes('convert')) await conversions(Math.round(total * (alone ? 1 : 0.1)));
   say(`answers: ${answers.all}, of these ${answers.late} had not arrived in full when the reading process ended. ${answers.came.slice(0, 12).join(' | ')}`);
   const lost = Object.values(tally).reduce((sum, one) => sum + (one.BAD ?? 0), 0);
+  if (lost) say(`of the ${lost} BAD, ${silent} opened, and something synced was missing or wrong; the others refuse to open`);
   if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost ? 0 : 1; }
   else { say(lost ? `K: ${lost} BAD` : 'K: always opened, nothing synced was missing'); if (lost) process.exitCode = 1; }
 }
@@ -398,7 +400,8 @@ async function power(images, plain) {
     const preload = o.broken?.endsWith('sync') ? ['-E', `LD_PRELOAD=${process.env.NOSYNC}`, ...(o.broken === 'nologsync' ? ['-E', 'NOSYNC_FILE=records.log'] : [])] : [];
     const one = await killed('write', { ...plain, store, acks, config }, null, ['strace', '-f', '-y', '-xx', '-s', '8388608', '-o', record, '-e', `trace=${CALLS}`, ...preload]);
     if (one.code !== 0) { say(`power: the recorded life FAILED: ${one.err.slice(0, 400)}`); process.exitCode = 1; return; }
-    const calls = parse(readFileSync(record, 'latin1'));
+    let calls = parse(readFileSync(record, 'latin1'));
+    if (o.broken === 'lonelog') { const less = withoutLoneLogSyncs(calls, acks); calls = less.calls; say(`life ${n}: ${less.gone} of ${less.all} syncs of the log left out, those without a state file behind them`); }
     let last = 0;
     const lines = [], points = [];
     try { follow(calls, { root: store, acks, line: () => {}, at: (_, i) => { last = i; } }); } catch (error) { say(`power: NOT COVERED: ${error.message}`); return; }
