@@ -26,3 +26,13 @@ jobs:
             node same.mjs $r 2>errors.txt || { tail -c 4000 errors.txt; exit 1; }
             cut -c1-160 errors.txt | sed 's/[0-9][0-9]*/N/g' | sort | uniq -c | sort -rn | head -6
           done
+  trim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm init -y >/dev/null && npm install --no-audit --no-fund @animalabs/chronicle@0.8.1 2>&1 | tail -3
+      - run: node trimcheck.mjs 4000 7
+      - run: node trimcheck.mjs 4000 8 small
