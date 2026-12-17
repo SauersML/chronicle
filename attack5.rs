@@ -789,7 +789,7 @@ fn state_files_from_different_moments() {
                 }
                 Err(why) => {
                     assert!(why.starts_with("refused") && mix != 0, "{what}: {why}");
-                    why.chars().filter(|c| !c.is_ascii_digit()).skip_while(|c| *c != ' ').take(60).collect()
+                    why.split(": /").next().unwrap().to_string()
                 }
             };
             *ends.entry(format!("{name:?} {how}")).or_default() += 1;
