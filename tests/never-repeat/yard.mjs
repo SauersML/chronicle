@@ -3,7 +3,9 @@
 //                       --dir <folder> [--looks 1000] [--look-seconds 600] [--set '{"turns":100}'] [--old name=<package>]...
 //                       [--from <package> [--convert '<command>']]
 //   node yard.mjs kills --build <package> --name <text> --dir <folder> [--kills 1000] [--rounds write,open,steps,power,convert]
-//                       [--body whole|chunked] [--broken late|nosync] [--from <package> [--convert '<command>']]
+//                       [--wide] [--beside <package>] [--body whole|chunked] [--broken late|nosync] [--from <package> [--convert '<command>']]
+// `--wide` makes the files beside the log larger than 1 MiB. `--beside` opens a copy of each killed store too, and it is BAD if
+// only --build refuses it. With one round alone, all of --kills go to it.
 // `--from` lives the life with an older package and then converts: `--convert` gets the store's path as its last word. Without
 // it, the first open, sync and close by --build is the conversion. `--broken` is the control: such a run must find losses.
 import { spawn, spawnSync } from 'node:child_process';
@@ -19,10 +21,11 @@ import { settings } from './life.mjs';
 
 const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
-  kills: { type: 'string', default: '1000' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, workers: { type: 'string', default: '4' } } });
+  kills: { type: 'string', default: '1000' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, wide: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
 if (!o.dir || !o.build || !['age', 'kills'].includes(what)) throw new Error('say age or kills, --build and --dir');
 const BUILD = realpathSync(o.build);
 const FROM = o.from ? realpathSync(o.from) : null;
+const BESIDE = o.beside ? realpathSync(o.beside) : null;
 mkdirSync(o.dir, { recursive: true });
 const DIR = join(realpathSync(o.dir), `yard-${process.pid}`);
 mkdirSync(DIR);
@@ -106,10 +109,11 @@ const note = (round, result, detail) => {
   count(round, result.unborn ? 'nothing there yet' : 'right');
   if (result.unsyncedLost) count(round, 'of these, writes after the last sync gone');
   if (result.softBodies) count(round, 'of these, a body gone that was stored after the last sync');
+  if (result.indexes === 'made again') count(round, 'of these, an index was gone and made again');
   if (result.inflight) count(round, 'of these, the body in flight went in again');
   return !result.unborn;
 };
-const tiny = (seed, more = {}) => settings('day', 'tiny', { seed, body: o.body, ...(o.body === 'chunked' && { bodyBytes: 250_000 }), ...JSON.parse(o.set), ...more });
+const tiny = (seed, more = {}) => settings('day', 'tiny', { seed, body: o.body, ...(o.body === 'chunked' && { bodyBytes: 250_000 }), ...(o.wide && { crowd: 9000 }), ...JSON.parse(o.set), ...more });
 /** A life in which bodies come in many new pieces and syncs are rare, so that the thread that stores bodies is the one that gets killed. Only with `--rounds pieces` alone. */
 const piecesLife = seed => tiny(seed, { body: 'chunked', bodyBytes: 150_000, messageScale: 6, syncEvery: 10, sideEvery: 1000 });
 /** Start a step, and end it `after` ms after it says go, or not at all. Gives back how it ended. */
@@ -123,6 +127,32 @@ const killed = (mode, params, after, wrap = []) => new Promise(resolve => {
   createInterface({ input: child.stdout }).on('line', line => { if (line === 'go') { started = performance.now(); if (after !== null) timer = setTimeout(stop, after); } });
   child.on('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal, err, took: performance.now() - started }); });
 });
+/** How far the log had run ahead of the last save of state.bin, as the syncs that were heard show it. */
+const behind = {};
+function lag(round, lines, store) {
+  const all = (behind[round] ??= { syncs: 0, putOff: 0, bytes: [] });
+  let saved = null, before = null;
+  for (const line of lines.slice(Math.max(0, lines.lastIndexOf('o')))) {
+    if (line[0] !== 's') continue;
+    const files = JSON.parse(line.slice(line.indexOf('{')));
+    const [state, log] = [files['state.bin']?.[0], files['records.log']?.[1]];
+    all.syncs++;
+    if (before && log > before.log && state === before.state) all.putOff++;
+    if (state !== before?.state) saved = log;
+    before = { state, log };
+  }
+  if (saved !== null) all.bytes.push(Math.max(0, (statSync(join(store, 'records.log'), { throwIfNoEntry: false })?.size ?? 0) - saved));
+}
+const lagText = round => { const all = behind[round]; if (!all?.bytes.length) return ''; all.bytes.sort((a, b) => a - b); return ` Of ${all.syncs} syncs ${all.putOff} left state.bin as it was; at the kill the log was ${mb(all.bytes[all.bytes.length >> 1])} ahead of it (median), ${mb(all.bytes.at(-1))} at most.`; };
+/** The other package on a copy of the same store: only this build refusing it is a loss. */
+function compare(round, mine, other, detail) {
+  if (!other) return true;
+  const [a, b] = [mine, other].map(one => (one.bad || one.failed ? 'not' : 'right'));
+  if (a === 'not' && b === 'right') { note(round, { bad: `only this build fails: ${mine.bad ?? mine.failed}` }, detail); return false; }
+  count(round, a === 'not' ? 'both packages refuse' : b === 'not' ? 'only the other package fails' : mine.match === other.match ? 'both packages show the same' : 'the other package shows another allowed moment');
+  if (b === 'not' && a !== 'not') say(`only the other package fails, ${detail}: ${other.bad ?? other.failed}`.slice(0, 500));
+  return true;
+}
 const linesOf = acks => (existsSync(acks) ? readFileSync(acks, 'utf8').split('\n').filter(Boolean) : []);
 /** Cut or spoil what files gained since the last sync, when nothing else changed since. Says what it did. */
 function spoilTail(store, said, key) {
@@ -150,7 +180,7 @@ function spoilTail(store, said, key) {
 }
 
 async function kills() {
-  const total = Number(o.kills), rounds = o.rounds.split(',');
+  const total = Number(o.kills), rounds = o.rounds.split(','), alone = rounds.length === 1;
   const plain = { module: BUILD, broken: o.broken === 'late' ? 'late' : undefined };
   // How long a whole life takes, so that the kills fall all over it.
   const first = { store: join(DIR, 'first'), acks: join(DIR, 'first-acks'), config: tiny(1) };
@@ -171,12 +201,13 @@ async function kills() {
       const key = `${round}/${seed}/${n}`;
       const end = await stop({ ...plain, store, acks, config, from }, key, 1 - from / 1200);
       const said = acknowledged(linesOf(acks));
-      const alone = end.signal !== 'SIGKILL' && end.code !== 137;
-      if (alone && end.code !== 0) { note(round, { bad: `the writer stopped by itself: ${end.err.slice(0, 400)}` }, key); return; }
+      const ended = end.signal !== 'SIGKILL' && end.code !== 137;
+      if (ended && end.code !== 0) { note(round, { bad: `the writer stopped by itself: ${end.err.slice(0, 400)}` }, key); return; }
       let spoiled = null, shot = false;
-      if (alone) count(round, 'ended before the kill'); else {
+      if (ended) count(round, 'ended before the kill'); else {
         (where[round] ??= {})[said.kind] = (where[round][said.kind] ?? 0) + 1;
         count(round, 'kills');
+        lag(round, linesOf(acks), store);
         if (!o.broken && rand('spoil', key) < 0.35) { spoiled = spoilTail(store, said, key); if (spoiled) count(round, `then the end of the log ${spoiled}`); }
       }
       if (round === 'open' && existsSync(store)) for (let again = 0; again < 3; again++) {
@@ -184,14 +215,19 @@ async function kills() {
         if (opening.signal === 'SIGKILL') { count(round, 'kills while opening'); shot = true; }
       }
       if (!existsSync(store)) { count(round, 'nothing there yet'); return; }
-      const result = await step('check', { module: BUILD, store, acks, config });
+      const twin = join(room, 'beside');
+      if (BESIDE) copy(store, twin);
+      const [result, other] = await Promise.all([step('check', { module: BUILD, store, acks, config }), BESIDE ? step('check', { module: BESIDE, store: twin, acks, config }) : null]);
+      wipe(twin);
+      const detail = `${key} (killed in ${said.kind}${spoiled ? `, end ${spoiled}` : ''}${shot ? ', and while opening' : ''})`;
+      if (!compare(round, result, other, detail)) return;
       if (spoiled === 'hole') {
         const refuses = result.bad?.startsWith('it does not open');
         count(round, refuses ? 'after a hole it refuses to open' : 'after a hole it opens');
         if (refuses) return;
       }
-      if (!note(round, result, `${key} (killed in ${said.kind}${spoiled ? `, end ${spoiled}` : ''}${shot ? ', and while opening' : ''})`)) return;
-      if (alone) return;
+      if (!note(round, result, detail)) return;
+      if (ended) return;
       appendFileSync(acks, `r ${result.match}\n`);
       from = result.match + 1;
     }
@@ -203,11 +239,11 @@ async function kills() {
     await Promise.all(Array.from({ length: Number(o.workers) }, async () => {
       while (left > 0 && bad.length < 40) { const own = seed++; const room = join(DIR, `room-${own}`); mkdirSync(room); await chain(own, room, round, stop); wipe(room); }
     }));
-    say(`${round}: ${Object.entries(tally[round] ?? {}).map(([name, n]) => `${name} ${n}`).join(', ')}. Killed in: ${Object.entries(where[round] ?? {}).sort((a, b) => b[1] - a[1]).map(([name, n]) => `${name} ${n}`).join(', ')}. ${Math.round((performance.now() - started) / 1000)} s`);
+    say(`${round}: ${Object.entries(tally[round] ?? {}).map(([name, n]) => `${name} ${n}`).join(', ')}. Killed in: ${Object.entries(where[round] ?? {}).sort((a, b) => b[1] - a[1]).map(([name, n]) => `${name} ${n}`).join(', ')}.${lagText(round)} ${Math.round((performance.now() - started) / 1000)} s`);
   };
   const byTime = (params, key, rest) => killed('write', params, rand('when', key) * LIFE * Math.max(0.15, rest) * 1.15);
-  if (rounds.includes('write')) await crew(Math.round(total * 0.6), 'write', byTime);
-  if (rounds.includes('open')) await crew(Math.round(total * 0.1), 'open', byTime);
+  if (rounds.includes('write')) await crew(Math.round(total * (alone ? 1 : 0.6)), 'write', byTime);
+  if (rounds.includes('open')) await crew(Math.round(total * (alone ? 1 : 0.1)), 'open', byTime);
   if (rounds.includes('steps') || rounds.includes('pieces')) {
     // The process ends exactly as it asks the system for its n-th rename, sync, file or write: between two pieces, between
     // the last piece and the list that names them, between a save and its rename.
@@ -225,14 +261,14 @@ async function kills() {
     }
     say(`${pieces ? 'pieces' : 'steps'}: calls of the busiest thread in one life: ${JSON.stringify(most)}`);
     const weights = ['rename', 'rename', 'sync', 'sync', 'file', 'write'];
-    await crew(Math.round(total * (pieces ? 1 : 0.2)), pieces ? 'pieces' : 'steps', (params, key) => {
+    await crew(Math.round(total * (alone ? 1 : 0.2)), pieces ? 'pieces' : 'steps', (params, key) => {
       const [name, calls] = SETS.find(([one]) => one === weights[Math.floor(rand('set', key) * weights.length)]);
       const n = 1 + Math.floor(rand('n', key) * most[name]);
       return killed('write', params, null, ['strace', '-f', '-qq', '-o', '/dev/null', '-e', `trace=${calls}`, '-e', `inject=${calls}:signal=SIGKILL:when=${n}`]);
     });
   }
-  if (rounds.includes('power')) await power(Math.round(total * 0.1), plain);
-  if (rounds.includes('convert')) await conversions(Math.round(total * 0.1));
+  if (rounds.includes('power')) await power(Math.round(total * (alone ? 1 : 0.1)), plain);
+  if (rounds.includes('convert')) await conversions(Math.round(total * (alone ? 1 : 0.1)));
   const lost = Object.values(tally).reduce((sum, one) => sum + (one.BAD ?? 0), 0);
   if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost ? 0 : 1; }
   else { say(lost ? `K: ${lost} BAD` : 'K: always opened, nothing synced was missing'); if (lost) process.exitCode = 1; }
@@ -254,15 +290,20 @@ async function power(images, plain) {
     const chosen = new Map(Array.from({ length: Math.min(60, images - n * 60) }, (_, j) => [Math.floor(rand('image', n, j) * last), j]));
     follow(calls, { root: store, acks, line: line => { lines.push(line); }, at: (disk, i) => {
       if (!chosen.has(i)) return;
-      const j = chosen.get(i), mode = Object.keys(MODES)[j % 3], to = join(DIR, `image-${n}-${j}`);
+      const j = chosen.get(i), mode = Object.keys(MODES)[j % 4], to = join(DIR, `image-${n}-${j}`);
       writeImage(disk, store, to, mode, { next: () => Math.random(), int: most => Math.floor(rand('part', n, j, most) * most) });
       points.push({ to, mode, lines: lines.slice(), i });
     } });
     for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i }) => {
       count('power', 'images');
-      const result = await step('check', { module: BUILD, store: to, config, acks: '', lines: heard, power: true });
-      note('power', result, `life ${n}, call ${i}, unsynced part ${mode}`);
+      const asked = { config, acks: '', lines: heard, power: true }, detail = `life ${n}, call ${i}, unsynced part ${mode}`;
+      if (BESIDE) copy(to, `${to}-beside`);
+      const [result, other] = await Promise.all([step('check', { module: BUILD, store: to, ...asked }), BESIDE ? step('check', { module: BESIDE, store: `${to}-beside`, ...asked }) : null]);
       wipe(to);
+      wipe(`${to}-beside`);
+      if (!compare('power', result, other, detail)) return;
+      if (mode === 'hole' && result.bad?.startsWith('it does not open')) { count('power', 'a hole: it refuses to open'); return; }
+      note('power', result, detail);
     }));
     wipe(record);
   }

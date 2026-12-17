@@ -122,13 +122,15 @@ export class Life {
   edit(state, index, item, fresh) { this.change(state)[index] = item; return { kind: 'edit', state, index, item, fresh }; }
   set(state, fresh, why = 'set') { const at = this.on; return { kind: why, state, make: () => this.value(state, at), fresh }; }
 
-  message(from) {
+  message(from, size) {
     const { r, config: { messageScale } } = this;
     const roll = r.next();
-    const bytes = Math.ceil(messageScale * (roll < 0.7 ? 200 + r.int(800) : roll < 0.95 ? 1000 + r.int(3000) : 4000 + r.int(12_000)));
+    const bytes = size ?? Math.ceil(messageScale * (roll < 0.7 ? 200 + r.int(800) : roll < 0.95 ? 1000 + r.int(3000) : 4000 + r.int(12_000)));
     const n = this.number++;
-    return `{"id":"m${n}","at":${1_700_000_000_000 + n * 1000},"from":"${from}","text":"${text(r, bytes)}"}`;
+    const key = this.config.crowd ? `"key":"${this.key(n)}",` : '';
+    return `{"id":"m${n}","at":${1_700_000_000_000 + n * 1000},"from":"${from}",${key}"text":"${text(r, bytes)}"}`;
   }
+  key(n) { return `k${n}/`.padEnd(170, 'keys-of-messages/'); }
   summary() { const n = this.number++; return `{"id":"s${n}","tier":1,"merged":null,"text":"${text(this.r, this.config.summaryBytes)}"}`; }
   entry(bytes) { const n = this.number++; return `{"id":"e${n}","turn":${10_000 + this.turnsLived},"note":"${text(this.r, bytes)}"}`; }
 
@@ -225,6 +227,14 @@ export class Life {
   *live() {
     const { config } = this;
     for (const [id, slot] of Object.entries(SLOTS)) yield { kind: 'register', slot: { id, ...slot }, fresh: 0 };
+    // With a crowd the store starts with that many short messages, each with a long key of its own that is indexed. That
+    // makes the files a store saves beside its log large, as they are in a real one: some builds only then save them less often.
+    if (config.crowd) {
+      const items = this.change('messages');
+      while (items.length < config.crowd) items.push(this.message('person', 60));
+      yield this.set('messages', 0, 'leap');
+      yield { kind: 'index', state: 'messages', field: '/key', type: 'string', fresh: 0 };
+    }
     for (const [state, field, type] of INDEXES) yield { kind: 'index', state, field, type, fresh: 0 };
     let age = 0;
     for (let day = 0; day < config.lived; day++) {

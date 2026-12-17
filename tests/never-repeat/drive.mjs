@@ -230,6 +230,17 @@ export async function check({ module, store: path, config, acks, lines = readFil
       if (life.i === said.synced) near = names.flatMap(name => STATES.filter(state => life.branches[name] && life.digest(state, name) !== found[name][state]).map(state => `${state} on ${name}`));
     }
     if (match === null) return { bad: `it shows no moment from the last sync (${said.synced}) to the operation in flight (${said.begun}, ${said.kind}). Other than at the last sync: ${near?.slice(0, 6).join(', ')}; branches ${names.join(' ')}` };
+    // What a build puts off saving it must build again from the log, the field indexes included.
+    let indexes = null;
+    if (config.crowd && match >= 20) for (const name of [names.at(-1), 'main']) {
+      const handle = at(store, name);
+      const messages = JSON.parse(handle.getState('messages'));
+      const some = [0, messages.length >> 1, ...Array.from({ length: 12 }, (_, n) => messages.length - 1 - n)];
+      const ask = (field, value) => handle.queryStateIndexEq('messages', field, value, {});
+      indexes ??= 'as left';
+      if (some.some(i => !ask('/key', messages[i].key))) { indexes = 'made again'; handle.registerStateFieldIndex('messages', '/key', 'string'); }
+      for (const i of some) { const hits = ask('/key', messages[i].key); if (String(hits) !== String(i)) return { bad: `the index of ${name} finds message ${i} at ${hits}` }; }
+    }
     for (const one of past) for (const state of STATES) {
       let value, error;
       try { value = at(store, one.branch).getStateAt(state, one.seq); } catch (problem) { error = problem.message; }
@@ -253,7 +264,7 @@ export async function check({ module, store: path, config, acks, lines = readFil
     }
     if (store.currentBranch().name !== 'main' && !('view' in store)) store.switchBranch('main');
     store.close();
-    return { match, unsyncedLost: said.acked - match > 0 ? said.acked - match : 0, past: past.length, bodies: some.length, inflight, softBodies };
+    return { match, unsyncedLost: said.acked - match > 0 ? said.acked - match : 0, past: past.length, bodies: some.length, inflight, softBodies, indexes };
   } catch (error) {
     return { bad: `reading it failed: ${error.message}` };
   }
