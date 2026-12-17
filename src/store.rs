@@ -3740,7 +3740,9 @@ impl Store {
         // records since the last good one again first.
         self.log.sync()?;
         self.index.save(RecordIndex::BLOCK_LOG_BYTES);
-        // Sync small metadata files (O(states) and O(branches), typically tiny)
+        // Sync small metadata files (O(states) and O(branches), typically tiny).
+        // The state files are on the disk before `branches.bin` is replaced: an
+        // open refuses a branch that they don't know, so no crash may leave one.
         let journaled = write.features & FEATURE_JOURNAL != 0;
         if journaled {
             self.state.save_journaled(self.branches.next_id())?;
@@ -6916,6 +6918,62 @@ mod tests {
         store.switch_branch("target").unwrap();
         assert_eq!(store.current_branch().name, "target");
         assert_eq!(*seen.lock(), ["main", "main"]);
+    }
+
+    #[test]
+    fn branches_bin_is_replaced_only_once_the_journal_line_is_synced() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let store = Store::create(config.clone()).unwrap();
+        store
+            .register_state(StateRegistration {
+                id: "items".into(),
+                strategy: crate::types::StateStrategy::List,
+                initial_value: None,
+            })
+            .unwrap();
+        let read = |file: &str| std::fs::read(config.path.join(file)).unwrap();
+        for item in [b"1", b"2"] {
+            store.update_state("items", StateOperation::Append(item.to_vec())).unwrap();
+            store.checkpoint().unwrap();
+        }
+        let (whole, lines, branches) = (read("state.bin"), read("state.journal"), read("branches.bin"));
+
+        crate::state::JOURNAL_FSYNC_FAILURES.with(|failures| failures.set(1));
+        assert!(matches!(store.create_branch("lost", None), Err(StoreError::Io(_))));
+        assert_eq!(crate::state::JOURNAL_FSYNC_FAILURES.with(|failures| failures.get()), 0);
+        assert_eq!(read("state.bin"), whole, "it was to add a line");
+        assert!(read("state.journal").len() > lines.len(), "it was to add a line");
+        assert_eq!(read("branches.bin"), branches, "no branch is listed before its line is synced");
+        assert_eq!(branch_names(&store), ["main"]);
+
+        // The next save doesn't build on a line that may be lost.
+        store.create_branch("child", None).unwrap();
+        assert_ne!(read("state.bin"), whole);
+        let (whole, lines) = (read("state.bin"), read("state.journal"));
+        store.update_state("items", StateOperation::Append(b"3".to_vec())).unwrap();
+        store.checkpoint().unwrap();
+        let (seen, path) = (std::sync::Arc::new(Mutex::new(None)), config.path.clone());
+        let watch = std::sync::Arc::clone(&seen);
+        let before = read("state.journal");
+        store.test_hooks.lock().insert(
+            "checkpoint: branch list",
+            Box::new(move |_: &Store| *watch.lock() = Some(["state.journal", "branches.bin"].map(|file| std::fs::read(path.join(file)).unwrap()))),
+        );
+        let branches = read("branches.bin");
+        store.create_branch("second", None).unwrap();
+        let [line, list] = seen.lock().take().unwrap();
+        assert!(before != lines && read("state.bin") == whole, "it was to add a line");
+        assert!(line.len() > before.len() && line == read("state.journal"));
+        assert_eq!(list, branches);
+        drop(store);
+
+        let store = reopen(config);
+        assert_eq!(branch_names(&store), ["child", "main", "second"]);
+        for (branch, items) in [("child", "[1,2]"), ("second", "[1,2,3]"), ("main", "[1,2,3]")] {
+            let id = store.get_branch(branch).unwrap().id;
+            assert_eq!(store.get_state_on(id, "items").unwrap().unwrap(), items.as_bytes(), "{branch}");
+        }
     }
 
     #[test]

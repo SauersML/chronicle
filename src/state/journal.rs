@@ -199,7 +199,7 @@ impl Journal {
         };
         file.seek(SeekFrom::Start(self.end))?;
         file.write_all(&framed)?;
-        file.sync_all()?;
+        fsync(&file)?;
         self.end += framed.len() as u64;
         self.file = Some(file);
         Ok(self)
@@ -214,6 +214,20 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many of the next fsyncs of an added line fail.
+    pub(crate) static JOURNAL_FSYNC_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn fsync(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if JOURNAL_FSYNC_FAILURES.with(|failures| failures.replace(failures.get().saturating_sub(1)) > 0) {
+        return Err(io::Error::other("injected fsync failure"));
+    }
+    file.sync_all()
 }
 
 fn header(base: Base) -> [u8; HEADER] {
