@@ -225,8 +225,11 @@ function lag(round, lines, store) {
 }
 const lagText = round => { const all = behind[round]; if (!all?.bytes.length) return ''; all.bytes.sort((a, b) => a - b); return ` Of ${all.syncs} syncs ${all.putOff} left state.bin as it was; at the kill the log was ${mb(all.bytes[all.bytes.length >> 1])} ahead of it (median), ${mb(all.bytes.at(-1))} at most.`; };
 /** The other package on a copy of the same store: only this build refusing it is a loss. */
+let halfRecords = 0;
 function compare(round, mine, other, detail) {
+  for (const [who, one] of [['', mine], [', in the other package', other]]) if (one?.unreadable) { count(round, `an unfinished record passes for a whole one that can't be read${who}`); if (halfRecords++ < 8) say(`UNFINISHED RECORD ${round} ${detail}${who}: ${JSON.stringify(one.unreadable)}, promised entries missing: ${one.entriesGone ?? 0}, otherwise ${one.bad ?? one.failed ?? 'right'}`); }
   if (!other) return true;
+  if (JSON.stringify(mine.unreadable) !== JSON.stringify(other.unreadable) && ![mine, other].some(one => /^it does not open/.test(one.bad ?? ''))) { note(round, { bad: `the packages differ in what can't be read: ${JSON.stringify(mine.unreadable)} and ${JSON.stringify(other.unreadable)}` }, detail); return false; }
   const [a, b] = [mine, other].map(one => (one.bad || one.failed ? 'not' : 'right'));
   if (a === 'not' && b === 'right') { note(round, { bad: `only this build fails: ${mine.bad ?? mine.failed}` }, detail); return false; }
   if (b === 'not' && a === 'right') { note(round, { bad: `only the other package fails: ${other.bad ?? other.failed}` }, detail); return false; }
@@ -426,17 +429,27 @@ async function power(images, plain) {
     // What the last sync promised: the log up to here, byte for byte. It is read from the calls alone, so it checks the check as well.
     const logPath = join(store, 'records.log');
     let disk = null, promised = null, heardSyncs = 0;
-    follow(calls, { root: store, acks, line: line => { lines.push(line); if (line.startsWith('s ')) promised = { bytes: disk.live.get(logPath).data, lone: syncs.lone[heardSyncs++] }; }, at: (now, i) => {
+    // What the log alone holds and somebody was told is saved: a message, a journal entry. A save of the state files ends that, and so do the operations that always save them.
+    let written = new Set(), alone = new Set();
+    const holds = line => {
+      const [mark, , kind, state] = line.split(' ');
+      if (mark === 'b' && kind === 'record') written.add('journal entry');
+      if (mark === 'b' && kind === 'append' && state === 'messages') written.add('message');
+      if ((mark === 's' && !promised.lone) || (mark === 'b' && ['register', 'fork', 'switch'].includes(kind))) { written = new Set(); alone = new Set(); }
+      if (mark === 's' && promised.lone) alone = new Set([...alone, ...written]);
+    };
+    follow(calls, { root: store, acks, line: line => { lines.push(line); if (line.startsWith('s ')) promised = { bytes: disk.live.get(logPath).data, lone: syncs.lone[heardSyncs++] }; holds(line); }, at: (now, i) => {
       disk = now;
       if (!chosen.has(i)) return;
       const j = chosen.get(i), mode = Object.keys(MODES)[j % 4], to = join(DIR, `image-${n}-${j}`);
       writeImage(disk, store, to, mode, { next: () => Math.random(), int: most => Math.floor(rand('part', n, j, most) * most) });
       const left = existsSync(join(to, 'records.log')) ? readFileSync(join(to, 'records.log')) : Buffer.alloc(0);
-      points.push({ to, mode, lines: lines.slice(), i, lone: promised?.lone, gone: Boolean(promised) && !left.subarray(0, promised.bytes.length).equals(promised.bytes) });
+      points.push({ to, mode, lines: lines.slice(), i, alone: [...alone], lone: promised?.lone, gone: Boolean(promised) && !left.subarray(0, promised.bytes.length).equals(promised.bytes) });
     } });
-    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i, lone, gone }) => {
+    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i, alone, lone, gone }) => {
       count('power', 'images');
       if (lone) count('power', 'cut after a promise that the log alone holds');
+      for (const what of alone) count('power', `the log alone holds a promised ${what}`);
       const asked = { config, acks: '', lines: heard, power: true }, detail = `life ${n}, call ${i}, unsynced part ${mode}`;
       if (BESIDE) copy(to, `${to}-beside`);
       if (o.keep) copy(to, `${to}-as-left`);
@@ -444,7 +457,7 @@ async function power(images, plain) {
       wipe(to);
       wipe(`${to}-beside`);
       if (o.keep) {
-        if ([result, other].some(one => one && (one.early || ((one.bad || one.failed) && !(mode === 'hole' && one.bad?.startsWith('it does not open')))))) {
+        if ([result, other].some(one => one && (one.early || (one.unreadable && halfRecords < 3) || ((one.bad || one.failed) && !(mode === 'hole' && one.bad?.startsWith('it does not open')))))) {
           const at = join(o.keep, `${o.name}-power-${n}-${i}`);
           mkdirSync(at, { recursive: true });
           cpSync(`${to}-as-left`, join(at, 'store'), { recursive: true }); writeFileSync(join(at, 'readers.json'), JSON.stringify({ result, other, heard, config }));

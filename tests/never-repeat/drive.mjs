@@ -87,7 +87,7 @@ async function write({ module, store: path, config, acks, moments = 0, from = 0,
     if (op.kind === 'leap' || op.kind === 'end') endDay();
     if (op.kind === 'day') { endDay(); span = { age: op.age, fresh: 0, syncs: 0, kinds: {}, files: {} }; stood = null; perFile(); spanDevice = device(path); spanStart = io(); seconds = performance.now(); inDay = true; continue; }
     if (op.kind === 'end') continue;
-    say(`b ${i} ${op.kind}`);
+    say(`b ${i} ${op.kind}${op.state ? ` ${op.state}` : ''}`);
     const before = log === null ? io().given : 0;
     const hash = await apply(store, op);
     if (log === null) {
@@ -246,7 +246,7 @@ export function acknowledged(lines) {
 /** The check, and beside it a second witness that reads no state: by how much the newest record number of all branches lies below the promised one. */
 export async function check(params) {
   const seen = {}, result = await checked(params, seen);
-  return { ...result, ...(seen.behind > 0 && { behind: seen.behind }), ...(seen.entriesGone && { entriesGone: seen.entriesGone }) };
+  return { ...result, ...(seen.behind > 0 && { behind: seen.behind }), ...(seen.entriesGone && { entriesGone: seen.entriesGone }), ...(seen.unreadable?.length && { unreadable: seen.unreadable }) };
 }
 async function checked({ module, store: path, config, acks, lines = readFileSync(acks, 'utf8').split('\n').filter(Boolean), history = 12, power = false }, seen) {
   const JsStore = load(module);
@@ -285,8 +285,14 @@ async function checked({ module, store: path, config, acks, lines = readFileSync
       if (life.i === said.synced) near = names.flatMap(name => STATES.filter(state => life.branches[name] && life.digest(state, name) !== found[name][state]).map(state => `${state} on ${name}`));
     }
     // Journal entries show in no state, so each promised one is looked for by itself.
-    if (entries.length) {
-      const there = new Map(store.getRecordIdsByType(JOURNAL).map(id => JSON.parse(store.getRecord(id).payload)).map(one => [one.n, digest(Buffer.from(one.text))]));
+    // One that can't be read is named and doesn't end the look: a promised one is missing below in any case.
+    if (config.journal) {
+      const there = new Map();
+      seen.unreadable = [];
+      for (const id of store.getRecordIdsByType(JOURNAL)) {
+        const record = store.getRecord(id);
+        try { const one = JSON.parse(record.payload); there.set(one.n, digest(Buffer.from(one.text))); } catch (error) { seen.unreadable.push({ id, sequence: record.sequence, bytes: record.payload.length, why: error.message }); }
+      }
       const other = entries.find(one => there.has(one.n) && there.get(one.n) !== one.want);
       if (other) return { bad: `the journal entry of operation ${other.i} reads as other bytes` };
       seen.entriesGone = entries.filter(one => !there.has(one.n)).length;
