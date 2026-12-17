@@ -1,11 +1,11 @@
-name: two TypeScript changes (throwaway)
+name: three changes (throwaway)
 on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
 concurrency: { group: ts-changes, cancel-in-progress: true }
 jobs:
   one:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -29,3 +29,22 @@ jobs:
         run: git apply ../patches/agent-framework.patch && npm install && npm run build && npm run pretest && node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/dendrite-registry.test.js dist/test/usage-tracker.test.js 2>&1 | tail -140
         shell: bash -eo pipefail {0}
         working-directory: af
+      - if: '!cancelled()'
+        uses: actions/checkout@v4
+        with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
+      - if: '!cancelled()'
+        run: |
+          mkdir ../released && cp ../patches/floats.mjs ../released && cp ../patches/floats.mjs .
+          (cd ../released && echo '{}' > package.json && npm install --no-audit --no-fund @animalabs/chronicle@0.8.1 && node floats.mjs released-0.8.1)
+          npm ci && npx napi build --platform --release --features napi-bindings && node floats.mjs built-as-it-is .
+          git apply ../patches/chronicle.patch && grep -n '^serde_json' Cargo.toml
+          npx napi build --platform --release --features napi-bindings && node floats.mjs built-with-the-switch .
+          node floats.mjs built-with-the-switch-again . | grep reading; (cd ../released && node floats.mjs released-0.8.1-again | grep reading)
+        working-directory: ch
+      - if: '!cancelled()'
+        run: |
+          cargo test --test number_digits 2>&1 | tail -15
+          git stash push -q Cargo.toml && (cargo test --test number_digits 2>&1 | tail -15 || true); git stash pop -q && grep -n '^serde_json' Cargo.toml
+          cargo test --no-fail-fast 2>&1 | grep -E '^test .*FAILED|^error|panicked|test result|Running'
+        shell: bash -eo pipefail {0}
+        working-directory: ch
