@@ -9,7 +9,7 @@
 // `--from` lives the life with an older package and then converts: `--convert` gets the store's path as its last word. Without
 // it, the first open, sync and close by --build is the conversion. `--broken` is the control: such a run must find losses.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, writeSync, closeSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, writeSync, closeSync, copyFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -21,8 +21,8 @@ import { settings } from './life.mjs';
 
 const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
-  kills: { type: 'string', default: '1000' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, wide: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
-if (!o.dir || !o.build || !['age', 'kills'].includes(what)) throw new Error('say age or kills, --build and --dir');
+  kills: { type: 'string', default: '1000' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, lives: { type: 'string' }, times: { type: 'string', default: '8' }, keep: { type: 'string' }, reader: { type: 'string', default: 'close' }, red: { type: 'string', default: '0' }, reads: { type: 'string', default: '20000' }, wide: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
+if (!o.dir || !o.build || !['age', 'kills', 'readings'].includes(what)) throw new Error('say age or kills, --build and --dir');
 const BUILD = realpathSync(o.build);
 const FROM = o.from ? realpathSync(o.from) : null;
 const BESIDE = o.beside ? realpathSync(o.beside) : null;
@@ -37,13 +37,34 @@ const rand = (...key) => createHash('sha256').update(key.join('/')).digest().rea
 let files = 0;
 const paramsFile = params => { const file = join(DIR, `p${files++}.json`); writeFileSync(file, JSON.stringify(params)); return file; };
 const NODE = ['--max-old-space-size=12000', DRIVE];
+const answers = { all: 0, late: 0, came: [] };
 /** Run one step to its end and give back its JSON, or what went wrong. */
 const step = (mode, params) => new Promise(resolve => {
   const child = spawn(process.execPath, [...NODE, mode, paramsFile(params)], { stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '', err = '';
   child.stdout.on('data', part => { out += part; });
   child.stderr.on('data', part => { err += part; });
-  child.on('exit', (code, signal) => { let value; try { value = JSON.parse(out.trim().split('\n').at(-1)); } catch { /* below */ } resolve(code === 0 && value ? value : { failed: `${signal ?? code}: ${err.split('\n').filter(line => /Error|error|panick|fatal/i.test(line)).slice(0, 2).join(' ').slice(0, 500) || err.slice(0, 300)}` }); });
+  const answer = () => { try { return JSON.parse(out.trim().split('\n').at(-1)); } catch { return undefined; } };
+  const judge = (code, signal) => {
+    const value = answer(), raw = { code, signal, out, err };
+    if (code === 0 && value) return { ...value, raw };
+    return { failed: `${signal ?? code}: ${err.split('\n').filter(line => /Error|error|panick|fatal/i.test(line)).slice(0, 2).join(' ').slice(0, 500) || err.slice(0, 300)}`, raw };
+  };
+  // The process may be gone before all it said has arrived here. Only `close` comes after the last of it. This test used to
+  // take the answer at `exit`: `--reader exit` still does, and otherwise `early` says what it would have concluded.
+  let early = null, had = 0;
+  child.on('exit', (code, signal) => {
+    answers.all++; had = out.length;
+    const then = judge(code, signal);
+    if (then.failed && code === 0) { early = then.failed; answers.late++; }
+    if (o.reader === 'exit') resolve(then);
+  });
+  child.on('close', (code, signal) => {
+    const whole = judge(code, signal);
+    if (early !== null) { whole.early = early; answers.came.push(`${had} characters at exit, ${out.length} at close, ${whole.failed ? `still no answer (${JSON.stringify(out.slice(0, 200))})` : 'the whole answer'}`); }
+    if (whole.failed && code === 0) whole.failed = `it ended with 0 and gave no answer. All it said: ${JSON.stringify(out.slice(0, 300))}`;
+    resolve(whole);
+  });
 });
 const copy = (from, to) => { const { status, stderr } = spawnSync('cp', ['-a', '--reflink=auto', from, to], { encoding: 'utf8' }); if (status) throw new Error(stderr); };
 const cold = () => spawnSync('sudo', ['-n', 'sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches'], { stdio: 'ignore' }).status === 0;
@@ -149,8 +170,8 @@ function compare(round, mine, other, detail) {
   if (!other) return true;
   const [a, b] = [mine, other].map(one => (one.bad || one.failed ? 'not' : 'right'));
   if (a === 'not' && b === 'right') { note(round, { bad: `only this build fails: ${mine.bad ?? mine.failed}` }, detail); return false; }
-  count(round, a === 'not' ? 'both packages refuse' : b === 'not' ? 'only the other package fails' : mine.match === other.match ? 'both packages show the same' : 'the other package shows another allowed moment');
-  if (b === 'not' && a !== 'not') say(`only the other package fails, ${detail}: ${other.bad ?? other.failed}`.slice(0, 500));
+  if (b === 'not' && a === 'right') { note(round, { bad: `only the other package fails: ${other.bad ?? other.failed}` }, detail); return false; }
+  count(round, a === 'not' ? 'both packages refuse' : mine.match === other.match ? 'both packages show the same' : 'the other package shows another allowed moment');
   return true;
 }
 const linesOf = acks => (existsSync(acks) ? readFileSync(acks, 'utf8').split('\n').filter(Boolean) : []);
@@ -177,6 +198,36 @@ function spoilTail(store, said, key) {
     closeSync(file);
   }
   return how;
+}
+
+/** One healthy store that nobody kills, read again and again under the same load. How often would the old way have called it red, and how often does the new one? */
+async function readings() {
+  const first = { store: join(DIR, 'first'), acks: join(DIR, 'first-acks'), config: tiny(1) };
+  const whole = await killed('write', { module: BUILD, ...first }, null);
+  if (whole.code !== 0) throw new Error(`the life failed: ${whole.err.slice(0, 500)}`);
+  const most = Number(o.reads), enough = Number(o.red), said = {};
+  const started = performance.now();
+  let many = 0, red = 0, empty = 0;
+  await Promise.all(Array.from({ length: Number(o.workers) }, async (_, worker) => {
+    while (many < most && !(enough && empty >= enough) && performance.now() - started < 3_600_000) {
+      const [one, two] = ['a', 'b'].map(side => join(DIR, `healthy-${worker}-${side}`));
+      copy(first.store, one); copy(first.store, two);
+      for (const got of await Promise.all([one, two].map(store => step('check', { module: BUILD, store, acks: first.acks, config: first.config })))) {
+        if (++many % 2000 === 0) say(`${many} readings, ${red} red`);
+        const why = got.bad ?? got.failed;
+        if (why === undefined) continue;
+        red++;
+        if (why === '0: ') empty++;
+        said[why] = (said[why] ?? 0) + 1;
+        if (o.keep) { mkdirSync(o.keep, { recursive: true }); writeFileSync(join(o.keep, `reading-${o.name}-${o.reader}-${red}.json`), JSON.stringify(got.raw)); }
+      }
+      wipe(one); wipe(two);
+    }
+  }));
+  await new Promise(resolve => setTimeout(resolve, 2000));
+  say(`${o.name}, one healthy store that nobody killed, answers taken at \`${o.reader}\`: ${many} readings, ${red} red ${JSON.stringify(said)}. ${Math.round((performance.now() - started) / 1000)} s`);
+  say(`of ${answers.all} answers ${answers.late} were not there when the process ended. ${answers.came.slice(0, 12).join(' | ')}`);
+  if (o.reader === 'exit' ? empty < enough || red > empty : red) process.exitCode = 1;
 }
 
 async function kills() {
@@ -215,11 +266,28 @@ async function kills() {
         if (opening.signal === 'SIGKILL') { count(round, 'kills while opening'); shot = true; }
       }
       if (!existsSync(store)) { count(round, 'nothing there yet'); return; }
-      const twin = join(room, 'beside');
+      const twin = join(room, 'beside'), asLeft = join(room, 'as-left'), heard = join(room, 'acks-as-left');
+      if (o.keep) { copy(store, asLeft); copyFileSync(acks, heard); }
       if (BESIDE) copy(store, twin);
       const [result, other] = await Promise.all([step('check', { module: BUILD, store, acks, config }), BESIDE ? step('check', { module: BESIDE, store: twin, acks, config }) : null]);
       wipe(twin);
       const detail = `${key} (killed in ${said.kind}${spoiled ? `, end ${spoiled}` : ''}${shot ? ', and while opening' : ''})`;
+      if (o.keep) {
+        const sides = [[BUILD, o.name, result], ...(BESIDE ? [[BESIDE, 'the other package', other]] : [])];
+        for (const [, name, one] of sides) if (one.early) say(`${detail}, ${name}: the answer came after the process had ended. The test used to call this red ("${one.early}"). The answer itself: ${one.bad ?? one.failed ?? 'right'}`);
+        if (sides.some(([, , one]) => one.early || ((one.bad || one.failed) && spoiled !== 'hole'))) {
+          for (const [build, name] of sides) {
+            const again = [];
+            for (let time = 0; time < 5; time++) { const once = join(room, 'again'); copy(asLeft, once); const one = await step('check', { module: build, store: once, acks: heard, config }); again.push(one.bad ?? one.failed ?? 'right'); wipe(once); }
+            say(`${key}, the store as it lay after the kill, read five more times by ${name}: ${again.join(' | ')}`);
+          }
+          const to = join(o.keep, `${o.name}-${key.replaceAll('/', '-')}-${rooms}`);
+          mkdirSync(to, { recursive: true });
+          cpSync(asLeft, join(to, 'store'), { recursive: true }); writeFileSync(join(to, 'readers.json'), JSON.stringify(sides.map(([, name, one]) => ({ name, ...one })))); copyFileSync(heard, join(to, 'acks')); writeFileSync(join(to, 'config.json'), JSON.stringify(config));
+          say(`${key}: kept as ${to}`);
+        }
+        wipe(asLeft);
+      }
       if (!compare(round, result, other, detail)) return;
       if (spoiled === 'hole') {
         const refuses = result.bad?.startsWith('it does not open');
@@ -232,12 +300,14 @@ async function kills() {
       from = result.match + 1;
     }
   }
-  let left = 0, seed = 10;
+  let left = 0, seed = 10, rooms = 0;
   const crew = async (many, round, stop) => {
-    left = many;
+    // `--lives write/53,open/35` runs these lives again, each `--times` times: the same writes and the same moments for the kill, as far as time repeats itself.
+    const again = o.lives?.split(',').filter(one => one.startsWith(`${round}/`)).flatMap(one => Array(Number(o.times)).fill(Number(one.split('/')[1])));
+    left = again ? again.length * 12 : many;
     const started = performance.now();
     await Promise.all(Array.from({ length: Number(o.workers) }, async () => {
-      while (left > 0 && bad.length < 40) { const own = seed++; const room = join(DIR, `room-${own}`); mkdirSync(room); await chain(own, room, round, stop); wipe(room); }
+      while (left > 0 && bad.length < 40 && again?.length !== 0) { const own = again ? again.shift() : seed++; const room = join(DIR, `room-${rooms++}`); mkdirSync(room); await chain(own, room, round, stop); wipe(room); }
     }));
     say(`${round}: ${Object.entries(tally[round] ?? {}).map(([name, n]) => `${name} ${n}`).join(', ')}. Killed in: ${Object.entries(where[round] ?? {}).sort((a, b) => b[1] - a[1]).map(([name, n]) => `${name} ${n}`).join(', ')}.${lagText(round)} ${Math.round((performance.now() - started) / 1000)} s`);
   };
@@ -269,6 +339,7 @@ async function kills() {
   }
   if (rounds.includes('power')) await power(Math.round(total * (alone ? 1 : 0.1)), plain);
   if (rounds.includes('convert')) await conversions(Math.round(total * (alone ? 1 : 0.1)));
+  say(`answers: ${answers.all}, of these ${answers.late} had not arrived in full when the reading process ended. ${answers.came.slice(0, 12).join(' | ')}`);
   const lost = Object.values(tally).reduce((sum, one) => sum + (one.BAD ?? 0), 0);
   if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost ? 0 : 1; }
   else { say(lost ? `K: ${lost} BAD` : 'K: always opened, nothing synced was missing'); if (lost) process.exitCode = 1; }
@@ -298,9 +369,19 @@ async function power(images, plain) {
       count('power', 'images');
       const asked = { config, acks: '', lines: heard, power: true }, detail = `life ${n}, call ${i}, unsynced part ${mode}`;
       if (BESIDE) copy(to, `${to}-beside`);
+      if (o.keep) copy(to, `${to}-as-left`);
       const [result, other] = await Promise.all([step('check', { module: BUILD, store: to, ...asked }), BESIDE ? step('check', { module: BESIDE, store: `${to}-beside`, ...asked }) : null]);
       wipe(to);
       wipe(`${to}-beside`);
+      if (o.keep) {
+        if ([result, other].some(one => one && (one.early || ((one.bad || one.failed) && !(mode === 'hole' && one.bad?.startsWith('it does not open')))))) {
+          const at = join(o.keep, `${o.name}-power-${n}-${i}`);
+          mkdirSync(at, { recursive: true });
+          cpSync(`${to}-as-left`, join(at, 'store'), { recursive: true }); writeFileSync(join(at, 'readers.json'), JSON.stringify({ result, other, heard, config }));
+          say(`${detail}: kept as ${at}`);
+        }
+        wipe(`${to}-as-left`);
+      }
       if (!compare('power', result, other, detail)) return;
       if (mode === 'hole' && result.bad?.startsWith('it does not open')) { count('power', 'a hole: it refuses to open'); return; }
       note('power', result, detail);
@@ -342,5 +423,5 @@ async function conversions(many) {
 }
 const LIFE_GUESS = 1500;
 
-await (what === 'age' ? age() : kills());
+await { age, kills, readings }[what]();
 wipe(join(DIR, 'store'));
