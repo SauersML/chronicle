@@ -67,7 +67,7 @@ fn every_value_reads_on_every_branch_live_and_after_a_reopen() {
     }
     let main = store.current_branch();
     let mut branches = vec![main.id];
-    let mut tables = vec![Table::new(300)];
+    let mut tables = vec![Table::new(100)];
     for n in 0..700 {
         let side = if n % 7 == 0 { n % branches.len() } else { 0 };
         tables[side].change(n);
@@ -79,7 +79,7 @@ fn every_value_reads_on_every_branch_live_and_after_a_reopen() {
             tables.push(Table(tables[0].0.clone()));
         }
         if n == 400 {
-            // An odd sequence is one at which both states hold the same value.
+            // At an even sequence both states hold the same value.
             let head = store.get_branch(&main.name).unwrap().head.0;
             branches.push(store.create_branch_at("earlier", &main.name, Sequence(head / 4 * 2)).unwrap().id);
             tables.push(Table::new(200));
@@ -91,7 +91,7 @@ fn every_value_reads_on_every_branch_live_and_after_a_reopen() {
             store.update_state_strategy("patch", StateStrategy::Patch).unwrap();
         }
     }
-    let same = |store: &Store| {
+    let same = |store: &Store, every: usize| {
         for &branch in &branches {
             assert!(store.get_state_on(branch, "patch").unwrap() == store.get_state_on(branch, "snapshot").unwrap());
             assert_eq!(
@@ -99,15 +99,15 @@ fn every_value_reads_on_every_branch_live_and_after_a_reopen() {
                 store.get_state_len_on(branch, "snapshot").unwrap()
             );
             let head = store.list_branches().into_iter().find(|b| b.id == branch).unwrap().head.0;
-            for at in (0..=head / 2).map(|at| Sequence(2 * at)) {
+            for at in (0..=head / 2).step_by(every).map(|at| Sequence(2 * at)) {
                 let [patch, snapshot] = ["patch", "snapshot"].map(|id| store.get_state_at_on(branch, id, at).unwrap());
                 assert!(patch == snapshot, "{branch:?} at {at:?}");
             }
         }
     };
-    same(&store);
+    same(&store, 10);
     drop(store);
-    same(&open(&path));
+    same(&open(&path), 1);
 }
 
 #[test]

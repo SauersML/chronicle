@@ -1,13 +1,16 @@
 //! A made-up store that has lived for a while, and what its reads give. It uses
 //! only what release 0.8.1 has too, so both releases write and read the same.
 //!
-//! aged write DIR TURNS STRATEGY   STRATEGY of the tables: snapshot or patch
-//! aged more DIR TURNS             go on writing on every branch
+//! aged write DIR TURNS FORM       FORM: whole, as 0.8.1 writes, or once
+//! aged more DIR TURNS FORM        go on writing on every branch, in this form
+//! aged line DIR N                 one table, and N small changes to it
+//! aged read DIR                   open, and read that table
 //! aged values DIR N               a hash of N moments of every state, 0 for all
 //! aged open DIR                   open, the newest messages, every state
 
 use chronicle::{BranchId, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -80,6 +83,16 @@ impl Table {
     }
 }
 
+/// The new strategies by name: 0.8.1 has no such variants.
+fn strategy(form: &str, new: &str, old: StateStrategy) -> StateStrategy {
+    match form {
+        "once" => serde_json::from_str(&format!("{new:?}")).unwrap(),
+        _ => old,
+    }
+}
+
+const SUMMARIES: StateStrategy = StateStrategy::AppendLog { delta_snapshot_every: 10, full_snapshot_every: 10 };
+
 fn open(path: &Path) -> Store {
     Store::open_or_create(StoreConfig { path: path.into(), blob_cache_size: 10, create_if_missing: true }).unwrap()
 }
@@ -92,10 +105,11 @@ struct Side {
     summaries: Vec<String>,
 }
 
-fn write(path: &Path, turns: usize, strategy: &str) {
+fn write(path: &Path, turns: usize, form: &str) {
     let random = &mut Random(0x9E37_79B9_7F4A_7C15);
     let store = open(path);
-    let mut fresh = 0;
+    let mut by_state = BTreeMap::<&str, usize>::new();
+    let mut fresh = |id: &'static str, bytes: usize| *by_state.entry(id).or_default() += bytes;
     let tables = vec![
         Table::new(random, "receipts", 400, 160, 1),
         Table::new(random, "resolutions", 8_000, 128, 25),
@@ -107,14 +121,13 @@ fn write(path: &Path, turns: usize, strategy: &str) {
         store.register_state(StateRegistration { id: id.into(), strategy, initial_value: None }).unwrap();
     };
     for table in &tables {
-        let strategy = serde_json::from_str(if strategy == "patch" { "\"Patch\"" } else { "\"Snapshot\"" }).unwrap();
-        register(table.id, strategy);
+        register(table.id, strategy(form, "Patch", StateStrategy::Snapshot));
         store.update_state(table.id, StateOperation::Set(json(&table.rows))).unwrap();
-        fresh += json(&table.rows).len();
+        fresh(table.id, json(&table.rows).len());
     }
     register("small", StateStrategy::Snapshot);
-    register("messages", StateStrategy::AppendLog { delta_snapshot_every: 50, full_snapshot_every: 20 });
-    register("summaries", StateStrategy::AppendLog { delta_snapshot_every: 10, full_snapshot_every: 10 });
+    register("messages", strategy(form, "List", StateStrategy::AppendLog { delta_snapshot_every: 50, full_snapshot_every: 20 }));
+    register("summaries", strategy(form, "List", SUMMARIES));
     let mut sides = vec![Side { branch: store.current_branch().id, tables, summaries: Vec::new() }];
 
     for n in 1..=turns {
@@ -122,24 +135,24 @@ fn write(path: &Path, turns: usize, strategy: &str) {
         let side = if n % 10 == 0 { n / 10 % sides.len() } else { 0 };
         let side = &mut sides[side];
         let message = row(random, 1_500);
-        fresh += message.len();
+        fresh("messages", message.len());
         store.update_state_on(side.branch, "messages", StateOperation::Append(message.into_bytes())).unwrap();
         store.update_state_on(side.branch, "small", StateOperation::Set(format!("{{\"turn\":{n}}}").into_bytes())).unwrap();
         store.append(RecordInput::raw("note", format!("turn {n}").into_bytes())).unwrap();
         for table in side.tables.iter_mut().filter(|table| n % table.every == 0) {
-            fresh += table.change(random);
+            fresh(table.id, table.change(random));
             store.update_state_on(side.branch, table.id, StateOperation::Set(json(&table.rows))).unwrap();
         }
         if n % 4 == 0 {
             let summary = row(random, 4_000);
-            fresh += summary.len();
+            fresh("summaries", summary.len());
             side.summaries.push(summary.clone());
             store.update_state_on(side.branch, "summaries", StateOperation::Append(summary.into_bytes())).unwrap();
         }
         if n % 200 == 0 && !side.summaries.is_empty() {
             let index = random.below(side.summaries.len());
             let summary = side.summaries[index].replace("false", "true");
-            fresh += 4;
+            fresh("summaries", 4);
             side.summaries[index] = summary.clone();
             store.update_state_on(side.branch, "summaries", StateOperation::Edit { index, new_value: summary.into_bytes() }).unwrap();
         }
@@ -171,7 +184,9 @@ fn write(path: &Path, turns: usize, strategy: &str) {
     store.sync().unwrap();
     drop(store);
     let log = std::fs::metadata(path.join("records.log")).unwrap().len();
-    println!("write {turns} turns, {strategy}: log {log}, really new {fresh}, factor {:.2}", log as f64 / fresh as f64);
+    let fresh: usize = by_state.values().sum();
+    println!("write {turns} turns, {form}: log {log}, really new {fresh}, factor {:.2}", log as f64 / fresh as f64);
+    println!("really new by state: {by_state:?}");
 }
 
 /// The rows of a table or list as the store holds them.
@@ -181,9 +196,13 @@ fn rows(store: &Store, branch: BranchId, id: &str) -> Vec<String> {
     rows.iter().map(|row| row.get().to_string()).collect()
 }
 
-fn more(path: &Path, turns: usize) {
+fn more(path: &Path, turns: usize, form: &str) {
     let random = &mut Random(0xA076_1D64_78BD_642F);
     let store = open(path);
+    for id in ["receipts", "resolutions", "framework", "binding", "recent"] {
+        store.update_state_strategy(id, strategy(form, "Patch", StateStrategy::Snapshot)).unwrap();
+    }
+    store.update_state_strategy("summaries", strategy(form, "List", SUMMARIES)).unwrap();
     let before = std::fs::metadata(path.join("records.log")).unwrap().len();
     let mut fresh = 0;
     for branch in branches(&store) {
@@ -194,6 +213,9 @@ fn more(path: &Path, turns: usize) {
             let message = row(random, 1_500);
             fresh += message.len();
             store.update_state_on(branch.id, "messages", StateOperation::Append(message.into_bytes())).unwrap();
+            let summary = row(random, 4_000);
+            fresh += summary.len();
+            store.update_state_on(branch.id, "summaries", StateOperation::Append(summary.into_bytes())).unwrap();
             for table in &mut tables {
                 fresh += table.change(random);
                 store.update_state_on(branch.id, table.id, StateOperation::Set(json(&table.rows))).unwrap();
@@ -203,7 +225,7 @@ fn more(path: &Path, turns: usize) {
     store.sync().unwrap();
     drop(store);
     let grew = std::fs::metadata(path.join("records.log")).unwrap().len() - before;
-    println!("more: log grew {grew}, really new {fresh}, factor {:.2}", grew as f64 / fresh as f64);
+    println!("more, {form}: log grew {grew}, really new {fresh}, factor {:.2}", grew as f64 / fresh as f64);
 }
 
 fn branches(store: &Store) -> Vec<chronicle::Branch> {
@@ -268,14 +290,40 @@ fn time_open(path: &Path) {
     );
 }
 
+/// One table with `n` small changes, and about 8 kB of other records between
+/// two of them.
+fn line(path: &Path, n: usize) {
+    let random = &mut Random(0x2545_F491_4F6C_DD1D);
+    let store = open(path);
+    store.register_state(StateRegistration { id: "table".into(), strategy: StateStrategy::Snapshot, initial_value: None }).unwrap();
+    let mut table = Table::new(random, "table", 1_500, 130, 1);
+    for i in 0..=n {
+        store.update_state("table", StateOperation::Set(json(&table.rows))).unwrap();
+        if i < n {
+            store.append(RecordInput::raw("note", random.text(8_000).into_bytes())).unwrap();
+            table.change(random);
+        }
+    }
+    store.sync().unwrap();
+}
+
+fn read(path: &Path) {
+    let store = open(path);
+    let began = Instant::now();
+    let value = store.get_state("table").unwrap().unwrap();
+    println!("read {} bytes in {:.1} ms, {:x}", value.len(), began.elapsed().as_secs_f64() * 1e3, Sha256::digest(&value));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["write", dir, turns, strategy] => write(dir.as_ref(), turns.parse().unwrap(), strategy),
-        ["more", dir, turns] => more(dir.as_ref(), turns.parse().unwrap()),
+        ["write", dir, turns, form] => write(dir.as_ref(), turns.parse().unwrap(), form),
+        ["more", dir, turns, form] => more(dir.as_ref(), turns.parse().unwrap(), form),
+        ["line", dir, n] => line(dir.as_ref(), n.parse().unwrap()),
+        ["read", dir] => read(dir.as_ref()),
         ["values", dir, n] => values(dir.as_ref(), n.parse().unwrap()),
         ["open", dir] => time_open(dir.as_ref()),
-        _ => panic!("aged write DIR TURNS STRATEGY | more DIR TURNS | values DIR N | open DIR"),
+        _ => panic!("aged write DIR TURNS FORM | more DIR TURNS FORM | line DIR N | read DIR | values DIR N | open DIR"),
     }
 }

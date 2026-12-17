@@ -16,11 +16,19 @@ CARGO_TARGET_DIR=$PWD/target-p cargo build --release --examples 2>&1 | tail -3
 OLD=$PWD/target-old/release/examples/aged; NEW=$PWD/target-p/release/examples/aged; CONV=$PWD/target-p/release/examples/convert
 sha256sum $OLD $NEW
 size() { du -sb --apparent-size $1 | cut -f1; }
-echo "== 0.8.1 writes"; $OLD write o $TURNS snapshot; echo "o $(size o)"
+echo "== proof: a small store of 0.8.1, every moment of every state on every branch"
+$OLD write s 400 whole; $OLD values s 0 > s.txt; cat s.txt
+$CONV patches 2 256 s sp; $CONV check s sp; $NEW values sp 0 > sp.txt; cat sp.txt
+$NEW more sp 20 once; $CONV share sp; $NEW values sp 0 > more.txt
+$CONV whole sp sb; $OLD values sb 0 > sb.txt; cat sb.txt
+same() { [ "$(head -1 $1)" = "$(head -1 $2)" ] && echo "SAME $1 $2" || echo "DIFFERENT $1 $2"; }
+same s.txt sp.txt; same more.txt sb.txt
+echo "== 0.8.1 writes"; $OLD write o $TURNS whole; echo "o $(size o)"
 sha256sum o/records.log o/state.bin o/branches.bin o/MANIFEST > before.txt
 for F in "1 1000000" "2 1000000" "4 1000000" "2 256" "4 256" "4 1000"; do
   T=p-$(echo $F | tr ' ' -)
   echo "== $F"; $CONV patches $F o $T; echo "$T $(size $T)"
+  $CONV share $T | head -1; $NEW open $T > /dev/null
   python3 cold.py $T; echo cold; $NEW open $T; echo warm; $NEW open $T
 done
 echo "== source unchanged"; sha256sum -c before.txt
@@ -30,7 +38,31 @@ echo "== record check"; $CONV check o $P
 echo "== values"; $OLD values o $N; $NEW values $P $N
 echo "== back"; $CONV whole $P b; cmp o/records.log b/records.log && echo "same bytes"; $OLD values b $N
 echo "== 0.8.1 on patches"; $OLD open $P 2>&1 | head -5 || true
+echo "== 0.6.0 on patches"
+mkdir old060
+curl -sSL https://codeload.github.com/SauersML/chronicle/tar.gz/d2e95c558953729692405f1ca6329593180261a8 | tar xz --strip-components=1 -C old060
+mkdir -p old060/examples
+cat > old060/examples/refuse.rs <<'RS'
+use chronicle::{Store, StoreConfig};
+fn main() {
+    let path = std::env::args().nth(1).unwrap().into();
+    match Store::open_or_create(StoreConfig { path, blob_cache_size: 10, create_if_missing: true }) {
+        Ok(_) => println!("OPENED"),
+        Err(error) => println!("refused: {error}"),
+    }
+}
+RS
+CARGO_TARGET_DIR=$PWD/target-060 cargo run --release --example refuse --manifest-path old060/Cargo.toml $PWD/$P 2>&1 | tail -3 || true
+CARGO_TARGET_DIR=$PWD/target-060 cargo run --release --example refuse --manifest-path old060/Cargo.toml $PWD/b 2>&1 | tail -1 || true
 echo "== go on in patches, then back"
-cp -r $P m; $NEW more m 200 > more1.txt; cat more1.txt
+$CONV share $P
+cp -r $P m; $NEW more m 200 once
 $CONV whole m mb; $NEW values m $N; $OLD values mb $N
-echo "== live from the start"; $NEW write l $TURNS patch; echo "l $(size l)"; $NEW values l $N
+echo "== live from the start"; $NEW write l $TURNS once; echo "l $(size l)"; $CONV share l; $NEW values l $N
+echo "== how long a cold read of one table takes, by the patches it stands on"
+for n in 0 64 256 1000 2857; do
+  $OLD line line-$n $n; $CONV patches 1000000 100000 line-$n lp-$n > /dev/null
+  echo "$n patches"; $NEW read lp-$n
+  for i in 1 2 3; do python3 cold.py lp-$n; $NEW read lp-$n; done
+  echo warm; $NEW read lp-$n; $OLD read line-$n
+done

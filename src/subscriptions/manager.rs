@@ -182,6 +182,11 @@ impl SubscriptionManager {
         self.broadcast(|sub| sub.matches_state(state_id), event);
     }
 
+    /// Whether a subscription would get a delta of this state.
+    pub fn follows_state(&self, state_id: &str) -> bool {
+        self.subscriptions.read().values().any(|sub| sub.caught_up && sub.matches_state(state_id))
+    }
+
     /// Broadcast a state delta to matching subscriptions.
     ///
     /// One event per recorded operation, carrying the operation as it was

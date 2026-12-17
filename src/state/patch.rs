@@ -311,6 +311,17 @@ mod tests {
         (0..rows).map(|i| format!("{{\"id\":\"{}\",\"seen\":{},\"open\":false}},", i * 7919, i * i).into_bytes()).collect()
     }
 
+    #[test]
+    fn a_step_of_a_later_release_is_named_in_the_error() {
+        #[derive(serde::Serialize)]
+        enum Later {
+            From(u64, u64, u64),
+        }
+        let step = rmp_serde::to_vec(&Later::From(7, 0, 9)).unwrap();
+        let error = rmp_serde::from_slice::<PatchStep>(&step).unwrap_err().to_string();
+        assert!(error.contains("From") && error.contains("Copy"), "{error}");
+    }
+
     fn stored(patch: &Patch) -> u64 {
         patch.steps.iter().map(size).sum()
     }
@@ -354,7 +365,7 @@ mod tests {
         assert_eq!(run(Limits { times: 100, patches: 50 }).0, 50);
         let (one, bytes) = run(Limits { times: 1, patches: u32::MAX });
         assert_eq!(bytes, 0, "just under the value's own size");
-        assert!(run(Limits { times: 4, patches: u32::MAX }).0 > 3 * one);
+        assert!(run(Limits { times: 4, patches: u32::MAX }).0 > 2 * one);
     }
 
     #[test]

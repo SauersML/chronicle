@@ -1,5 +1,6 @@
-//! A copy of a store in the other form: whole values as their differences, or
-//! every value whole, as releases before that form read it.
+//! A copy of a store in the other form: whole values as their differences and
+//! whole lists as the places of their items, or every value whole, as releases
+//! before that form read it.
 //!
 //! Every record is kept, with its ID, sequence, branch and time, so every
 //! earlier moment of every state reads as before. Only places in the log
@@ -8,13 +9,14 @@
 
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
-use crate::state::{materialize_operations, patch, ChainWalk, StateManager};
+use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
 use crate::store::Store;
 use crate::types::{Patch, PayloadEncoding, Record, StateOperation, StateStrategy, StateUpdateRecord};
 use fs2::FileExt;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
+use std::sync::Arc;
 
 pub use crate::state::patch::Limits;
 
@@ -22,9 +24,9 @@ pub use crate::state::patch::Limits;
 #[derive(Clone, Copy, Debug)]
 pub enum Form {
     /// Each `Set` that follows a whole value or a patch as a patch, within
-    /// the limits.
+    /// the limits, and each whole copy of a list as places.
     Patches(Limits),
-    /// Each patch as the `Set` it was made from.
+    /// Each patch and each list of places as what it was made from.
     Whole,
 }
 
@@ -37,6 +39,10 @@ pub struct Converted {
     pub records: u64,
     /// How many of them changed their form.
     pub changed: u64,
+    /// Whole copies of lists that this run left whole because their records
+    /// are JSON, and the bytes of those records' payloads.
+    pub lists_in_json: u64,
+    pub lists_in_json_bytes: u64,
     pub log_before: u64,
     pub log_after: u64,
 }
@@ -66,8 +72,8 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     copy_synced(&from.join("branches.bin"), &to.join("branches.bin"))?;
     link_all(&from.join("blobs"), &to.join("blobs"))?;
     let features = match form {
-        Form::Patches(_) => features | Store::PATCHES,
-        Form::Whole => features & !Store::PATCHES,
+        Form::Patches(_) => features | Store::CONVERTED,
+        Form::Whole => features & !Store::CONVERTED,
     };
     if features == 0 {
         Store::write_manifest(to)?;
@@ -86,8 +92,8 @@ fn refuse_a_store(to: &Path) -> Result<()> {
 }
 
 fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
-    let source = RecordLog::open_to_read(&from.join("records.log"))?;
-    let copy = RecordLog::open_with_sync_interval(to.join("records.log"), u64::MAX)?;
+    let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
+    let copy = Arc::new(RecordLog::open_with_sync_interval(to.join("records.log"), u64::MAX)?);
     let mut done = Converted { log_before: source.size(), ..Converted::default() };
     let mut moved = Moved::new();
     let (mut next, mut at) = (0, 0);
@@ -106,6 +112,13 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
     let is_table = |id: &str| {
         matches!(states.get_strategy(id), Some(StateStrategy::Snapshot | StateStrategy::Patch))
     };
+    let is_list_copy = |update: &StateUpdateRecord| {
+        states.get_strategy(&update.state_id).is_some_and(|strategy| strategy.is_list())
+            && matches!(
+                update.operation,
+                StateOperation::Set(_) | StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_)
+            )
+    };
     let mut old = Values::new(&source);
     let mut new = Values::new(&copy);
     for read in source.iter_from(next) {
@@ -115,16 +128,36 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
             // A caller can append a record of this type that names any offset.
             let prev = update.prev_update_offset;
             if prev.is_none_or(|prev| moved.contains_key(&prev)) {
+                let was_list = matches!(update.operation, StateOperation::List(_));
+                update.operation = with_text(&source, &record, offset, update.operation)?;
                 let changed = match form {
-                    Form::Patches(_) if !is_table(&update.state_id) => false,
+                    // A list of places is read from MessagePack alone, and a
+                    // record keeps its encoding.
+                    Form::Patches(_) if !is_table(&update.state_id) => {
+                        let list = match record.encoding {
+                            PayloadEncoding::MessagePack => {
+                                list_copy(&copy, prev.map(|prev| moved[&prev]), &update.operation)?
+                            }
+                            _ => {
+                                if prev.is_some() && is_list_copy(&update) {
+                                    done.lists_in_json += 1;
+                                    done.lists_in_json_bytes += record.payload.len() as u64;
+                                }
+                                None
+                            }
+                        };
+                        let changed = list.is_some();
+                        update.operation = list.unwrap_or(update.operation);
+                        changed
+                    }
                     Form::Patches(limits) => new.patch(&mut update, prev.map(|prev| moved[&prev]), copy.size(), limits)?,
                     Form::Whole => old.whole(&mut update, offset)?,
                 };
                 update.prev_update_offset = prev.map(|prev| moved[&prev]);
-                if changed || prev.is_some() {
+                if changed || was_list || prev.is_some() {
                     record.payload = encoded(&update, record.encoding)?;
                 }
-                done.changed += u64::from(changed);
+                done.changed += u64::from(changed || was_list);
             }
         }
         moved.insert(offset, copy.append_record(&record)?);
@@ -139,7 +172,7 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
 /// `from`'s place for it. Returns how many.
 pub fn check_converted(from: &Path, to: &Path) -> Result<u64> {
     let source = RecordLog::open_to_read(&from.join("records.log"))?;
-    let copy = RecordLog::open_to_read(&to.join("records.log"))?;
+    let copy = Arc::new(RecordLog::open_to_read(&to.join("records.log"))?);
     let mut copies = copy.iter();
     let mut values = Values::new(&copy);
     let mut back = Moved::new();
@@ -150,9 +183,11 @@ pub fn check_converted(from: &Path, to: &Path) -> Result<u64> {
         if let Some(mut update) = update_of(&copied) {
             let prev = update.prev_update_offset;
             if prev.is_none_or(|prev| back.contains_key(&prev)) {
+                let was_list = matches!(update.operation, StateOperation::List(_));
+                update.operation = with_text(&copy, &copied, at, update.operation)?;
                 let changed = values.whole(&mut update, at)?;
                 update.prev_update_offset = prev.map(|prev| back[&prev]);
-                if changed || prev.is_some() {
+                if changed || was_list || prev.is_some() {
                     copied.payload = encoded(&update, copied.encoding)?;
                 }
             }
@@ -181,7 +216,7 @@ pub fn check_converted(from: &Path, to: &Path) -> Result<u64> {
 /// The newest whole value of each state as `log` holds it, so the next one is
 /// made from it without a read.
 struct Values<'a> {
-    log: &'a RecordLog,
+    log: &'a Arc<RecordLog>,
     newest: HashMap<String, Value>,
 }
 
@@ -192,7 +227,7 @@ struct Value {
 }
 
 impl<'a> Values<'a> {
-    fn new(log: &'a RecordLog) -> Self {
+    fn new(log: &'a Arc<RecordLog>) -> Self {
         Values { log, newest: HashMap::new() }
     }
 
@@ -220,20 +255,15 @@ impl<'a> Values<'a> {
     /// Make a patch the `Set` it was made from. `offset` is where `log` holds
     /// it, and `update` still names the update before it there.
     fn whole(&mut self, update: &mut StateUpdateRecord, offset: u64) -> Result<bool> {
-        let (bytes, patch) = match (&update.operation, update.prev_update_offset) {
-            (StateOperation::Set(bytes) | StateOperation::Snapshot(bytes), _) => (bytes.clone(), None),
-            (StateOperation::Patch(patch), Some(prev)) => {
-                let before = self.at(&update.state_id, prev)?.ok_or_else(|| differs(offset))?;
-                (patch::apply(&before.bytes, std::slice::from_ref(patch))?, Some(patch.clone()))
-            }
-            _ => return Ok(false),
+        let (StateOperation::Patch(patch), Some(prev)) = (&update.operation, update.prev_update_offset) else {
+            return Ok(false);
         };
-        let changed = patch.is_some();
-        if changed {
-            update.operation = StateOperation::Set(bytes.clone());
-        }
-        self.newest.insert(update.state_id.clone(), Value { offset, bytes, patch });
-        Ok(changed)
+        let before = self.at(&update.state_id, prev)?.ok_or_else(|| differs(offset))?;
+        let bytes = patch::apply(&before.bytes, std::slice::from_ref(patch))?;
+        let value = Value { offset, bytes: bytes.clone(), patch: Some(patch.clone()) };
+        self.newest.insert(update.state_id.clone(), value);
+        update.operation = StateOperation::Set(bytes);
+        Ok(true)
     }
 
     /// The value of the update at `offset`, if that is a whole value or a
@@ -288,4 +318,66 @@ fn link_all(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::StateRegistration;
+    use crate::StoreConfig;
+
+    #[test]
+    fn records_in_json_go_there_and_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [new, old, patches, back] = ["new", "old", "patches", "back"].map(|name| dir.path().join(name));
+        let open = |path: &Path| {
+            Store::open_or_create(StoreConfig { path: path.into(), blob_cache_size: 10, create_if_missing: true }).unwrap()
+        };
+        let list = StateStrategy::AppendLog { delta_snapshot_every: 5, full_snapshot_every: 4 };
+        let value = |n: usize| serde_json::to_vec(&(n..n + 300).collect::<Vec<_>>()).unwrap();
+        {
+            let store = open(&new);
+            for (id, strategy) in [("table", StateStrategy::Snapshot), ("list", list)] {
+                store.register_state(StateRegistration { id: id.into(), strategy, initial_value: None }).unwrap();
+            }
+            for n in 0..60 {
+                store.update_state("table", StateOperation::Set(value(n))).unwrap();
+                store.update_state("list", StateOperation::Append(n.to_string().into_bytes())).unwrap();
+            }
+        }
+        // The same store as a release before MessagePack wrote it.
+        fs::create_dir(&old).unwrap();
+        let mut moved = Moved::new();
+        {
+            let source = RecordLog::open_to_read(&new.join("records.log")).unwrap();
+            let log = RecordLog::open(old.join("records.log")).unwrap();
+            for read in source.iter() {
+                let (offset, mut record) = read.unwrap();
+                if let Some(mut update) = update_of(&record) {
+                    update.prev_update_offset = update.prev_update_offset.map(|prev| moved[&prev]);
+                    record.encoding = PayloadEncoding::Json;
+                    record.payload = encoded(&update, record.encoding).unwrap();
+                }
+                moved.insert(offset, log.append_record(&record).unwrap());
+            }
+        }
+        StateManager::save_moved(&new.join("state.bin"), &old.join("state.bin"), &moved, true).unwrap();
+        for name in ["branches.bin", "MANIFEST", "LOCK"] {
+            fs::copy(new.join(name), old.join(name)).unwrap();
+        }
+        fs::create_dir_all(old.join("blobs")).unwrap();
+
+        let done = convert(&old, &patches, Form::Patches(Limits::default())).unwrap();
+        assert!(done.changed > 30 && done.lists_in_json > 5 && done.lists_in_json_bytes > 0, "{done:?}");
+        check_converted(&old, &patches).unwrap();
+        convert(&patches, &back, Form::Whole).unwrap();
+        assert!(fs::read(old.join("records.log")).unwrap() == fs::read(back.join("records.log")).unwrap());
+        let [new, patches] = [&new, &patches].map(|path| open(path));
+        for id in ["table", "list"] {
+            for at in 0..=new.current_branch().head.0 {
+                let at = crate::Sequence(at);
+                assert!(new.get_state_at(id, at).unwrap() == patches.get_state_at(id, at).unwrap());
+            }
+        }
+    }
 }

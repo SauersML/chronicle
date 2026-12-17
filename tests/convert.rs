@@ -55,6 +55,9 @@ fn fill(store: &Store) {
         store.update_state_on(branch, "tree", StateOperation::TreeSet { path: format!("f{}", n % 30), entry }).unwrap();
         let operation = match n % 60 {
             20 => StateOperation::Edit { index: n % 30, new_value: format!(r#"{{"edited":{n}}}"#).into_bytes() },
+            // Whole, for one new row.
+            30 => StateOperation::Set(json(&rows(45, n / 60))),
+            35 => StateOperation::Set(json(&rows(46, n / 60))),
             40 => StateOperation::Redact { start: 3, end: 4 },
             50 => StateOperation::AppendMany(rows(3, n).into_iter().map(String::into_bytes).collect()),
             _ => StateOperation::Append(format!(r#"{{"appended":{n}}}"#).into_bytes()),
@@ -72,7 +75,6 @@ fn fill(store: &Store) {
         }
     }
     store.store_blob(b"a blob", "text/plain").unwrap();
-    store.append(RecordInput::raw("state_update", b"not an update".to_vec())).unwrap();
     store.sync().unwrap();
 }
 

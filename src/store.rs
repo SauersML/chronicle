@@ -7,6 +7,7 @@ use crate::records::{RecordIndex, RecordLog, RecoveryReport};
 use crate::state::{ItemCount, StateManager, StateSelection};
 use crate::subscriptions::{SubscriptionConfig, SubscriptionHandle, SubscriptionId, SubscriptionManager};
 use crate::types::{
+    Copied, ListCopy,
     Blob, Branch, BranchId, Hash, Record, RecordId, RecordInput, Sequence, SnapshotFailure,
     StateOperation, StateRegistration, StateUpdateRecord, StoreStats, Timestamp,
     TreeChange, TreeEntry, TreeOp, TreeState,
@@ -108,13 +109,17 @@ const STORE_VERSION_FEATURES: u8 = 2;
 /// in the MANIFEST before the first one is written.
 const FEATURE_APPEND_MANY: u64 = 1 << 0;
 
-/// Format feature: a state update may name bytes held elsewhere in the log
-/// (`StateOperation::Patch`). Set in the MANIFEST before the first one is
-/// written, and before `state.bin` first holds the `Patch` strategy.
-const FEATURE_PLACES: u64 = 1 << 1;
+/// Format feature: a state update may be the difference from the one before it
+/// (`StateOperation::Patch`), and `state.bin` may hold the `Patch` strategy.
+const FEATURE_PATCH: u64 = 1 << 1;
+
+/// Format feature: a state update may name the places of a list's items in the
+/// log (`StateOperation::List`), and `state.bin` may hold the `List` strategy.
+/// Bit 2 is for tables that ended.
+const FEATURE_LIST: u64 = 1 << 3;
 
 /// Every format feature this build reads.
-const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY | FEATURE_PLACES;
+const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY | FEATURE_PATCH | FEATURE_LIST;
 
 /// The length of a MANIFEST's header, the magic and the version byte, which
 /// every MANIFEST holds.
@@ -919,6 +924,20 @@ impl Store {
         Self::expect_record(record, is_expected).map(Some)
     }
 
+    /// The state change that a record holds, a `List` as the operation it
+    /// stands for. `None` where no record has this ID or its type isn't
+    /// `state_update`.
+    pub fn get_state_update(&self, id: RecordId) -> Result<Option<StateUpdateRecord>> {
+        let Some(record) = self.get_record(id)?.filter(|record| record.record_type == "state_update") else {
+            return Ok(None);
+        };
+        let mut update = StateUpdateRecord::decode(&record)?;
+        if let Some(offset) = self.index.get_offset_by_id(id) {
+            update.operation = crate::state::with_text(&self.log, &record, offset, update.operation)?;
+        }
+        Ok(Some(update))
+    }
+
     /// The record read for a lookup, or `Corruption` if it isn't the one the
     /// index has there. A record's checksum covers only its payload.
     fn expect_record(record: Record, is_expected: bool) -> Result<Record> {
@@ -1125,10 +1144,12 @@ impl Store {
 
     /// Name in the MANIFEST what a build needs to know the state's strategy.
     fn name_strategy(&self, write: &mut WriteState, state_id: &str) -> Result<()> {
-        match self.state.get_strategy(state_id) {
-            Some(crate::types::StateStrategy::Patch) => self.require_features(write, FEATURE_PLACES),
-            _ => Ok(()),
-        }
+        let feature = match self.state.get_strategy(state_id) {
+            Some(crate::types::StateStrategy::Patch) => FEATURE_PATCH,
+            Some(crate::types::StateStrategy::List) => FEATURE_LIST,
+            _ => return Ok(()),
+        };
+        self.require_features(write, feature)
     }
 
     /// Update a state and record it.
@@ -1211,12 +1232,14 @@ impl Store {
         skip_auto_snapshot: bool,
         snapshot_of: Option<u64>,
     ) -> Result<Record> {
-        if matches!(operation, StateOperation::Edit { .. })
-            && matches!(
-                self.state.get_strategy(state_id),
-                Some(crate::types::StateStrategy::AppendLog { .. })
-            )
-        {
+        if matches!(operation, StateOperation::List(_)) {
+            return Err(StoreError::InvalidOperation(
+                "a List names places in this store's log, so only the store writes one: give the \
+                 list itself, as a Set or a Snapshot"
+                    .into(),
+            ));
+        }
+        if matches!(operation, StateOperation::Edit { .. }) && self.is_list(state_id) {
             self.state
                 .checked_item_count(branch_id, state_id)
                 .map_err(|error| Self::count_error(error, "edit"))?;
@@ -1536,7 +1559,12 @@ impl Store {
         // else can `log.append` between here and the call below.
         let next_id = self.log.peek_next_id();
 
-        let operation = operation_builder(next_id, next_seq)?;
+        let mut operation = operation_builder(next_id, next_seq)?;
+        // What subscribers get: a place in the log says nothing to them.
+        let mut stated = None;
+        if let Some(list) = self.set_in_places(state_id, prev_update_offset, &operation) {
+            stated = Some(std::mem::replace(&mut operation, list));
+        }
 
         if operation.contains_empty_batch() {
             return Err(StoreError::InvalidOperation(
@@ -1562,10 +1590,7 @@ impl Store {
         // - Set/Snapshot/DeltaSnapshot: No validation needed
         match &operation {
             StateOperation::Edit { index, .. } => {
-                let len = if matches!(
-                    self.state.get_strategy(state_id),
-                    Some(crate::types::StateStrategy::AppendLog { .. })
-                ) {
+                let len = if self.is_list(state_id) {
                     match self
                         .state
                         .checked_item_count(branch.id, state_id)
@@ -1656,7 +1681,11 @@ impl Store {
         );
 
         // Update the state manager with the offset
-        let content_preserving = snapshot_of.is_some() && snapshot_of == prev_update_offset;
+        let is_list_snapshot =
+            matches!(operation, StateOperation::List(ListCopy { copied: Copied::Snapshot, .. }));
+        // A list snapshot is read under the write lock.
+        let content_preserving =
+            is_list_snapshot || snapshot_of.is_some() && snapshot_of == prev_update_offset;
         self.state.record_update_with(
             branch.id,
             state_id,
@@ -1670,6 +1699,9 @@ impl Store {
             // The next one is made from it.
             self.state.keep_value(branch.id, state_id, offset, value.clone());
         }
+        if let Some(tables) = is_list_snapshot.then(|| crate::state::tables_of(&record, offset)).flatten() {
+            self.state.note_list_tables(branch.id, state_id, offset, tables);
+        }
         write.unsaved_updates = write.unsaved_updates.saturating_add(1);
 
         // Update branch head
@@ -1682,12 +1714,22 @@ impl Store {
             StateOperation::Snapshot(_)
                 | StateOperation::DeltaSnapshot(_)
                 | StateOperation::TreeDeltaSnapshot(_)
-        ) {
+        ) || is_list_snapshot
+        {
             self.clear_snapshot_failure(branch.id, state_id, next_seq);
         }
 
         // Broadcast state delta to subscribers
-        self.subscriptions.broadcast_state_delta(state_id, operation, next_seq);
+        let stated = match stated {
+            Some(stated) => Ok(stated),
+            None if is_list_snapshot && !self.subscriptions.follows_state(state_id) => Ok(operation),
+            None => crate::state::with_text(&self.log, &record, offset, operation),
+        };
+        match stated {
+            Ok(stated) => self.subscriptions.broadcast_state_delta(state_id, stated, next_seq),
+            // The write is recorded, so this isn't its error.
+            Err(error) => tracing::warn!(%error, state_id, "subscribers miss a list snapshot that can't be read"),
+        }
         self.subscriptions.broadcast_branch_head(&branch.name, next_seq);
 
         // Auto-snapshot if needed (based on strategy thresholds)
@@ -1841,7 +1883,11 @@ impl Store {
         let strategy = self.state.get_strategy(state_id);
         let schedules_snapshots = !matches!(
             strategy,
-            None | Some(crate::types::StateStrategy::Snapshot | crate::types::StateStrategy::Patch)
+            None | Some(
+                crate::types::StateStrategy::Snapshot
+                    | crate::types::StateStrategy::Patch
+                    | crate::types::StateStrategy::List
+            )
         );
 
         // Walk chain to find the last update at or before target sequence
@@ -1883,13 +1929,14 @@ impl Store {
 
             let record = self.log.read_at(offset)?;
 
-            let update = StateUpdateRecord::decode(&record)?;
+            let mut update = StateUpdateRecord::decode(&record)?;
 
             // Skip if this record is after the target sequence
             if record.sequence > at_sequence {
                 current_offset = update.prev_update_offset;
                 continue;
             }
+            update.operation = crate::state::with_text(&self.log, &record, offset, update.operation)?;
 
             // This is the first record at or before target - it becomes our head
             if found_offset.is_none() {
@@ -2045,7 +2092,7 @@ impl Store {
     pub fn get_state_len_on(&self, branch_id: BranchId, state_id: &str) -> Result<Option<usize>> {
         self.branch_by_id(branch_id)?;
         match self.state.get_strategy(state_id) {
-            Some(crate::types::StateStrategy::AppendLog { .. }) => {
+            Some(strategy) if strategy.is_list() => {
                 let count = match self.state.checked_item_count(branch_id, state_id)? {
                     ItemCount::Moved => {
                         let _write = self.write_lock.lock();
@@ -2233,6 +2280,14 @@ impl Store {
             return Ok(Some(serde_json::to_vec(&Vec::<serde_json::Value>::new())?));
         }
 
+        // Its items are at hand by place, so a tail reads those alone.
+        if matches!(self.state.get_strategy(state_id), Some(crate::types::StateStrategy::List)) {
+            let items = self.state.get_state_items(branch_id, state_id)?;
+            if let Some(items) = items.filter(|items| items.is_canonical()) {
+                return items.to_json(items.len().saturating_sub(count), items.len()).map(Some);
+            }
+        }
+
         // Fast path: if requesting more items than exist, use full reconstruction
         let mut need_full_reconstruct = count >= head.item_count;
 
@@ -2407,21 +2462,54 @@ impl Store {
 
     /// `compact_state` against the given branch.
     pub fn compact_state_on(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Record>> {
-        let read_at = self.state.get_head(branch_id, state_id).map(|h| h.head_offset);
-        let current = match self.get_state_on(branch_id, state_id)? {
-            Some(s) => s,
-            None => return Ok(None),
-        };
+        self.branch_by_id(branch_id)?;
+        if self.state.get_head(branch_id, state_id).is_none() {
+            return Ok(None);
+        }
+        self.full_snapshot(branch_id, state_id, false).map(Some)
+    }
 
-        // Create a full snapshot with the current state
-        let record = self.update_state_internal(
-            branch_id,
-            state_id,
-            StateOperation::Snapshot(current),
-            false,
-            read_at,
-        )?;
-        Ok(Some(record))
+    /// Record a full snapshot of the state's value.
+    fn full_snapshot(&self, branch_id: BranchId, state_id: &str, skip_auto: bool) -> Result<Record> {
+        // The head the snapshot's content is read at (see `snapshot_of`).
+        let read_at = self.state.get_head(branch_id, state_id).map(|h| h.head_offset);
+        if !matches!(self.state.get_strategy(state_id), Some(crate::types::StateStrategy::List)) {
+            let current = self.get_state_on(branch_id, state_id)?.unwrap_or_default();
+            let snapshot = StateOperation::Snapshot(current);
+            return self.update_state_internal(branch_id, state_id, snapshot, skip_auto, read_at);
+        }
+        self.update_state_with_builder(branch_id, state_id, skip_auto, read_at, |_, _| {
+            let head = self.state.get_head(branch_id, state_id).map(|h| h.head_offset);
+            if let Some(list) = head.map(|head| crate::state::list_snapshot(&self.log, head)).transpose()?.flatten() {
+                return Ok(list);
+            }
+            let current = self.state.get_state(branch_id, state_id)?.unwrap_or_default();
+            Ok(StateOperation::Snapshot(current))
+        })
+    }
+
+    fn is_list(&self, state_id: &str) -> bool {
+        self.state.get_strategy(state_id).is_some_and(|strategy| strategy.is_list())
+    }
+
+    /// A `Set` of a `List` state, with the items the log holds as places.
+    /// `None` for anything else, and where the `Set` is stored as it is.
+    fn set_in_places(
+        &self,
+        state_id: &str,
+        prev: Option<u64>,
+        operation: &StateOperation,
+    ) -> Option<StateOperation> {
+        let in_places = matches!(operation, StateOperation::Set(_))
+            && matches!(self.state.get_strategy(state_id), Some(crate::types::StateStrategy::List));
+        if !in_places {
+            return None;
+        }
+        crate::state::list_copy(&self.log, prev, operation).unwrap_or_else(|error| {
+            // A new value doesn't depend on whether the old one can be read.
+            tracing::warn!(%error, state_id, "a list is stored whole, as the one before it can't be read");
+            None
+        })
     }
 
     /// Compact all states by creating full snapshots.
@@ -2519,17 +2607,7 @@ impl Store {
         self.branch_by_id(branch_id)?;
         // The head the snapshot's content is read at (see `snapshot_of`).
         let read_at = self.state.get_head(branch_id, state_id).map(|h| h.head_offset);
-        let full = || -> Result<Option<Record>> {
-            let current = self.get_state_on(branch_id, state_id)?.unwrap_or_default();
-            let record = self.update_state_internal(
-                branch_id,
-                state_id,
-                StateOperation::Snapshot(current),
-                skip_auto,
-                read_at,
-            )?;
-            Ok(Some(record))
-        };
+        let full = || self.full_snapshot(branch_id, state_id, skip_auto).map(Some);
 
         match self.state.snapshot_needed(branch_id, state_id) {
             None => Ok(None),
@@ -2612,11 +2690,11 @@ impl Store {
                         appended_items.push(value);
                     }
                 }
-                StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_) => {
+                op if crate::state::is_non_append_change(op) => return Ok(None),
+                StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_) | StateOperation::List(_) => {
                     // Hit a snapshot, stop collecting
                     break;
                 }
-                op if crate::state::is_non_append_change(op) => return Ok(None),
                 _ => {}
             }
 
@@ -3287,7 +3365,10 @@ impl Store {
                         (
                             Some(at_offset),
                             Some(full_offset),
-                            Some(crate::types::StateStrategy::AppendLog { .. }),
+                            Some(
+                                crate::types::StateStrategy::AppendLog { .. }
+                                | crate::types::StateStrategy::List,
+                            ),
                         ) if full_offset <= at_offset && parent_head.item_count_at_last_full > 0 => {
                             Some((full_offset, parent_head.item_count_at_last_full))
                         }
@@ -3589,11 +3670,16 @@ impl Store {
             return Ok(());
         }
         let features = write.features | required;
+        let (lost, mark) = if required & FEATURE_APPEND_MANY == 0 {
+            ("the change was not recorded", "values that name bytes elsewhere in the log")
+        } else {
+            ("the batch was not recorded", "batched appends")
+        };
         Self::write_manifest_features(&self.config.path, features).map_err(|error| match error {
             StoreError::Io(error) => StoreError::Io(std::io::Error::new(
                 error.kind(),
                 format!(
-                    "the batch was not recorded, because of an error marking {} for batched appends: {error}",
+                    "{lost}, because of an error marking {} for {mark}: {error}",
                     self.config.path.join("MANIFEST").display()
                 ),
             )),
@@ -3609,14 +3695,17 @@ impl Store {
         if operation.contains_append_many() {
             features |= FEATURE_APPEND_MANY;
         }
+        if matches!(operation, StateOperation::List(_)) {
+            features |= FEATURE_LIST;
+        }
         if operation.contains_patch() {
-            features |= FEATURE_PLACES;
+            features |= FEATURE_PATCH;
         }
         features
     }
 
-    /// The feature that a store in patches names.
-    pub(crate) const PATCHES: u64 = FEATURE_PLACES;
+    /// The features that a converted store names.
+    pub(crate) const CONVERTED: u64 = FEATURE_PATCH | FEATURE_LIST;
 
     /// A `Set` of a `Patch` state as a patch from the value at `head`. `None`
     /// has it stored as it is: a first value, one unlike the last, one due to

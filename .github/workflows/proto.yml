@@ -1,25 +1,22 @@
 name: proto
 on:
   push:
-    branches: [proto/patches]
+    branches: [proto/patches, proto/never-repeats]
 concurrency:
   group: proto-patches-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  test:
+  # One machine at a time: the queue is shared.
+  all:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - run: cargo test --lib --test patches --test convert --no-fail-fast
-      - run: cargo test --tests --no-fail-fast
-  measure:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     env:
       TURNS: 3000
       N: 100
     steps:
       - uses: actions/checkout@v4
-      - run: df -h . && nproc && free -g | head -2
-      - run: bash .github/aged.sh
+      - run: cargo test --lib --test patches --test convert --no-fail-fast
+      - if: always()
+        run: df -h . && nproc && free -g | head -2 && bash .github/aged.sh
+      - if: always()
+        run: cargo test --tests --no-fail-fast

@@ -11,6 +11,7 @@ mod logged_items;
 mod manager;
 mod operations;
 pub(crate) mod patch;
+mod places;
 mod tracked;
 
 pub use cache::StateItems;
@@ -20,6 +21,7 @@ pub use manager::{
     StateManager, StateSelection,
 };
 pub(crate) use chain_walk::ChainWalk;
+pub(crate) use places::{list_copy, snapshot as list_snapshot, tables_of, with_text};
 pub(crate) use manager::{is_non_append_change, ItemCount};
 pub use operations::{apply_operation, materialize_operations};
 pub(crate) use operations::{
