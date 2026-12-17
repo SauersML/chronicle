@@ -352,14 +352,6 @@ pub struct StateSelection {
 }
 
 impl StateSelection {
-    /// Whether the selection names `state_id`.
-    pub fn selects(&self, state_id: &str) -> bool {
-        self.state_ids.iter().any(|id| id == state_id)
-            || self.state_prefixes.iter().any(|prefix| state_id.starts_with(prefix.as_str()))
-    }
-}
-
-impl StateSelection {
     /// Whether `state_id` is covered by this selection.
     pub fn matches(&self, state_id: &str) -> bool {
         self.state_ids.iter().any(|id| id == state_id)
@@ -1827,6 +1819,9 @@ impl StateManager {
     /// Drop from the index what the ending recorded at `offset` holds, now
     /// that the branch's list names it. A state written since then stays, and
     /// a strategy stays while any branch has a head for it.
+    ///
+    /// Call only while holding `Store::write_lock`: a write that has found a
+    /// head must still find it when it records the next one.
     pub(crate) fn drop_ended(&self, branch_id: BranchId, offset: u64) -> Result<()> {
         let ending = self.ending_at(offset)?;
         let mut index = self.index.write();
@@ -1852,8 +1847,8 @@ impl StateManager {
     /// that takes only those states. None if it takes the list itself.
     pub(crate) fn ended_selected(&self, branch_id: BranchId, selection: &StateSelection) -> Result<Vec<EndedState>> {
         match self.ending_list(branch_id)? {
-            Some(list) if !selection.selects(ENDED_STATES) => {
-                self.newest_ended(branch_id, list.touching(selection), |id| selection.selects(id))
+            Some(list) if !selection.matches(ENDED_STATES) => {
+                self.newest_ended(branch_id, list.touching(selection), |id| selection.matches(id))
             }
             _ => Ok(Vec::new()),
         }

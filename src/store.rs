@@ -1239,6 +1239,7 @@ impl Store {
             let item = EndingItem { prefix: prefix.to_string(), sequence: sequence.0, offset };
             Ok(StateOperation::Append(serde_json::to_vec(&item)?))
         })?;
+        let _write = self.write_lock.lock();
         self.state.drop_ended(branch_id, offset)?;
         Ok(ending.states.len())
     }
