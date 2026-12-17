@@ -1,47 +1,18 @@
-# Not for merging: tries tools/chunk-blobs.py, and agent-framework's use of chunked blobs as a patch on its #1114.
-# Every store and every body in here is made up.
+# Not for merging: how long agent-framework's first body in pieces takes on a Mac, where a sync goes through to the disk.
+# Its change comes as a patch on its #1114. Every store and every body in here is made up.
 name: pieces
 on:
   push:
     branches: [pieces]
-    paths: ['tools/**', 'tests/**', '.github/pieces/**', '.github/workflows/pieces.yml']
 permissions:
   contents: read
 concurrency:
-  group: pieces
+  group: first-body
   cancel-in-progress: true
 jobs:
-  tool:
-    name: The tool (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
-        with: { node-version: '22.12.0' }
-      - run: npm ci
-      - run: npx napi build --platform --release --features napi-bindings
-      - run: node tests/blob-async.mjs
-      - run: node tools/check-tools.mjs
-      - name: Larger store, killed again and again
-        run: cp .github/pieces/kill.mjs . && mkdir made-up && WORK_DIR="$PWD/made-up" node kill.mjs
-
-  framework:
-    needs: tool
-    if: ${{ !cancelled() }}
-    name: agent-framework (${{ matrix.part }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        part: [bodies, suite, suite on chronicle 0.6.0]
+  first-body:
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false, path: try }
@@ -53,9 +24,12 @@ jobs:
           path: af
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
-      - uses: oven-sh/setup-bun@v2
-        if: matrix.part == 'bodies'
-      - run: git apply ../try/.github/pieces/framework.patch && cp ../try/.github/pieces/*.mjs ../try/.github/pieces/*.sh .
-        working-directory: af
-      - run: bash framework.sh "${{ matrix.part }}"
+      - run: |
+          git apply ../try/.github/pieces/framework.patch
+          cp ../try/.github/pieces/first.mjs .
+          npm ci
+          npm run build
+          mkdir made-up
+          WORK_DIR="$PWD/made-up" node first.mjs
+          node --test dist/test/inference-log-bodies.test.js
         working-directory: af

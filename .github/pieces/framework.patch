@@ -1,19 +1,97 @@
 diff --git a/changelog.d/perf-inference-log-pieces.changed.md b/changelog.d/perf-inference-log-pieces.changed.md
 new file mode 100644
-index 00000000..d2866765
+index 00000000..06d6333b
 --- /dev/null
 +++ b/changelog.d/perf-inference-log-pieces.changed.md
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,10 @@
 +- The inference log keeps large request and response bodies in pieces that later
 +  bodies share, so a turn adds about what is new in it, not its whole context
-+  again. The bodies are stored off the main thread, a moment after their entry.
-+  Entries already stored are read as before. With chronicle 0.6 each body is
-+  still stored whole, and 0.6 can't read a body stored in pieces: only
-+  `inference.inspect` reads bodies, so agents run as before there.
++  again. The bodies are stored off the main thread, a moment after their entry,
++  and a stop waits for them. Entries already stored are read as before. With
++  chronicle 0.6 each body is still stored whole, and 0.6 can't read a body
++  stored in pieces: to go back to it, close the store and run
++  `tools/unchunk-blobs.py <store> --apply` from chronicle's repository first.
++- `inference.inspect` says in a body's place when it's still being stored,
++  missing or damaged, and shows the rest of the entry. A body that can't be
++  stored no longer costs its entry or fails the turn.
 diff --git a/src/framework.ts b/src/framework.ts
-index 2ce39391..bab9f3dc 100644
+index 2ce39391..4aa89e3a 100644
 --- a/src/framework.ts
 +++ b/src/framework.ts
+@@ -5001,6 +5001,8 @@ export class AgentFramework {
+    * outgoing close even after runEphemeralToCompletion deregisters them. The
+    * disposal stops their typing itself. */
+   private disposedEphemeralFrames: WeakSet<Agent> = new WeakSet();
++  /** The inference log's large bodies that are still being stored, by hash. */
++  private logBodiesUnderWay: Map<string, Promise<unknown>> = new Map();
+   /** Per-agent count of consecutive exhausted inferences, reset when a turn
+    *  completes (inference:completed), not when a call answers mid-turn.
+    *  Drives hard-down escalation — see noteInferenceExhausted. */
+@@ -7136,8 +7138,11 @@ export class AgentFramework {
+     this.stopFinishedTeardown = teardownSucceeded;
+ 
+     // Those later annotations write nothing, so they finish at once; let them
+-    // record and edit their stubs before the store closes.
+-    while (this.guardAnnotations.size > 0) await Promise.allSettled([...this.guardAnnotations]);
++    // record and edit their stubs before the store closes. The inference log's
++    // last bodies are stored by then too, also where the host closes the store.
++    while (this.guardAnnotations.size > 0 || this.logBodiesUnderWay.size > 0) {
++      await Promise.allSettled([...this.guardAnnotations, ...this.logBodiesUnderWay.values()]);
++    }
+ 
+     // Streams may queue storage repairs while being cancelled above. Retry
+     // after their teardown, while the store is still open, before final sync:
+@@ -16707,27 +16712,9 @@ export class AgentFramework {
+       if (resolveBlobs) {
+         // Resolve blob references
+         const resolved = { ...entry };
+-
+-        if (entry.request && typeof entry.request === 'object' && 'blobId' in entry.request) {
+-          const blob = this.store.getBlob((entry.request as { blobId: string }).blobId);
+-          if (blob) {
+-            try {
+-              resolved.request = JSON.parse(blob.toString());
+-            } catch {
+-              resolved.request = { error: 'Failed to parse blob', blobId: (entry.request as { blobId: string }).blobId };
+-            }
+-          }
+-        }
+-
+-        if (entry.response && typeof entry.response === 'object' && 'blobId' in entry.response) {
+-          const blob = this.store.getBlob((entry.response as { blobId: string }).blobId);
+-          if (blob) {
+-            try {
+-              resolved.response = JSON.parse(blob.toString());
+-            } catch {
+-              resolved.response = { error: 'Failed to parse blob', blobId: (entry.response as { blobId: string }).blobId };
+-            }
+-          }
++        for (const side of ['request', 'response'] as const) {
++          const body = entry[side];
++          if (body && typeof body === 'object' && 'blobId' in body) resolved[side] = this.readLogBody((body as { blobId: string }).blobId);
+         }
+ 
+         return { sequence, entry: resolved };
+@@ -16738,6 +16725,19 @@ export class AgentFramework {
+     return null;
+   }
+ 
++  /** A large body of the inference log, or why it can't be shown. */
++  private readLogBody(blobId: string): unknown {
++    let error = 'The body is missing: it was never stored, or its file is gone';
++    try {
++      const blob = this.store.getBlob(blobId);
++      if (blob) return JSON.parse(blob.toString());
++      if (this.logBodiesUnderWay.has(blobId)) error = 'The body is still being stored';
++    } catch (thrown) {
++      error = `The body can't be read: ${thrownText(thrown)}`;
++    }
++    return { error, blobId };
++  }
++
+   /**
+    * Get the most recent inference logs (tail).
+    */
 @@ -34966,22 +34966,12 @@ export class AgentFramework {
      // thrown from the failure path, masked the failure being logged.
      if (entry.request && typeof entry.request === 'object') {
@@ -39,55 +117,105 @@ index 2ce39391..bab9f3dc 100644
      }
  
      // Append one record per inference. A read-modify-write via setStateJson
-@@ -34991,6 +34981,23 @@ export class AgentFramework {
+@@ -34991,6 +34981,29 @@ export class AgentFramework {
      this.store.appendToStateJson(INFERENCE_LOG_ID, entryToStore);
    }
  
 +  /** Stores a large body of the inference log and names it by its hash. A
 +   *  request repeats most of the one before, so chronicle keeps it in pieces
 +   *  that both share, on its own thread: the body can be read a moment after
-+   *  the entry. chronicle 0.6 has no pieces, and keeps it whole. */
++   *  the entry. One that can't be stored costs neither the entry nor the turn. */
 +  private storeLogBody(json: string): { blobId: string } {
 +    const bytes = Buffer.from(json);
++    const blobId = createHash('sha256').update(bytes).digest('hex');
++    this.logBodiesUnderWay.set(blobId, this.storeInPieces(bytes)
++      .catch((error: unknown) => console.error(`[inference-log] the body ${blobId} wasn't stored: ${thrownText(error)}`))
++      .finally(() => this.logBodiesUnderWay.delete(blobId)));
++    return { blobId };
++  }
++
++  /** chronicle 0.6 has no pieces, and keeps the bytes whole. */
++  private async storeInPieces(bytes: Buffer): Promise<unknown> {
 +    const store = this.store as {
 +      storeBlobAsync?(content: Buffer, contentType: string, options: { chunked: boolean }): Promise<string>;
 +    };
-+    if (!store.storeBlobAsync) return { blobId: this.store.storeBlob(bytes, 'application/json') };
-+    const blobId = createHash('sha256').update(bytes).digest('hex');
-+    store.storeBlobAsync(bytes, 'application/json', { chunked: true }).catch((error: unknown) => {
-+      console.error(`[inference-log] the body ${blobId} wasn't stored: ${thrownText(error)}`);
-+    });
-+    return { blobId };
++    return store.storeBlobAsync
++      ? store.storeBlobAsync(bytes, 'application/json', { chunked: true })
++      : this.store.storeBlob(bytes, 'application/json');
 +  }
 +
    private logProcessEvent(event: ProcessEvent, responses: ModuleProcessResponse[]): void {
      const entry: ProcessLogEntry = {
        timestamp: Date.now(),
 diff --git a/test/inference-log-bodies.test.ts b/test/inference-log-bodies.test.ts
-index 698832ee..fc9821da 100644
+index 698832ee..9890876f 100644
 --- a/test/inference-log-bodies.test.ts
 +++ b/test/inference-log-bodies.test.ts
-@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
- import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+@@ -1,26 +1,53 @@
+ import { it } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
++import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
  import { tmpdir } from 'node:os';
  import { join } from 'node:path';
 +import { JsStore } from '@animalabs/chronicle';
  import type { NormalizedResponse } from '@animalabs/membrane';
  import { AgentFramework } from '../src/index.js';
++import type { FrameworkConfig } from '../src/types/framework.js';
  import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
-@@ -14,6 +15,11 @@ function blobsHolding(storePath: string, text: string): number {
-     .filter((path) => statSync(path).isFile() && readFileSync(path).includes(text)).length;
- }
  
+-/** How many blob files of the store hold `text`. */
+-function blobsHolding(storePath: string, text: string): number {
+-  return (readdirSync(join(storePath, 'blobs'), { recursive: true }) as string[])
+-    .map((name) => join(storePath, 'blobs', name))
+-    .filter((path) => statSync(path).isFile() && readFileSync(path).includes(text)).length;
+-}
++const NO_PIECES = 'storeBlobAsync' in JsStore.prototype ? false : 'chronicle 0.6 stores each body whole';
++
++const blobFiles = (storePath: string): string[] => (readdirSync(join(storePath, 'blobs'), { recursive: true }) as string[])
++  .map((name) => join(storePath, 'blobs', name))
++  .filter((path) => statSync(path).isFile());
++
++/** The store's blob files that hold `text`. */
++const blobsHolding = (storePath: string, text: string): string[] =>
++  blobFiles(storePath).filter((path) => readFileSync(path).includes(text));
++
 +/** Resolves once every body logged so far is stored: chronicle takes them in order. */
 +const stored = (framework: AgentFramework): Promise<unknown> | undefined =>
 +  (framework.getStore() as { storeBlobAsync?(content: Buffer, contentType: string): Promise<unknown> })
 +    .storeBlobAsync?.(Buffer.from('last'), 'text/plain');
 +
++const open = (store: Pick<FrameworkConfig, 'store' | 'storePath'>, membrane = new MockMembrane()): Promise<AgentFramework> =>
++  AgentFramework.create({ ...store, membrane: membrane.asMembrane(), agents: [], modules: [], syncIntervalMs: 0 });
++
++/** Logs one inference, as the end of each does. */
++const log = (framework: AgentFramework, bodies: { request: unknown; response?: unknown }): void =>
++  (framework as unknown as { logInference(entry: object): void }).logInference({
++    timestamp: 0, agentName: 'worker', requestId: 'r', success: true, durationMs: 1, ...bodies,
++  });
++
++const bodiesOf = (framework: AgentFramework, sequence: number, resolve = true): { request: any; response: any } => {
++  const { request, response } = framework.getInferenceLog(sequence, resolve)!.entry;
++  return { request, response };
++};
++
++/** 400 rows of about 1 KB, no two alike, with `tag` in each. */
++const rows = (tag: string): object[] => Array.from({ length: 400 }, (_, row) => ({
++  role: 'user', content: `${tag} ${Array.from({ length: 100 }, (_, word) => (row * 7919 + word * 104_729).toString(36)).join(' ')}`,
++}));
+ 
  it('a finished turn stores its context once in the inference log', async () => {
    const dir = mkdtempSync(join(tmpdir(), 'af-inference-log-bodies-'));
    const storePath = join(dir, 'store.chronicle');
-@@ -37,6 +43,7 @@ it('a finished turn stores its context once in the inference log', async () => {
+   const membrane = new MockMembrane();
+-  const framework = await AgentFramework.create({
+-    storePath, membrane: membrane.asMembrane(), agents: [], modules: [], syncIntervalMs: 0,
+-  });
++  const framework = await open({ storePath }, membrane);
+   try {
+     const context = 'the-context '.repeat(2_000);
+     const sent = { model: 'test-model', messages: [{ role: 'user', content: context }, { role: 'user', content: 'a later round' }] };
+@@ -37,13 +64,14 @@ it('a finished turn stores its context once in the inference log', async () => {
        await framework.runEphemeralToCompletion(agent, contextManager);
        const { entries, total } = framework.queryInferenceLogs({ agentName: name });
        assert.equal(total, 1);
@@ -95,41 +223,116 @@ index 698832ee..fc9821da 100644
        return framework.getInferenceLog(entries[0].sequence)!.entry;
      };
  
-@@ -53,3 +60,37 @@ it('a finished turn stores its context once in the inference log', async () => {
+     const entry = await logged('worker', sent);
+     assert.deepEqual(entry.request, sent, 'the last request sent, every round in it');
+     assert.deepEqual(entry.response, { response: reply }, "the provider's reply, without the request again");
+-    assert.equal(blobsHolding(storePath, context), 1, 'one blob holds the context');
++    assert.equal(blobsHolding(storePath, context).length, 1, 'one blob holds the context');
+ 
+     const unnamed = await logged('other', null);
+     assert.match(JSON.stringify((unnamed.request as { messages: unknown }).messages), /the-context/,
+@@ -53,3 +81,104 @@ it('a finished turn stores its context once in the inference log', async () => {
      rmSync(dir, { recursive: true, force: true });
    }
  });
 +
-+it('a request that repeats the one before stores only what is new, and both read back', {
-+  skip: 'storeBlobAsync' in JsStore.prototype ? false : 'chronicle 0.6 stores each body whole',
-+}, async () => {
-+  const dir = mkdtempSync(join(tmpdir(), 'af-inference-log-pieces-'));
-+  const storePath = join(dir, 'store.chronicle');
-+  const framework = await AgentFramework.create({
-+    storePath, membrane: new MockMembrane().asMembrane(), agents: [], modules: [], syncIntervalMs: 0,
-+  });
-+  const size = () => (readdirSync(join(storePath, 'blobs'), { recursive: true }) as string[])
-+    .map((name) => statSync(join(storePath, 'blobs', name)))
-+    .reduce((sum, file) => sum + (file.isFile() ? file.size : 0), 0);
++it('a request that repeats the one before stores only what is new, and both read back', { skip: NO_PIECES }, async () => {
++  const storePath = mkdtempSync(join(tmpdir(), 'af-inference-log-pieces-'));
++  const framework = await open({ storePath });
 +  try {
-+    // 400 rows of about 1 KB, no two alike.
-+    const rows = Array.from({ length: 400 }, (_, row) => ({
-+      role: 'user', content: Array.from({ length: 100 }, (_, word) => (row * 7919 + word * 104_729).toString(36)).join(' '),
-+    }));
-+    const log = async (request: unknown) => {
-+      (framework as unknown as { logInference(entry: object): void }).logInference({
-+        timestamp: 0, agentName: 'worker', requestId: 'r', success: true, request, durationMs: 1,
-+      });
++    const all = rows('row');
++    const requests = [
++      { system: 'You are a worker.', messages: all.slice(0, 399) },
++      { system: 'You are a careful worker.', messages: all },
++    ];
++    const sizes: number[] = [];
++    for (const [turn, request] of requests.entries()) {
++      log(framework, { request });
 +      await stored(framework);
-+      const { entries, total } = framework.queryInferenceLogs({ agentName: 'worker', limit: 1 });
-+      assert.deepEqual(framework.getInferenceLog(entries[0].sequence)!.entry.request, request, `request ${total} reads back`);
-+      return size();
-+    };
-+    const first = await log({ system: 'You are a worker.', messages: rows.slice(0, 399) });
-+    const both = await log({ system: 'You are a careful worker.', messages: rows });
++      assert.deepEqual(bodiesOf(framework, turn).request, request, `request ${turn} reads back`);
++      sizes.push(blobFiles(storePath).reduce((sum, path) => sum + statSync(path).size, 0));
++    }
++    const [first, both] = sizes;
 +    assert.ok(both - first < first / 4, `the second request added ${both - first} bytes to ${first}`);
 +  } finally {
 +    await framework.stop();
-+    rmSync(dir, { recursive: true, force: true });
++    rmSync(storePath, { recursive: true, force: true });
++  }
++});
++
++it('an entry says of its body that it is still being stored, or was not', async (t) => {
++  const storePath = mkdtempSync(join(tmpdir(), 'af-inference-log-under-way-'));
++  const framework = await open({ storePath });
++  const printed = t.mock.method(console, 'error', () => {});
++  try {
++    let fail!: (error: Error) => void;
++    const store = framework.getStore() as unknown as Record<'storeBlobAsync' | 'storeBlob', unknown>;
++    store.storeBlobAsync = () => new Promise((_, reject) => { fail = reject; });
++    log(framework, { request: { text: 'made-up-words '.repeat(2_000) } });
++    const { blobId } = bodiesOf(framework, 0, false).request;
++    assert.deepEqual(bodiesOf(framework, 0).request, { error: 'The body is still being stored', blobId });
++
++    fail(new Error('no space left'));
++    await new Promise(setImmediate);
++    const missing = 'The body is missing: it was never stored, or its file is gone';
++    assert.deepEqual(bodiesOf(framework, 0).request, { error: missing, blobId });
++
++    // chronicle 0.6 throws at once, for one where the same body is there in pieces.
++    store.storeBlobAsync = undefined;
++    store.storeBlob = () => { throw new Error('a version it cannot read'); };
++    log(framework, { request: { text: 'other-words '.repeat(2_000) } });
++    await new Promise(setImmediate);
++    assert.equal(bodiesOf(framework, 1).request.error, missing);
++
++    const lines = printed.mock.calls.map(({ arguments: words }) => (words as unknown[]).join(' '));
++    assert.deepEqual(lines.map((line) => line.replace(/[0-9a-f]{64}/, '#')), [
++      "[inference-log] the body # wasn't stored: no space left",
++      "[inference-log] the body # wasn't stored: a version it cannot read",
++    ], 'each failure is said once, without the text of the body');
++  } finally {
++    await framework.stop();
++    rmSync(storePath, { recursive: true, force: true });
++  }
++});
++
++it('a stop waits for the bodies, and one that is lost or damaged later hides nothing else', { skip: NO_PIECES }, async () => {
++  const storePath = mkdtempSync(join(tmpdir(), 'af-inference-log-stop-'));
++  const turns = ['first', 'second'].map((turn) => ({
++    request: { messages: rows(`request-${turn}`) }, response: { content: rows(`response-${turn}`) },
++  }));
++  try {
++    const store = JsStore.openOrCreate({ path: storePath });
++    let framework = await open({ store });
++    // The second turn is logged while the stop waits for the first one's bodies.
++    const pieces = store as unknown as { storeBlobAsync(...body: unknown[]): Promise<string> };
++    const storeBlobAsync = pieces.storeBlobAsync.bind(store);
++    const late = turns.slice(1);
++    pieces.storeBlobAsync = async (...body) => {
++      const id = await storeBlobAsync(...body);
++      for (const turn of late.splice(0)) log(framework, turn);
++      return id;
++    };
++    log(framework, turns[0]);
++    const { blobId } = bodiesOf(framework, 0, false).request;
++    await framework.stop();
++    const last = framework.getInferenceLog(1, false)!.entry.response as { blobId: string };
++    assert.ok(store.getBlob(last.blobId), 'the last body is stored when the stop is over, in a store the host has yet to close');
++    store.close();
++
++    unlinkSync(blobFiles(storePath).find((path) => path.endsWith(blobId))!);
++    const [piece] = blobsHolding(storePath, 'response-second');
++    const bytes = readFileSync(piece);
++    bytes[bytes.length - 1] ^= 1;
++    writeFileSync(piece, bytes);
++
++    framework = await open({ storePath });
++    const [first, second] = [bodiesOf(framework, 0), bodiesOf(framework, 1)];
++    await framework.stop();
++    assert.match(first.request.error, /is missing/);
++    assert.deepEqual(first.response, turns[0].response);
++    assert.deepEqual(second.request, turns[1].request);
++    assert.match(second.response.error, /can't be read: /);
++  } finally {
++    rmSync(storePath, { recursive: true, force: true });
 +  }
 +});
