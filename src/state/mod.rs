@@ -9,6 +9,7 @@ mod chain_walk;
 mod ended;
 mod field_index;
 mod logged_items;
+mod logged_text;
 mod manager;
 mod operations;
 mod journal;

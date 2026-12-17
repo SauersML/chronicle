@@ -695,6 +695,29 @@ impl RecordLog {
             .collect()
     }
 
+    /// The records from `offset` on that the log's last `most` bytes hold,
+    /// read in one go. One that can't be read is left out.
+    pub(crate) fn last_records(&self, offset: u64, most: u64) -> Result<Vec<Record>> {
+        let start = offset.max(self.size().saturating_sub(most));
+        let mut bytes = vec![0; (self.size() - start) as usize];
+        self.read_range(start, &mut bytes)?;
+        let (mut rest, mut records) = (&bytes[..], Vec::new());
+        let sealed = self.is_sealed(start);
+        // The first may start in the middle of a record.
+        while let Some(at) = rest.windows(LOG_MAGIC.len()).position(|part| part == LOG_MAGIC) {
+            let mut after = &rest[at..];
+            let bound = after.len() as u64;
+            match Self::read_record_inner(&mut after, Some(bound), true, sealed) {
+                Ok(read) => {
+                    records.push(read.record);
+                    rest = after;
+                }
+                Err(_) => rest = &rest[at + 1..],
+            }
+        }
+        Ok(records)
+    }
+
     /// Where the payload of `record`, read at `offset`, starts in the log.
     pub(crate) fn payload_offset(record: &Record, offset: u64) -> u64 {
         offset + (LOG_MAGIC.len() + 2 + 4 * 8 + 2 + record.record_type.len() + 1 + 4) as u64
@@ -1315,6 +1338,26 @@ mod tests {
         let mut file = OpenOptions::new().write(true).open(path).unwrap();
         file.seek(SeekFrom::Start(from)).unwrap();
         file.write_all(&vec![0u8; (to - from) as usize]).unwrap();
+    }
+
+    #[test]
+    fn the_last_records_are_read_from_the_middle_of_one_and_past_a_damaged_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log.bin");
+        let log = RecordLog::open(&path).unwrap();
+        // What a record starts with doesn't make one inside another.
+        let input = |n: u64| RecordInput::raw("test", [&LOG_MAGIC[..], &[n as u8 + 1; 500]].concat());
+        let places: Vec<u64> =
+            (1..=6).map(|n| log.append(input(n), BranchId(1), Sequence(n)).unwrap().1).collect();
+        let ids = |offset: u64, most: u64| -> Vec<u64> {
+            log.last_records(offset, most).unwrap().iter().map(|record| record.id.0).collect()
+        };
+        assert_eq!(ids(0, u64::MAX), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(ids(places[2], u64::MAX), [3, 4, 5, 6]);
+        assert_eq!(ids(0, log.size() - places[2] - 1), [4, 5, 6]);
+        log.sync().unwrap();
+        zero(&path, places[4] + 100, places[4] + 200);
+        assert_eq!(ids(0, u64::MAX), [1, 2, 3, 4, 6]);
     }
 
     fn payloads(path: &Path) -> Vec<Vec<u8>> {

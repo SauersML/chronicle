@@ -1,0 +1,250 @@
+//! Names the new text of a value where the log already holds it.
+//!
+//! A request's body is made of messages, and each of them got a record of its
+//! own before the request was sent. So what a body adds to the one before it
+//! mostly stands in the records between the two, and its patch can say where
+//! (`PatchStep::From`) instead of storing it again.
+
+use super::patch::{brought, with_text, Blocks, Limits, Steps};
+use crate::error::Result;
+use crate::records::RecordLog;
+use crate::types::{Patch, PatchStep, RecordId};
+use std::ops::Range;
+
+/// The shortest text that a step names. Shorter text is stored again.
+const SHORTEST: usize = 128;
+
+/// How far back from the log's end records are looked at. Every match of 120
+/// made-up requests was within it, and 98.6 % within a quarter of it.
+const FARTHEST: u64 = 1 << 20;
+
+impl Patch {
+    /// `Patch::between`, which also names what the records from `offset` on
+    /// brought. `own` is the ID that its own record gets.
+    pub(crate) fn naming(
+        log: &RecordLog,
+        offset: u64,
+        own: RecordId,
+        old: &[u8],
+        new: &[u8],
+        before: Option<&Patch>,
+        limits: Limits,
+    ) -> Option<Patch> {
+        let entries = Entries::since(log, offset).unwrap_or_default();
+        let read = |patch| with_text(log, own, patch).ok();
+        // A fault here costs a larger record and never a value.
+        Patch::made(old, new, before, limits, &entries, read).or_else(|| Patch::between(old, new, before, limits))
+    }
+}
+
+/// What some records brought to the log, one entry behind the other.
+#[derive(Default)]
+pub(super) struct Entries {
+    bytes: Vec<u8>,
+    entries: Vec<Entry>,
+}
+
+struct Entry {
+    record: RecordId,
+    item: u32,
+    /// Where it is in `bytes`.
+    at: Range<usize>,
+}
+
+impl Entries {
+    /// Those of the records from `offset` on. Of two equal texts, the later
+    /// one is found.
+    fn since(log: &RecordLog, offset: u64) -> Result<Self> {
+        let mut entries = Entries::default();
+        for record in log.last_records(offset, FARTHEST)? {
+            for (item, entry) in brought(&record).unwrap_or_default().iter().enumerate() {
+                entries.push(record.id, item as u32, entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn push(&mut self, record: RecordId, item: u32, entry: &[u8]) {
+        if entry.len() >= SHORTEST {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(entry);
+            self.entries.push(Entry { record, item, at: start..self.bytes.len() });
+        }
+    }
+
+    /// How long the longest one is.
+    pub(super) fn longest(&self) -> usize {
+        self.entries.iter().map(|entry| entry.at.len()).max().unwrap_or(0)
+    }
+
+    /// The steps that give `text`: names where it stands in an entry, and the
+    /// text itself elsewhere.
+    pub(super) fn name_in(&self, text: &[u8]) -> Vec<PatchStep> {
+        let mut found = Steps::default();
+        // Without a limit there is always a way.
+        let _ = Blocks::of(&self.bytes, 0..self.bytes.len()).steps_to(text, u64::MAX, &mut found);
+        let mut out = Steps::default();
+        for step in found.steps {
+            match step {
+                PatchStep::Copy(from, len) => self.name(from as usize..(from + len) as usize, &mut out),
+                step => out.add(step),
+            }
+        }
+        out.steps
+    }
+
+    /// Add the steps that give `bytes[part]`, one for each entry it reaches
+    /// into.
+    fn name(&self, part: Range<usize>, out: &mut Steps) {
+        let first = self.entries.partition_point(|entry| entry.at.end <= part.start);
+        for Entry { record, item, at } in self.entries[first..].iter().take_while(|entry| entry.at.start < part.end) {
+            let within = part.start.max(at.start)..part.end.min(at.end);
+            out.add(if within.len() < SHORTEST {
+                PatchStep::Insert(self.bytes[within].to_vec())
+            } else {
+                let (at, len) = ((within.start - at.start) as u64, within.len() as u64);
+                PatchStep::From { record: *record, item: *item, at, len }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{BranchId, RecordInput, Sequence};
+    use proptest::prelude::*;
+
+    /// Two of `texts` in each record, the first record being 10.
+    fn entries(texts: &[&[u8]]) -> Entries {
+        let mut entries = Entries::default();
+        for (i, text) in texts.iter().enumerate() {
+            entries.push(RecordId(i as u64 / 2 + 10), i as u32 % 2, text);
+        }
+        entries
+    }
+
+    /// `steps` with the text back in them that they name in `entries(texts)`.
+    fn read(steps: Vec<PatchStep>, texts: &[&[u8]]) -> Vec<PatchStep> {
+        let text = |step| match step {
+            PatchStep::From { record, item, at, len } => {
+                assert!(len as usize >= SHORTEST);
+                let entry = texts[(record.0 as usize - 10) * 2 + item as usize];
+                PatchStep::Insert(entry[at as usize..(at + len) as usize].to_vec())
+            }
+            step => step,
+        };
+        let mut out = Steps::default();
+        steps.into_iter().map(text).for_each(|step| out.add(step));
+        out.steps
+    }
+
+    fn words(seed: usize, count: usize) -> Vec<u8> {
+        (0..count).map(|i| format!("word-{} ", (seed + i) * 7919)).collect::<String>().into_bytes()
+    }
+
+    #[test]
+    fn a_message_is_named_where_its_entry_holds_it() {
+        let (question, answer) = (words(0, 40), words(500, 60));
+        let items = [
+            &[b"{\"t\":\"", &question[..], b"\"}"].concat()[..],
+            b"\"short\"",
+            &[&b"{\"from\":\"a\",\"t\":\""[..], &answer, b"\"}"].concat(),
+        ];
+        let text = [b"{\"text\":\"", &question[..], b"\"},{\"text\":\"", &answer, b"\"}]"].concat();
+        let named = entries(&items).name_in(&text);
+        assert_eq!(read(named.clone(), &items), [PatchStep::Insert(text)]);
+        // With the `t":"` before each text and the `"}` after it, which both have.
+        let expected = vec![
+            PatchStep::Insert(b"{\"tex".to_vec()),
+            PatchStep::From { record: RecordId(10), item: 0, at: 2, len: question.len() as u64 + 6 },
+            PatchStep::Insert(b",{\"tex".to_vec()),
+            PatchStep::From { record: RecordId(11), item: 0, at: 13, len: answer.len() as u64 + 6 },
+            PatchStep::Insert(b"]".to_vec()),
+        ];
+        assert_eq!(named, expected);
+    }
+
+    #[test]
+    fn text_that_no_entry_holds_stays() {
+        let (text, other) = (words(0, 50), words(900, 50));
+        for texts in [vec![], vec![&other[..]]] {
+            assert_eq!(entries(&texts).name_in(&text), [PatchStep::Insert(text.clone())]);
+        }
+    }
+
+    /// Where a message takes the place of one with the same text, or stands
+    /// beside it, the value names the new one's own record. So it doesn't need
+    /// the other's once that message has left.
+    #[test]
+    fn a_new_message_is_named_though_the_value_before_has_its_text() {
+        let (front, same, rest) = (words(0, 300), words(1_000, 200), words(2_000, 300));
+        let [first, second] = [b"first: ", b"other: "].map(|lead| [&lead[..], &same].concat());
+        let old = [&front[..], &first, &rest].concat();
+        for new in [[&front[..], &second, &rest].concat(), [&front[..], &first, &second, &rest].concat()] {
+            let texts = [&second[..]];
+            let back = |patch: Patch| Some(Patch { steps: read(patch.steps.clone(), &texts), ..patch });
+            let patch = Patch::made(&old, &new, None, Limits::default(), &entries(&texts), back).unwrap();
+            let text = new.windows(second.len()).position(|part| part == second).unwrap() + 7;
+            let mut at = 0;
+            for step in &patch.steps {
+                let (len, named) = match step {
+                    PatchStep::Copy(_, len) => (*len as usize, false),
+                    PatchStep::Insert(bytes) => (bytes.len(), false),
+                    PatchStep::From { len, .. } => (*len as usize, true),
+                };
+                assert!(named || at + len <= text || at >= text + same.len(), "{:?}", patch.steps);
+                at += len;
+            }
+            assert!(patch.patch_sum < 600, "all else is copied: {:?}", patch.steps);
+        }
+    }
+
+    #[test]
+    fn a_text_is_named_only_where_its_id_leads_to_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = |name: &str| RecordLog::open(dir.path().join(name)).unwrap();
+        let texts: Vec<Vec<u8>> = (0..4).map(|n| words(n * 100, 20)).collect();
+        let fill = |log: &RecordLog| -> Vec<u64> {
+            let input = |text: &Vec<u8>| RecordInput::raw("message", text.clone());
+            (1..).zip(&texts).map(|(n, text)| log.append(input(text), BranchId(1), Sequence(n)).unwrap().1).collect()
+        };
+        let (right, wrong) = (log("right"), log("wrong"));
+        let places = fill(&right);
+        assert_eq!(places, fill(&wrong));
+        let offset = places[2];
+        let find = move |places: &[u64], id: RecordId| Ok(places.get((id.0 as usize).wrapping_sub(1)).copied());
+        let turned = [places[0], places[1], places[3], places[2]];
+        right.find_with(move |id| find(&places, id));
+        wrong.find_with(move |id| find(&turned, id));
+
+        let old = words(5_000, 500);
+        let new = [&old[..], &texts.concat()].concat();
+        let patch = |log| Patch::naming(log, offset, RecordId(5), &old, &new, None, Limits::default()).unwrap();
+        let copy = PatchStep::Copy(0, old.len() as u64);
+        assert_eq!(patch(&wrong).steps, [copy.clone(), PatchStep::Insert(texts.concat())]);
+        let from = |record: u64, text: &[u8]| PatchStep::From { record: RecordId(record), item: 0, at: 0, len: text.len() as u64 };
+        // The records before the offset aren't looked at.
+        let stored = PatchStep::Insert(texts[..2].concat());
+        assert_eq!(patch(&right).steps, [copy, stored, from(3, &texts[2]), from(4, &texts[3])]);
+        assert!(patch(&right).patch_sum + texts[2].len() as u64 + texts[3].len() as u64 == patch(&wrong).patch_sum + 2 * 40);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        #[test]
+        fn the_steps_give_the_text(
+            texts in proptest::collection::vec(proptest::collection::vec(0u8..3, 0..400), 0..6),
+            parts in proptest::collection::vec((0usize..6, 0usize..400, 0usize..300), 0..20),
+        ) {
+            let texts: Vec<&[u8]> = texts.iter().map(Vec::as_slice).collect();
+            let text: Vec<u8> = parts.into_iter().flat_map(|(i, from, len)| {
+                let source = texts.get(i).copied().unwrap_or(b"text that is in no entry");
+                let from = from.min(source.len());
+                source[from..(from + len).min(source.len())].to_vec()
+            }).collect();
+            let back = read(entries(&texts).name_in(&text), &texts);
+            prop_assert_eq!(back, if text.is_empty() { vec![] } else { vec![PatchStep::Insert(text)] });
+        }
+    }
+}

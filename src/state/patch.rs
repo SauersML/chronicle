@@ -5,14 +5,17 @@
 //! whole value and puts the patches above it together into one, in pairs, so
 //! the value is copied once however many there are.
 //!
-//! A step can also name bytes that an earlier record brought. The walk along
-//! the chain puts them into the patch (`with_text`), so nothing here meets one.
-//! It checks the steps' numbers there too, so the sums here can't overflow.
+//! A step can also name bytes that an earlier record brought; `logged_text`
+//! writes such steps. The walk along the chain puts the bytes into the patch
+//! (`with_text`), so nothing here meets one. It checks the steps' numbers there
+//! too, so the sums here can't overflow.
 
+use super::logged_text::Entries;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::types::{Patch, PatchStep, Record, RecordId, StateOperation, StateUpdateRecord};
 use std::io::ErrorKind;
+use std::ops::Range;
 
 /// When a value is stored whole again.
 #[derive(Clone, Copy, Debug)]
@@ -54,12 +57,25 @@ impl Patch {
     /// The patch from `old` to `new`, after `before` if the record of `old` is
     /// a patch itself. `None` where `new` is better stored whole.
     pub(crate) fn between(old: &[u8], new: &[u8], before: Option<&Patch>, limits: Limits) -> Option<Patch> {
+        Patch::made(old, new, before, limits, &Entries::default(), Some)
+    }
+
+    /// `between`, with the texts named that `entries` hold. `read` puts them
+    /// back into the patch.
+    pub(super) fn made(
+        old: &[u8],
+        new: &[u8],
+        before: Option<&Patch>,
+        limits: Limits,
+        entries: &Entries,
+        read: impl FnOnce(Patch) -> Option<Patch>,
+    ) -> Option<Patch> {
         let (sum, patches) = before.map_or((0, 0), |patch| (patch.patch_sum, patch.patches));
         let most = (limits.times * new.len() as u64).checked_sub(sum)?;
         if patches >= limits.patches {
             return None;
         }
-        let steps = steps(old, new, most.min(new.len() as u64).checked_sub(RECORD)?)?;
+        let steps = steps(old, new, entries, most.min(new.len() as u64).checked_sub(RECORD)?)?;
         let patch = Patch {
             len: new.len() as u64,
             crc32: crc32fast::hash(new),
@@ -69,7 +85,7 @@ impl Patch {
             steps,
         };
         // A fault in the differ costs a larger record and never a value.
-        apply(old, std::slice::from_ref(&patch)).is_ok_and(|value| value == new).then_some(patch)
+        apply(old, &[read(patch.clone())?]).is_ok_and(|value| value == new).then_some(patch)
     }
 }
 
@@ -185,7 +201,7 @@ fn malformed() -> StoreError {
     StoreError::Corruption("a patch doesn't fit the value before it".into())
 }
 
-fn size(step: &PatchStep) -> u64 {
+pub(super) fn size(step: &PatchStep) -> u64 {
     match step {
         PatchStep::Copy(..) => 17,
         PatchStep::Insert(bytes) => 12 + bytes.len() as u64,
@@ -242,81 +258,117 @@ fn compose(earlier: &[Run], later: &[Run]) -> Result<Vec<Run>> {
     Ok(out)
 }
 
-/// Steps from `old` to `new` of at most `most` bytes.
-fn steps(old: &[u8], new: &[u8], most: u64) -> Option<Vec<PatchStep>> {
+/// Steps from `old` to `new` of at most `most` bytes, with the texts named
+/// that `entries` hold.
+///
+/// Those come first, so that a message is named by its own record also where
+/// `old` has the same text of an earlier one. Else a value would need that
+/// record for as long as such messages go on. The two may already be alike at
+/// the edge of what changed, so the look begins as far before it as an entry
+/// is long, and ends as far behind it.
+fn steps(old: &[u8], new: &[u8], entries: &Entries, most: u64) -> Option<Vec<PatchStep>> {
     let start = same_start(old, new);
     let end = same_end(&old[start..], &new[start..]);
+    let longest = entries.longest();
+    let (start, end) = (start.saturating_sub(longest), end.saturating_sub(longest));
     let mut out = Steps::default();
     out.copy(0, start);
-    middle(old, start..old.len() - end, &new[start..new.len() - end], most, &mut out)?;
+    let named = entries.name_in(&new[start..new.len() - end]);
+    let is_long = |step: &PatchStep| matches!(step, PatchStep::Insert(text) if text.len() >= BLOCK);
+    let blocks = named.iter().any(is_long).then(|| Blocks::of(old, start..old.len() - end));
+    for step in named {
+        match (&step, &blocks) {
+            (PatchStep::Insert(text), Some(blocks)) => blocks.steps_to(text, most, &mut out)?,
+            _ => out.add(step),
+        }
+    }
     out.copy(old.len() - end, end);
     (out.size <= most).then_some(out.steps)
 }
 
-/// Steps to `new` from the blocks of `old[within]`.
-pub(super) fn middle(old: &[u8], within: std::ops::Range<usize>, new: &[u8], most: u64, out: &mut Steps) -> Option<()> {
-    let first = within.start;
-    let old = &old[within];
-    let block = (old.len() / MAX_BLOCKS).max(BLOCK);
-    if old.len() < block || new.len() < block {
-        out.insert(new);
-        return Some(());
+/// A part of a value, cut into blocks that are found by their hash.
+pub(super) struct Blocks<'a> {
+    part: &'a [u8],
+    /// Where the part starts in the value.
+    first: usize,
+    block: usize,
+    bits: u32,
+    /// Which block, plus one, by its hash. A wrong or a lost entry only makes
+    /// a patch larger.
+    table: Vec<u32>,
+}
+
+impl<'a> Blocks<'a> {
+    pub(super) fn of(value: &'a [u8], within: Range<usize>) -> Self {
+        let first = within.start;
+        let part = &value[within];
+        let block = (part.len() / MAX_BLOCKS).max(BLOCK);
+        let bits = (part.len() / block * 2).next_power_of_two().trailing_zeros();
+        let mut blocks = Blocks { part, first, block, bits, table: vec![0; 1 << bits] };
+        for (i, bytes) in part.chunks_exact(block).enumerate() {
+            let slot = blocks.slot(hash(bytes));
+            blocks.table[slot] = i as u32 + 1;
+        }
+        blocks
     }
 
-    // Which block of `old`, plus one, by the block's hash. A wrong or a lost
-    // entry only makes the patch larger.
-    let bits = (old.len() / block * 2).next_power_of_two().trailing_zeros();
-    let slot = |hash: u32| (hash.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize;
-    let mut blocks = vec![0u32; 1 << bits];
-    for (i, bytes) in old.chunks_exact(block).enumerate() {
-        blocks[slot(hash(bytes))] = i as u32 + 1;
+    fn slot(&self, hash: u32) -> usize {
+        (hash.wrapping_mul(0x9E37_79B1) >> (32 - self.bits)) as usize
     }
 
-    let leaving = PRIME.wrapping_pow(block as u32);
-    let mut rolling = hash(&new[..block]);
-    // `new[..done]` is in `out`, and `after` is where the last copy ended.
-    let (mut at, mut done, mut after) = (0, 0, 0);
-    while at + block <= new.len() {
-        let here = &new[at..at + block];
-        // As far on in `old` as in `new` since the last copy, then the block
-        // with this hash.
-        let onward = after + (at - done);
-        let found = [Some(onward), blocks[slot(rolling)].checked_sub(1).map(|i| i as usize * block)]
-            .into_iter()
-            .flatten()
-            .find(|&from| old.get(from..from + block) == Some(here));
-        if let Some(from) = found {
-            let back = same_end(&old[..from], &new[done..at]);
-            let ahead = same_start(&old[from + block..], &new[at + block..]);
-            out.insert(&new[done..at - back]);
-            out.copy(first + from - back, back + block + ahead);
-            at += block + ahead;
-            done = at;
-            after = from + block + ahead;
-            if let Some(next) = new.get(at..at + block) {
-                rolling = hash(next);
-            }
-        } else {
-            if let Some(&entering) = new.get(at + block) {
-                rolling = rolling
-                    .wrapping_mul(PRIME)
-                    .wrapping_add(u32::from(entering))
-                    .wrapping_sub(u32::from(new[at]).wrapping_mul(leaving));
-            }
-            at += 1;
+    /// Add the steps to `new`, unless `out` gets larger than `most` with them.
+    pub(super) fn steps_to(&self, new: &[u8], most: u64, out: &mut Steps) -> Option<()> {
+        let (old, block) = (self.part, self.block);
+        if old.len() < block || new.len() < block {
+            out.insert(new);
+            return Some(());
         }
-        if out.size + (at - done) as u64 > most {
-            return None;
+        let leaving = PRIME.wrapping_pow(block as u32);
+        let mut rolling = hash(&new[..block]);
+        // `new[..done]` is in `out`, and `after` is where the last copy ended.
+        let (mut at, mut done, mut after) = (0, 0, 0);
+        while at + block <= new.len() {
+            let here = &new[at..at + block];
+            // As far on in `old` as in `new` since the last copy, then the
+            // block with this hash.
+            let onward = after + (at - done);
+            let found = [Some(onward), self.table[self.slot(rolling)].checked_sub(1).map(|i| i as usize * block)]
+                .into_iter()
+                .flatten()
+                .find(|&from| old.get(from..from + block) == Some(here));
+            if let Some(from) = found {
+                let back = same_end(&old[..from], &new[done..at]);
+                let ahead = same_start(&old[from + block..], &new[at + block..]);
+                out.insert(&new[done..at - back]);
+                out.copy(self.first + from - back, back + block + ahead);
+                at += block + ahead;
+                done = at;
+                after = from + block + ahead;
+                if let Some(next) = new.get(at..at + block) {
+                    rolling = hash(next);
+                }
+            } else {
+                if let Some(&entering) = new.get(at + block) {
+                    rolling = rolling
+                        .wrapping_mul(PRIME)
+                        .wrapping_add(u32::from(entering))
+                        .wrapping_sub(u32::from(new[at]).wrapping_mul(leaving));
+                }
+                at += 1;
+            }
+            if out.size + (at - done) as u64 > most {
+                return None;
+            }
         }
+        out.insert(&new[done..]);
+        Some(())
     }
-    out.insert(&new[done..]);
-    Some(())
 }
 
 #[derive(Default)]
 pub(super) struct Steps {
     pub(super) steps: Vec<PatchStep>,
-    size: u64,
+    pub(super) size: u64,
 }
 
 impl Steps {
@@ -559,7 +611,7 @@ mod tests {
                 drop(value.splice(at..end, inserted));
                 let turn = turn % (value.len() + 1);
                 value.rotate_left(turn);
-                let steps = steps(&old, &value, u64::MAX).unwrap();
+                let steps = steps(&old, &value, &Entries::default(), u64::MAX).unwrap();
                 let patch = Patch {
                     steps, len: value.len() as u64, crc32: crc32fast::hash(&value), patch_sum: 0, patches: 0, item_count: None,
                 };

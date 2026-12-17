@@ -3968,7 +3968,7 @@ impl Store {
     /// A `Set` of a `Patch` state as a patch from the value at `head`. `None`
     /// has it stored as it is: a first value, one unlike the last, one due to
     /// be whole again, or one whose last value can't be read or isn't the one
-    /// its record names.
+    /// its record names. Called under the write lock.
     fn patch_of(
         &self,
         branch_id: BranchId,
@@ -3992,7 +3992,11 @@ impl Store {
             }
             _ => return None,
         };
-        crate::types::Patch::between(&old, value, before.as_ref(), Default::default())
+        if !matches!(self.state.get_strategy(state_id)?, crate::types::StateStrategy::PatchFromLog) {
+            return crate::types::Patch::between(&old, value, before.as_ref(), Default::default());
+        }
+        let own = self.log.peek_next_id();
+        crate::types::Patch::naming(&self.log, head?, own, &old, value, before.as_ref(), Default::default())
     }
 
     /// Finish a failed metadata checkpoint, or retry a failed fsync of the

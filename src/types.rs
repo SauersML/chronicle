@@ -280,7 +280,8 @@ pub enum StateStrategy {
     List,
 
     /// `Patch`, whose steps may also name bytes that earlier records brought
-    /// to the log (`PatchStep::From`).
+    /// to the log (`PatchStep::From`). For values made of what was just
+    /// logged, as a request's body is made of messages.
     PatchFromLog,
 }
 
