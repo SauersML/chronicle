@@ -1026,7 +1026,7 @@ mod tests {
         records.sync().unwrap();
     }
 
-    fn reopen(dir: &Path) -> RecordIndex {
+    fn reopen(dir: &Path) -> std::sync::Arc<RecordIndex> {
         RecordLog::open_indexed(&dir.join("records.log"), dir.join("records.idx")).unwrap().1
     }
 
