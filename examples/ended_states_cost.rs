@@ -28,7 +28,7 @@ fn run(jobs: usize, end: bool) {
             store.update_state(&id, StateOperation::Append(b"{\"made\":\"up\"}".to_vec())).unwrap();
         }
         if end {
-            store.end_states(&format!("worker/job-{job:06}/")).unwrap();
+            store.end_states(&format!("worker/job-{job:06}")).unwrap();
         }
         store.sync().unwrap();
         saved += size("state.bin");

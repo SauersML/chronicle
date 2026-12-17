@@ -511,11 +511,10 @@ impl FieldIndexManager {
         }
     }
 
-    /// Drop every index on `branch_id` of a state whose id starts with
-    /// `prefix` (those states ended).
-    pub fn drop_prefix(&mut self, branch_id: BranchId, prefix: &str) {
+    /// Drop every index on `branch_id` of a state that `ended` names.
+    pub(crate) fn drop_ended(&mut self, branch_id: BranchId, ended: impl Fn(&str) -> bool) {
         if let Some(states) = self.indexes.get_mut(&branch_id) {
-            states.retain(|state_id, _| !state_id.starts_with(prefix));
+            states.retain(|state_id, _| !ended(state_id));
         }
     }
 

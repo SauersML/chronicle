@@ -5,7 +5,7 @@
 //! stores recently reconstructed states for fast repeated access.
 
 use super::cache::{SharedCache, StateBytes, StateItems};
-use super::ended::{EndedState, Ending, EndingList, ENDED_STATES};
+use super::ended::{namespace_of, EndedState, Ending, EndingList, ENDED_STATES};
 use super::tracked::Tracked;
 use super::{FieldIndexKind, FieldIndexManager};
 use crate::atomic_file::Checkpoint;
@@ -1795,17 +1795,16 @@ impl StateManager {
         }
     }
 
-    /// What an ending of the states under `prefix` on `branch_id` records:
-    /// those whose head the index holds for the branch, and those that it
-    /// holds a strategy for and no head on any branch.
-    pub(crate) fn ending(&self, branch_id: BranchId, prefix: &str) -> Result<Ending> {
+    /// What an ending of `namespace` on `branch_id` records: its own states
+    /// whose head the index holds for the branch, and those that it holds a
+    /// strategy for and no head on any branch.
+    pub(crate) fn ending(&self, branch_id: BranchId, namespace: &str) -> Result<Ending> {
+        let own = |id: &&String| namespace_of(id) == Some(namespace) && id.as_str() != ENDED_STATES;
         let ids: BTreeSet<String> = {
             let index = self.index.read();
-            let selection = StateSelection { state_ids: Vec::new(), state_prefixes: vec![prefix.to_string()] };
-            let heads = index.heads.branch(branch_id);
-            let heads = heads.into_iter().flat_map(|heads| Self::select_heads(heads, &selection)).map(|(id, _)| id);
-            let unwritten = index.strategies.keys().filter(|id| id.starts_with(prefix) && !index.heads.holds(id));
-            heads.chain(unwritten).filter(|id| *id != ENDED_STATES).cloned().collect()
+            let heads = index.heads.branch(branch_id).into_iter().flat_map(|heads| heads.keys()).filter(own);
+            let unwritten = index.strategies.keys().filter(own).filter(|id| !index.heads.holds(id));
+            heads.chain(unwritten).cloned().collect()
         };
         let mut states = Vec::with_capacity(ids.len());
         for id in ids {
@@ -1813,7 +1812,7 @@ impl StateManager {
             let counted = check.flatten().map(|check| check.exact);
             states.push(EndedState { strategy: self.strategy(&id)?, head, counted, id });
         }
-        Ok(Ending { prefix: prefix.to_string(), states })
+        Ok(Ending { namespace: namespace.to_string(), states })
     }
 
     /// Drop from the index what the ending recorded at `offset` holds, now
@@ -1838,9 +1837,9 @@ impl StateManager {
         Ok(())
     }
 
-    /// Drop the field indexes of the states under `prefix` on `branch_id`.
-    pub(crate) fn drop_field_indexes(&self, branch_id: BranchId, prefix: &str) {
-        self.field_indexes.write().drop_prefix(branch_id, prefix);
+    /// Drop the field indexes of the states of `namespace` on `branch_id`.
+    pub(crate) fn drop_field_indexes(&self, branch_id: BranchId, namespace: &str) {
+        self.field_indexes.write().drop_ended(branch_id, |id| namespace_of(id) == Some(namespace));
     }
 
     /// The ended states of `branch_id` that `selection` names, for a branch

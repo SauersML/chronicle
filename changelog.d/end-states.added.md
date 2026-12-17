@@ -1,5 +1,6 @@
-- `endStates(prefix)` (Rust: `end_states`, `end_states_on`) ends the states
-  that a program is done with, such as those of a finished job. Their heads
+- `endStates(namespace)` (Rust: `end_states`, `end_states_on`) ends the states
+  `<namespace>/<name>` that a program is done with, such as those of a finished
+  job. Their heads
   move from `state.bin`, which every `sync()` and registration writes whole,
   into the log. Values, history and branches stay as they were, and a write
   takes a state up again. A store that never calls it is unchanged; after the

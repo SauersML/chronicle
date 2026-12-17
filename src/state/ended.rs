@@ -30,6 +30,13 @@ pub(crate) const ENDED_STATES_STRATEGY: StateStrategy = StateStrategy::AppendLog
     full_snapshot_every: 10,
 };
 
+/// The namespace a state's id is in: all of it before the last slash. An
+/// ending ends one namespace's own states and none of those in a namespace
+/// inside it, which may belong to somebody who is still at work.
+pub(super) fn namespace_of(state_id: &str) -> Option<&str> {
+    state_id.rsplit_once('/').map(|(namespace, _)| namespace)
+}
+
 /// The type of the record that holds an ending's heads.
 pub(crate) const ENDING_RECORD: &str = "states_ended";
 
@@ -48,7 +55,7 @@ pub(crate) struct EndedState {
 /// The payload of an ending's record.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Ending {
-    pub prefix: String,
+    pub namespace: String,
     /// Ordered by id.
     pub states: Vec<EndedState>,
 }
@@ -63,7 +70,7 @@ impl Ending {
 /// An item of [`ENDED_STATES`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct EndingItem {
-    pub prefix: String,
+    pub namespace: String,
     /// The sequence of the write that put this item on the list.
     pub sequence: u64,
     /// Where the log holds the ending's record.
@@ -83,15 +90,16 @@ impl EndingItem {
 #[derive(Debug, Default)]
 pub(super) struct EndingList {
     items: Vec<EndingItem>,
-    by_prefix: HashMap<String, Vec<usize>>,
+    /// Each namespace's endings, by offset, oldest first.
+    by_namespace: HashMap<String, Vec<u64>>,
 }
 
 impl EndingList {
     pub fn from_items(items: &StateItems) -> Result<Self> {
         let mut list = Self::default();
-        for (at, item) in items.iter().enumerate() {
+        for item in items.iter() {
             let item = EndingItem::decode(item)?;
-            list.by_prefix.entry(item.prefix.clone()).or_default().push(at);
+            list.by_namespace.entry(item.namespace.clone()).or_default().push(item.offset);
             list.items.push(item);
         }
         Ok(list)
@@ -99,24 +107,19 @@ impl EndingList {
 
     /// The endings that may hold `state_id`.
     pub fn naming(&self, state_id: &str) -> Vec<u64> {
-        let ends = state_id.char_indices().map(|(at, c)| at + c.len_utf8());
-        let mut found: Vec<usize> = ends
-            .filter_map(|end| self.by_prefix.get(&state_id[..end]))
-            .flatten()
-            .copied()
-            .collect();
-        found.sort_unstable_by(|a, b| b.cmp(a));
-        found.into_iter().map(|at| self.items[at].offset).collect()
+        let endings = namespace_of(state_id).and_then(|namespace| self.by_namespace.get(namespace));
+        endings.into_iter().flatten().rev().copied().collect()
     }
 
     /// The endings that may hold a state of `selection`.
     pub fn touching(&self, selection: &StateSelection) -> Vec<u64> {
         let touches = |item: &&EndingItem| {
-            selection.state_ids.iter().any(|id| id.starts_with(&item.prefix))
+            let within = format!("{}/", item.namespace);
+            selection.state_ids.iter().any(|id| id.starts_with(&within))
                 || selection
                     .state_prefixes
                     .iter()
-                    .any(|prefix| prefix.starts_with(&item.prefix) || item.prefix.starts_with(prefix))
+                    .any(|prefix| prefix.starts_with(&within) || within.starts_with(prefix))
         };
         self.items.iter().rev().filter(touches).map(|item| item.offset).collect()
     }

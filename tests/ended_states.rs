@@ -22,7 +22,7 @@ fn log_strategy() -> StateStrategy {
 }
 
 fn strategy(id: &str) -> StateStrategy {
-    match id.rsplit('/').next().unwrap() {
+    match id.rsplit(['/', '-']).next().unwrap() {
         "log" => log_strategy(),
         "files" => StateStrategy::Tree { delta_snapshot_every: 3, full_snapshot_every: 2 },
         _ => StateStrategy::Snapshot,
@@ -74,16 +74,16 @@ fn ended_states_leave_the_checkpoint_and_read_as_before() {
     let mut moments = Vec::new();
     for job in 0..200 {
         for part in 0..12 {
-            register(&store, &format!("job/{job}/{part}/log"));
+            register(&store, &format!("job/{job}/{part}-log"));
         }
-        let id = format!("job/{job}/0/log");
+        let id = format!("job/{job}/0-log");
         append(&store, &id, json!({"job": job, "step": 1}));
         let earlier = store.current_branch().head;
         append(&store, &id, json!({"job": job, "step": 2}));
         store.register_state_field_index(&id, "/step", FieldIndexKind::Number).unwrap();
         moments.push((id, earlier));
-        assert_eq!(store.end_states(&format!("job/{job}/")).unwrap(), 12);
-        assert_eq!(store.end_states(&format!("job/{job}/")).unwrap(), 0, "ending again finds nothing to end");
+        assert_eq!(store.end_states(&format!("job/{job}")).unwrap(), 12);
+        assert_eq!(store.end_states(&format!("job/{job}")).unwrap(), 0, "ending again finds nothing to end");
         if job == 19 {
             store.sync().unwrap();
         }
@@ -110,7 +110,7 @@ fn ended_states_leave_the_checkpoint_and_read_as_before() {
             assert_eq!(store.get_state_len(id).unwrap(), Some(2));
             let then = store.get_state_at(id, *earlier).unwrap().unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&then).unwrap(), json!([first]));
-            assert_eq!(read(&store, &format!("job/{job}/1/log")), None, "never written");
+            assert_eq!(read(&store, &format!("job/{job}/1-log")), None, "never written");
         }
         assert_eq!(read(&store, "kept/log"), Some(json!(["stays"])));
     }
@@ -125,7 +125,7 @@ fn a_write_goes_on_from_where_an_ended_state_was() {
     for n in 0..10 {
         append(&store, "job/log", json!(n));
     }
-    store.end_states("job/").unwrap();
+    store.end_states("job").unwrap();
     assert!(!register(&store, "job/log"), "an ended state is still registered");
     let wider = StateStrategy::AppendLog { delta_snapshot_every: 50, full_snapshot_every: 10 };
     store.update_state_strategy("job/log", wider).unwrap();
@@ -142,7 +142,7 @@ fn a_write_goes_on_from_where_an_ended_state_was() {
     let store = Store::open(config(&crashed)).unwrap();
     assert_eq!(read(&store, "job/log"), Some(whole.clone()));
 
-    store.end_states("job/").unwrap();
+    store.end_states("job").unwrap();
     append(&store, "job/log", json!(11));
     let crashed_again = dir.path().join("crashed-again");
     crash_copy(&crashed, &crashed_again);
@@ -160,11 +160,11 @@ fn a_crash_before_any_checkpoint_replays_the_ending() {
     register(&store, "job/log");
     register(&store, "other/log");
     append(&store, "other/log", json!(0));
-    store.end_states("other/").unwrap(); // registers the store's list
+    store.end_states("other").unwrap(); // registers the store's list
     append(&store, "job/log", json!(1));
-    store.end_states("job/").unwrap();
+    store.end_states("job").unwrap();
     append(&store, "job/log", json!(2));
-    store.end_states("job/").unwrap();
+    store.end_states("job").unwrap();
 
     let crashed = dir.path().join("crashed");
     crash_copy(&path, &crashed);
@@ -172,6 +172,67 @@ fn a_crash_before_any_checkpoint_replays_the_ending() {
     assert_eq!(read(&store, "job/log"), Some(json!([1, 2])));
     store.sync().unwrap();
     assert!(size(&crashed, "state.bin") < 500, "replay drops the ended heads too");
+}
+
+/// A kill can leave any part of what the log got since the last save. The
+/// heads are in `state.bin` then and, from some point on, in the ending too.
+#[test]
+fn a_kill_anywhere_in_an_ending_loses_nothing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    for id in ["other/log", "job/log", "job/value"] {
+        register(&store, id);
+    }
+    append(&store, "other/log", json!(0));
+    store.end_states("other").unwrap(); // registers the store's list
+    append(&store, "job/log", json!(0));
+    append(&store, "job/log", json!(1));
+    store.update_state("job/value", StateOperation::Set(bytes(json!("kept")))).unwrap();
+    store.sync().unwrap();
+    let saved = dir.path().join("saved");
+    crash_copy(&path, &saved);
+    let start = size(&path, "records.log");
+    assert_eq!(store.end_states("job").unwrap(), 2);
+    let ended = size(&path, "records.log");
+    append(&store, "job/log", json!(2));
+    let log = fs::read(path.join("records.log")).unwrap();
+    assert!(start < ended && ended < log.len() as u64);
+
+    let cuts = (start..log.len() as u64).step_by(7).chain([ended, log.len() as u64]);
+    for (n, cut) in cuts.enumerate() {
+        let killed = dir.path().join(format!("killed-{n}"));
+        crash_copy(&saved, &killed);
+        fs::write(killed.join("records.log"), &log[..cut as usize]).unwrap();
+        let mut items = if cut == log.len() as u64 { vec![0, 1, 2] } else { vec![0, 1] };
+        let store = Store::open(config(&killed)).unwrap();
+        assert_eq!(read(&store, "job/log"), Some(json!(items)), "the log cut at {cut} of {start}..{ended}");
+        assert_eq!(read(&store, "job/value"), Some(json!("kept")), "the log cut at {cut}");
+        append(&store, "job/log", json!(9));
+        items.push(9);
+        drop(store);
+        let store = Store::open(config(&killed)).unwrap();
+        assert_eq!(read(&store, "job/log"), Some(json!(items)), "written on after a cut at {cut}");
+        assert_eq!(read(&store, "job/value"), Some(json!("kept")));
+    }
+}
+
+/// Ending a namespace leaves those inside it, whose owner may be at work.
+#[test]
+fn a_namespace_inside_an_ended_one_goes_on() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(config(dir.path())).unwrap();
+    for id in ["job/x/log", "job/x/y/log", "job/xy/log"] {
+        register(&store, id);
+        append(&store, id, json!(id));
+    }
+    assert_eq!(store.end_states("job/x").unwrap(), 1);
+    assert_eq!(store.end_states("job").unwrap(), 0, "it has no states of its own");
+    assert_eq!(store.end_states("job/x/y").unwrap(), 1, "it hadn't ended with job/x");
+    assert_eq!(store.end_states("job/xy").unwrap(), 1);
+    for id in ["job/x/log", "job/x/y/log", "job/xy/log"] {
+        assert_eq!(read(&store, id), Some(json!([id])));
+    }
 }
 
 #[test]
@@ -188,8 +249,8 @@ fn branches_keep_what_had_ended() {
     let before = store.current_branch().head;
     append(&store, "a/log", json!("last"));
     let last = store.current_branch().head;
-    store.end_states("a/").unwrap();
-    store.end_states("b/").unwrap();
+    store.end_states("a").unwrap();
+    store.end_states("b").unwrap();
     let ended = store.current_branch().head;
 
     let on = |branch: BranchId, id: &str| -> Option<Value> {
@@ -237,10 +298,12 @@ fn the_store_keeps_its_list_to_itself_and_says_what_it_needs() {
     append(&store, "a/log", json!(1));
     let version = |path: &Path| fs::read(path.join("MANIFEST")).unwrap()[4];
     assert_eq!(version(dir.path()), 1, "nothing changes for a store that ends no state");
-    assert!(store.end_states("").is_err(), "an empty prefix would name every state");
-    assert_eq!(store.end_states("nothing/").unwrap(), 0);
+    for wrong in ["", "a/"] {
+        assert!(matches!(store.end_states(wrong), Err(StoreError::InvalidOperation(_))), "'{wrong}' is no namespace");
+    }
+    assert_eq!(store.end_states("nothing").unwrap(), 0);
     assert_eq!(version(dir.path()), 1);
-    store.end_states("a/").unwrap();
+    store.end_states("a").unwrap();
     let manifest = fs::read(dir.path().join("MANIFEST")).unwrap();
     assert_eq!(manifest[4], 2, "releases that know only version 1 refuse the store");
     let features = u64::from_le_bytes(manifest[5..13].try_into().unwrap());
@@ -251,9 +314,9 @@ fn the_store_keeps_its_list_to_itself_and_says_what_it_needs() {
     assert!(store.update_state(list, item).is_err());
     assert!(store.append_to_state_json_with_identity(list, json!({}), "id", "sequence").is_err());
     assert!(store.append_many_to_state(list, vec![b"1".to_vec()]).is_err());
-    assert_eq!(store.end_states("chronicle/").unwrap(), 0, "the list itself doesn't end");
+    assert_eq!(store.end_states("chronicle").unwrap(), 0, "the list itself doesn't end");
     assert_eq!(read(&store, "a/log"), Some(json!([1])));
-    assert_eq!(read(&store, list).unwrap()[0]["prefix"], "a/", "and anyone can read it");
+    assert_eq!(read(&store, list).unwrap()[0]["namespace"], "a", "and anyone can read it");
 }
 
 /// Readers and a writer never find a state missing while another thread ends
@@ -279,7 +342,7 @@ fn a_state_is_never_missing_while_it_ends() {
         }
         threads.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                store.end_states("job/").unwrap();
+                store.end_states("job").unwrap();
             }
         });
         for n in 1..400 {
@@ -320,7 +383,8 @@ struct Twin {
 }
 
 const PARTS: [&str; 3] = ["log", "value", "files"];
-const JOBS: usize = 5;
+/// Two of them inside another.
+const JOBS: [&str; 5] = ["job/a", "job/a/b", "job/a/b/c", "job/d", "job/e"];
 
 impl Twins {
     fn new() -> Self {
@@ -364,9 +428,9 @@ impl Twins {
 
     fn fork(&mut self, random: &mut Random, from: &str, name: String) {
         let parent = self.branches[from].clone();
-        let job = format!("job/{}/", random.below(JOBS));
+        let job = format!("{}/", JOBS[random.below(JOBS.len())]);
         let selection = StateSelection {
-            state_ids: vec![format!("job/{}/log", random.below(JOBS))],
+            state_ids: vec![format!("{}/log", JOBS[random.below(JOBS.len())])],
             state_prefixes: vec![job],
         };
         let kind = random.below(4);
@@ -430,16 +494,12 @@ fn a_store_that_ends_states_answers_like_one_that_does_not() {
         for step in 0..500 {
             let names: Vec<String> = twins.branches.keys().cloned().collect();
             let branch = names[random.below(names.len())].clone();
-            let id = format!("job/{}/{}", random.below(JOBS), PARTS[random.below(PARTS.len())]);
+            let id = format!("{}/{}", JOBS[random.below(JOBS.len())], PARTS[random.below(PARTS.len())]);
             match random.below(100) {
                 0..=74 => twins.write(&mut random, &branch, &id, step),
                 75..=89 => {
-                    let prefix = match random.below(6) {
-                        0 => "job/".to_string(),
-                        1 => id.clone(),
-                        _ => format!("job/{}/", random.below(JOBS)),
-                    };
-                    endings += twins.stores[0].end_states_on(twins.branches[&branch].ids[0], &prefix).unwrap();
+                    let job = JOBS[random.below(JOBS.len())];
+                    endings += twins.stores[0].end_states_on(twins.branches[&branch].ids[0], job).unwrap();
                     twins.note(&branch);
                 }
                 90..=94 if names.len() < 8 => twins.fork(&mut random, &branch, format!("branch-{step}")),
@@ -449,16 +509,16 @@ fn a_store_that_ends_states_answers_like_one_that_does_not() {
                 _ => {}
             }
             let branch = &names[random.below(names.len())];
-            let id = format!("job/{}/{}", random.below(JOBS), PARTS[random.below(PARTS.len())]);
+            let id = format!("{}/{}", JOBS[random.below(JOBS.len())], PARTS[random.below(PARTS.len())]);
             let moment = random.below(twins.branches[branch].moments.len());
             twins.compare(branch, &id, moment);
         }
-        assert!(endings > 50, "seed {seed} ended only {endings} states");
+        assert!(endings > 25, "seed {seed} ended only {endings} states");
         for (branch, twin) in &twins.branches {
-            for job in 0..JOBS {
+            for job in JOBS {
                 for part in PARTS {
                     for moment in 0..twin.moments.len() {
-                        twins.compare(branch, &format!("job/{job}/{part}"), moment);
+                        twins.compare(branch, &format!("{job}/{part}"), moment);
                     }
                 }
             }

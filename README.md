@@ -86,7 +86,7 @@ A registration is kept in the store, so on a store opened again, `registerState`
 
 ### Ending states
 
-`endStates(prefix)` ends the states whose id starts with `prefix`, for a program that makes states of its own for each short job and is done with them. It returns how many ended. `state.bin` holds the head of every state and is written whole at each `sync()` and registration, so without this a store pays for every state it ever had. Ended states leave `state.bin`, and the log keeps their heads. They keep their values and their history: reads, earlier moments and branches answer as before, and a later write goes on from where the state was. `listStates()` no longer lists them, and their field indexes are dropped until they are registered again. After the first `endStates`, releases without it refuse to open the store.
+`endStates(namespace)` ends the states `<namespace>/<name>`, and none of a namespace inside it, for a program that makes states of its own for each short job and is done with them. It returns how many ended. `state.bin` holds the head of every state and is written whole at each `sync()` and registration, so without this a store pays for every state it ever had. Ended states leave `state.bin`, and the log keeps their heads. They keep their values and their history: reads, earlier moments and branches answer as before, and a later write goes on from where the state was. `listStates()` no longer lists them, and their field indexes are dropped until they are registered again. After the first `endStates`, releases without it refuse to open the store.
 
 ### Subscriptions
 

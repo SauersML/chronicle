@@ -1179,14 +1179,15 @@ impl Store {
         self.update_state_internal(branch_id, state_id, operation, false, None)
     }
 
-    /// End the states on the current branch whose id starts with `prefix`:
-    /// see `end_states_on`.
-    pub fn end_states(&self, prefix: &str) -> Result<usize> {
-        self.end_states_on(self.branches.current_id(), prefix)
+    /// End a namespace's states on the current branch: see `end_states_on`.
+    pub fn end_states(&self, namespace: &str) -> Result<usize> {
+        self.end_states_on(self.branches.current_id(), namespace)
     }
 
-    /// End the states of a branch whose id starts with `prefix`, for a
-    /// consumer that is done with them, and return how many ended.
+    /// End a namespace's states on a branch, for a consumer that is done with
+    /// them, and return how many ended. The namespace `job/7` has the states
+    /// `job/7/<name>`. Those of a namespace inside it, such as
+    /// `job/7/part/<name>`, are left alone: they may still be in use.
     ///
     /// `state.bin` is written whole at every checkpoint and holds each state's
     /// head. Ended states leave it, and the log keeps their heads instead, so
@@ -1204,13 +1205,15 @@ impl Store {
     ///
     /// The first ending marks the store as one that releases without this
     /// call refuse to open.
-    pub fn end_states_on(&self, branch_id: BranchId, prefix: &str) -> Result<usize> {
-        if prefix.is_empty() {
-            return Err(StoreError::InvalidOperation("end_states needs a prefix that isn't empty".into()));
+    pub fn end_states_on(&self, branch_id: BranchId, namespace: &str) -> Result<usize> {
+        if namespace.is_empty() || namespace.ends_with('/') {
+            return Err(StoreError::InvalidOperation(format!(
+                "end_states takes a namespace without a slash at its end, such as 'job/7', not '{namespace}'"
+            )));
         }
         self.branch_by_id(branch_id)?;
-        self.state.drop_field_indexes(branch_id, prefix);
-        let ending = self.state.ending(branch_id, prefix)?;
+        self.state.drop_field_indexes(branch_id, namespace);
+        let ending = self.state.ending(branch_id, namespace)?;
         if ending.states.is_empty() {
             return Ok(0);
         }
@@ -1236,7 +1239,7 @@ impl Store {
             }
         }
         self.update_state_with_builder(branch_id, ENDED_STATES, false, None, |_, sequence| {
-            let item = EndingItem { prefix: prefix.to_string(), sequence: sequence.0, offset };
+            let item = EndingItem { namespace: namespace.to_string(), sequence: sequence.0, offset };
             Ok(StateOperation::Append(serde_json::to_vec(&item)?))
         })?;
         let _write = self.write_lock.lock();
