@@ -3,18 +3,21 @@
 //   open    from open to the newest 200 messages and the current value of every state
 //   touch   one append and one edit on the largest list
 //   look    random earlier moments, every state compared byte for byte
+//   damage  after one record was broken: what can still be read, and whether anything reads wrongly
 //   check   after a kill: which moment the store shows, and whether everything synced is there
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { Life, SLOTS, apply, digest } from './life.mjs';
+import { Life, SLOTS, apply, digest, onlyDigits, readFractions } from './life.mjs';
 
 const STATES = Object.keys(SLOTS);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 24);
 const read = path => { try { return readFileSync(path, 'utf8'); } catch { return ''; } };
 /** Bytes this process has written so far: given to the system, and sent on to the disk. */
 const io = () => { const text = read('/proc/self/io'); return { given: Number(/wchar: (\d+)/.exec(text)?.[1] ?? 0), disk: Number(/\nwrite_bytes: (\d+)/.exec(text)?.[1] ?? 0) }; };
+/** Bytes the whole device has been sent, the file system's own journal and everybody else on the machine included. */
+const device = path => { const { dev } = statSync(path), major = (dev >> 8) & 0xfff, minor = (dev & 0xff) | ((dev >> 12) & 0xfff00); for (const line of read('/proc/diskstats').split('\n')) { const one = line.trim().split(/\s+/); if (Number(one[0]) === major && Number(one[1]) === minor) return Number(one[9]) * 512; } return 0; };
 const peak = () => Math.round(Number(/VmHWM:\s+(\d+)/.exec(read('/proc/self/status'))?.[1] ?? 0) / 1024);
 const resetPeak = () => { try { writeFileSync('/proc/self/clear_refs', '5'); } catch { /* not Linux */ } };
 const ms = async work => { const start = performance.now(); const value = await work(); return [Math.round((performance.now() - start) * 10) / 10, value]; };
@@ -60,17 +63,29 @@ async function write({ module, store: path, config, acks, moments = 0, from = 0,
   say('o');
   if (from && store.currentBranch().name !== life.on) store.switchBranch(life.on);
   const days = [], looks = [], forks = [], bodies = [];
-  let bodyCount = 0, span = { kinds: {} }, spanStart = io(), leaps = { given: 0, fresh: 0 }, seconds = performance.now(), inDay = false;
+  // What each file beside the bodies was given: all of it when it is a new file, else what it grew by. A write in place shows only as a time.
+  let stood = null;
+  const perFile = () => {
+    const now = Object.fromEntries(readdirSync(path).map(name => [name, statSync(join(path, name), { throwIfNoEntry: false })]).filter(([, one]) => one?.isFile()));
+    if (stood) for (const [name, one] of Object.entries(now)) {
+      const old = stood[name], row = span.files[name] ??= { n: 0, given: 0, inPlace: 0 };
+      if (old?.ino === one.ino && old.mtimeMs === one.mtimeMs && old.size === one.size) continue;
+      row.n++;
+      if (old?.ino !== one.ino) row.given += one.size; else if (one.size > old.size) row.given += one.size - old.size; else row.inPlace++;
+    }
+    stood = now;
+  };
+  let bodyCount = 0, span = { kinds: {} }, spanStart = io(), spanDevice = 0, leaps = { given: 0, fresh: 0 }, seconds = performance.now(), inDay = false;
   const endDay = () => {
     if (!inDay) return;
     const now = io();
-    days.push({ age: span.age, given: now.given - spanStart.given, disk: now.disk - spanStart.disk, fresh: span.fresh, kinds: span.kinds, seconds: Math.round((performance.now() - seconds) / 100) / 10, size: sizes(path), state: tops(path) });
+    days.push({ age: span.age, given: now.given - spanStart.given, disk: now.disk - spanStart.disk, device: device(path) - spanDevice, syncs: span.syncs, files: span.files, fresh: span.fresh, kinds: span.kinds, seconds: Math.round((performance.now() - seconds) / 100) / 10, size: sizes(path), state: tops(path) });
     inDay = false;
   };
   for (let op; (op = life.next());) {
     const { i } = life;
     if (op.kind === 'leap' || op.kind === 'end') endDay();
-    if (op.kind === 'day') { endDay(); span = { age: op.age, fresh: 0, kinds: {} }; spanStart = io(); seconds = performance.now(); inDay = true; continue; }
+    if (op.kind === 'day') { endDay(); span = { age: op.age, fresh: 0, syncs: 0, kinds: {}, files: {} }; stood = null; perFile(); spanDevice = device(path); spanStart = io(); seconds = performance.now(); inDay = true; continue; }
     if (op.kind === 'end') continue;
     say(`b ${i} ${op.kind}`);
     const before = log === null ? io().given : 0;
@@ -80,6 +95,8 @@ async function write({ module, store: path, config, acks, moments = 0, from = 0,
       if (inDay) { const name = op.state ? `${op.kind} ${op.state}` : op.kind; const one = span.kinds[name] ??= { n: 0, given: 0, fresh: 0 }; one.n++; one.given += given; one.fresh += op.fresh; span.fresh += op.fresh; }
       else { leaps.given += given; leaps.fresh += op.fresh; }
     }
+    if (op.kind === 'sync' && inDay) span.syncs++;
+    if (inDay && ['sync', 'switch', 'fork'].includes(op.kind)) perFile();
     if (op.kind === 'sync') say(`s ${i} ${JSON.stringify(tops(path))}`);
     else say(`a ${i} ${broken ? 0 : store.currentSequence()} ${hash ?? '-'}`);
     if (op.kind === 'fork') forks.push({ name: op.name, from: op.from, i });
@@ -106,19 +123,21 @@ function open({ module, store: path, moments }) {
     const [opened, store] = await ms(() => JsStore.open({ path }));
     const afterOpen = peak();
     const [tail, newest] = await ms(() => store.getStateTail('messages', 200));
-    const states = {}, wrong = [];
+    const states = {}, wrong = [], digits = [];
+    const judge = (state, value) => { const got = digest(value); if (onlyDigits(got, want[state])) digits.push(state); else if (got !== want[state]) wrong.push(state); };
+    if (want.messages?.includes(':')) readFractions();
     for (const state of STATES) {
       if (state === 'messages') continue;
       const [took, value] = await ms(() => store.getState(state));
       states[state] = took;
-      if (digest(value) !== want[state]) wrong.push(state);
+      judge(state, value);
     }
     const all = peak();
     if (!newest?.length) wrong.push('newest messages');
     const total = opened + tail + Object.values(states).reduce((sum, one) => sum + one, 0);
-    if (digest(store.getState('messages')) !== want.messages) wrong.push('messages');
+    judge('messages', store.getState('messages'));
     store.close();
-    return { total: Math.round(total), opened, tail, states, memory: { node: before, open: afterOpen, all }, wrong };
+    return { total: Math.round(total), opened, tail, states, memory: { node: before, open: afterOpen, all }, wrong, digits };
   })();
 }
 
@@ -149,6 +168,8 @@ async function look({ module, store: path, moments, seconds = 1e9, count = 1000 
     const heirs = forks.filter(fork => fork.from === one.branch && fork.i > one.i);
     if (one.rank % 10 < 3 && heirs.length) one.branch = heirs[(one.rank >>> 8) % heirs.length].name;
   }
+  let silent = 0, digits = 0;
+  if (looks[0]?.want && Object.values(looks[0].want).some(one => one?.includes(':'))) readFractions();
   const wrong = [], times = [], started = performance.now(), branches = new Set();
   const by = Object.fromEntries(STATES.map(state => [state, 0]));
   for (const one of order) {
@@ -162,19 +183,45 @@ async function look({ module, store: path, moments, seconds = 1e9, count = 1000 
       const took = performance.now() - t;
       sum += took;
       by[state] += took;
-      if (error || digest(value) !== one.want[state]) wrong.push(`${state} on ${one.branch} at ${one.seq} (operation ${one.i}): ${error ?? (value ? 'other bytes' : 'nothing')}`);
+      if (!error && onlyDigits(digest(value), one.want[state])) digits++;
+      else if (error || digest(value) !== one.want[state]) { if (!error) silent++; wrong.push(`${state} on ${one.branch} at ${one.seq} (operation ${one.i}): ${error ?? (value ? 'other bytes' : 'nothing')}`); }
     }
     times.push(sum);
     branches.add(one.branch);
     await breath();
   }
   const bad = [];
-  for (const [hash, want] of bodies) { let value, error; try { value = store.getBlob(hash); } catch (problem) { error = problem.message; } if (!value || sha(value) !== want) bad.push(`${hash}: ${error ?? (value ? 'other bytes' : 'missing')}`); }
+  for (const [hash, want] of bodies) { let value, error; try { value = store.getBlob(hash); } catch (problem) { error = problem.message; } if (!value || sha(value) !== want) { if (!error) silent++; bad.push(`${hash}: ${error ?? (value ? 'other bytes' : 'missing')}`); } }
   times.sort((a, b) => a - b);
   const memory = peak();
   store.close();
-  return { looks: times.length, of: order.length, branches: branches.size, wrong: wrong.length, first: wrong.slice(0, 5), bodies: bodies.length, badBodies: bad.length, firstBody: bad.slice(0, 3),
+  return { looks: times.length, of: order.length, branches: branches.size, wrong: wrong.length, silent, digits, first: wrong.slice(0, 5), bodies: bodies.length, badBodies: bad.length, firstBody: bad.slice(0, 3),
     median: Math.round(times[times.length >> 1] ?? 0), slowest: Math.round(times.at(-1) ?? 0), mean: Object.fromEntries(Object.entries(by).map(([state, sum]) => [state, Math.round(sum / times.length * 10) / 10])), memory: { open: opened, looks: memory } };
+}
+
+/** One record of this store is broken. What do its states and its earlier moments still give? */
+async function damage({ module, store: path, moments, count = 100 }) {
+  const JsStore = load(module);
+  const { looks, last } = JSON.parse(readFileSync(moments));
+  let store;
+  try { store = JsStore.open({ path }); } catch (error) { return { refuses: error.message }; }
+  const seen = { now: { of: 0, lost: {} }, then: { of: 0, lost: {} }, wrong: [], first: null };
+  const ask = (part, state, want, get, where) => {
+    part.of++;
+    let value, error;
+    try { value = get(); } catch (problem) { error = problem.message; }
+    if (error) { part.lost[state] = (part.lost[state] ?? 0) + 1; seen.first ??= `${state} ${where}: ${error}`; } else if (digest(value) !== want) seen.wrong.push(`${state} ${where}`);
+  };
+  for (const [branch, wants] of Object.entries(last)) { const handle = at(store, branch); for (const state of STATES) if (wants[state]) ask(seen.now, state, wants[state], () => handle.getState(state), `on ${branch}`); }
+  for (let n = 0; n < count; n++) {
+    const one = looks[Math.floor((n + 0.5) * looks.length / count)];
+    if (!one) break;
+    const handle = at(store, one.branch);
+    for (const state of STATES) ask(seen.then, state, one.want[state], () => handle.getStateAt(state, one.seq), `on ${one.branch} at ${one.seq}`);
+    await breath();
+  }
+  try { store.close(); } catch (error) { seen.closing = error.message; }
+  return seen;
 }
 
 /** What the acknowledgements say: `done` operations with their sequence and blob, the last sync, and what had begun. */
@@ -277,7 +324,7 @@ async function openClose({ module, store: path }) {
   return {};
 }
 
-const MODES = { write, open, touch, look, check, 'open-close': openClose };
+const MODES = { write, open, touch, look, damage, check, 'open-close': openClose };
 if (process.argv[1]?.endsWith('drive.mjs')) {
   const params = JSON.parse(readFileSync(process.argv[3], 'utf8'));
   if (params.store && process.argv[2] !== 'write' && process.argv[2] !== 'check' && !existsSync(params.store)) throw new Error(`no store at ${params.store}`);

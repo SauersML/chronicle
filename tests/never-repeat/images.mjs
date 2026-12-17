@@ -83,6 +83,14 @@ export function follow(calls, { root, acks, line, at, start = new Map() }) {
       if (!handle) throw new Error(`${name} on ${on}, which no recorded call opened`);
       const { file } = handle;
       if (name === 'lseek') { handle.position = ret; continue; }
+      if (name === 'copy_file_range') {
+        // copy_file_range(in, its offset or NULL, out, its offset or NULL, length, flags): the bytes come from the first file.
+        const [, from, out, offset] = /^\d+<[^>]*>, ([^,]*), (\d+)<[^>]*>, ([^,]*),/.exec(args) ?? [];
+        const to = files.get(out);
+        if (!to || from !== 'NULL' || offset !== 'NULL') throw new Error('the store called copy_file_range in a way the images don\'t model');
+        change(to.file, { at: to.position, bytes: Buffer.from(file.data.subarray(handle.position, handle.position + ret)) });
+        handle.position += ret; to.position += ret;
+      } else
       if (name === 'fsync' || name === 'fdatasync') { if (file === 'dir') syncNames(handle.path); else keep(file); }
       else if (name === 'ftruncate') change(file, { cut: Number(args.split(', ').at(-1)) });
       else if (name === 'write' || name === 'writev') {
@@ -134,8 +142,10 @@ export const MODES = {
     const from = file.changes.find(one => one.bytes)?.at;
     if (from === undefined) return file.data;
     const page = Math.floor((from + r.int(Math.max(1, file.data.length - from))) / 4096) * 4096;
-    const data = Buffer.from(file.data);
-    data.fill(0, Math.max(page, from), Math.min(page + 4096, data.length));
+    const data = Buffer.from(file.data), end = Math.min(page + 4096, data.length);
+    data.fill(0, Math.max(page, from), end);
+    // A page that was synced before and written again in place comes back as it was, not empty.
+    if (page < file.kept.length) file.kept.copy(data, page, page, Math.min(end, file.kept.length));
     return data;
   },
 };

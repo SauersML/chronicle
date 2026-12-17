@@ -30,9 +30,9 @@ const MODES = {
   'large, presented, retractRows': { presented: true, lets: true, count: 900, out: (cm, rows) => cm.retractRows(rows) },
 };
 
-// With --unreadable the stored chunk list begins with a record that has no rows. A load leaves it out, so every place in
-// memory is then one off the place in the store, and an edit by place would land on a neighbour.
-const UNREADABLE = process.argv.includes('--unreadable');
+// With --unreadable the stored chunk list begins with a record that has no rows, with --unreadable=middle it holds one there.
+// A load leaves it out, so every later place in memory is one off the place in the store, and an edit by place would land on a neighbour.
+const UNREADABLE = process.argv.find(one => one.startsWith('--unreadable'));
 const readable = records => (UNREADABLE ? records.filter(one => one.sourceIds?.length) : records);
 function addUnreadable(path) {
   if (!UNREADABLE) return;
@@ -40,7 +40,8 @@ function addUnreadable(path) {
   try {
     const records = store.getStateJson('agent/autobio:chunks') ?? [];
     if (records.length < 2) throw new Error('premise: chunk records are stored');
-    store.setStateJson('agent/autobio:chunks', [{ id: 'c-lost', note: 'no rows', sourceIds: [] }, ...records]);
+    records.splice(UNREADABLE.endsWith('=middle') ? records.length >> 1 : 0, 0, { id: 'c-lost', note: 'no rows', sourceIds: [] });
+    store.setStateJson('agent/autobio:chunks', records);
   } finally { store.close(); }
 }
 /** Broken on purpose: a load forgets that it left a record out. */
@@ -136,9 +137,9 @@ process.on('exit', () => rmSync(base, { recursive: true, force: true }));
 const problems = [];
 const tally = {};
 // A job that runs out of time has at least printed what it found by then.
-let told = Date.now();
+let lastTold = Date.now();
 const note = (name, detail) => {
-  if (Date.now() - told > 300_000) { told = Date.now(); console.log(`so far, ${new Date().toISOString().slice(11, 19)}: ${JSON.stringify(Object.fromEntries(Object.entries(tally).filter(([one]) => /^(ok|BAD)/.test(one))))}${problems.length ? ` ${problems.at(-1)}` : ''}`); }
+  if (Date.now() - lastTold > 300_000) { lastTold = Date.now(); console.log(`so far, ${new Date().toISOString().slice(11, 19)}: ${JSON.stringify(Object.fromEntries(Object.entries(tally).filter(([one]) => /^(ok|BAD)/.test(one))))}${problems.length ? ` ${problems.at(-1)}` : ''}`); }
   tally[name] = (tally[name] ?? 0) + 1; if (name.startsWith('BAD') && problems.length < 40) problems.push(`${name}: ${detail}`); };
 
 function child(path, { build = own, ...options }) {
@@ -149,10 +150,12 @@ function child(path, { build = own, ...options }) {
   return { killed: signal === 'SIGKILL', ...(existsSync(count) ? JSON.parse(readFileSync(count, 'utf8')) : { made: null, order: [] }) };
 }
 
-const memories = cm => ({
-  summaries: list(cm, 'summaries').map(one => [one.id, one.level, one.sourceIds, one.parentId ?? one.mergedInto ?? null]),
-  chunks: readable(list(cm, 'chunks')).map(one => [one.id, one.sourceIds, one.compressed, one.summaryId ?? null]),
+const told = (summaries, chunks) => ({
+  summaries: summaries.map(one => [one.id, one.level, one.sourceIds, one.parentId ?? one.mergedInto ?? null]),
+  chunks: readable(chunks).map(one => [one.id, one.sourceIds, one.compressed, one.summaryId ?? null]),
 });
+const memories = cm => told(list(cm, 'summaries'), list(cm, 'chunks'));
+const copyOf = (from, name) => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(from, copy, { recursive: true }); return copy; };
 
 /** What is wrong inside one set of memories: a link to nothing, a row covered twice, two lists that disagree. */
 function faults(cm, gone) {
@@ -357,6 +360,137 @@ async function twoWriters(path, rows, at, count) {
 }
 
 /**
+ * A write of a let-go throws while the process lives on, refused or landed, and where the store can't be read right after it
+ * either. More let-gos follow. Then memory must be what the store holds, no entry may lie over another, and a start by
+ * either build must reach what the same let-gos reach when nothing throws.
+ */
+async function throwing(builds, folded, rows, more) {
+  const lets = [rows, ...more];
+  const gone = lets.flat();
+  const records = path => { const store = JsStore.open({ path: copyOf(path, 'as-left') }); try { return readable(store.getStateJson('agent/autobio:chunks') ?? []); } finally { store.close(); } };
+  const known = new Map(stored(folded).map(one => [one.id, one.holds]));
+  const rowsOf = new Map(records(folded).map(one => [one.id, one.sourceIds]));
+  /** The first stored entry that isn't its old self, less the rows taken out, or null. `grown` allows new ones. */
+  const astray = (path, grown = false) => {
+    const [summaries, chunks] = [stored(path), records(path)];
+    for (const all of [summaries, chunks]) if (new Set(all.map(one => one.id)).size !== all.length) return 'one is there twice';
+    const isOld = (map, one) => map.has(one.id) || !grown;
+    return summaries.find(one => isOld(known, one) && known.get(one.id) !== one.holds)?.id
+      ?? chunks.find(one => isOld(rowsOf, one) && !same(one.sourceIds, rowsOf.get(one.id)?.filter(id => one.sourceIds.includes(id) || !gone.includes(id))))?.id ?? null;
+  };
+  const run = async (at, { lands, blind } = {}, broken) => {
+    const path = copyOf(folded, 'throwing');
+    const strategy = new AutobiographicalStrategy(FOLDING);
+    if (broken === 'forgets') { const real = strategy.asLoaded; strategy.asLoaded = function (...args) { const loaded = real.apply(this, args); this.recordsLeftOut = false; return loaded; }; }
+    const cm = await ContextManager.open({ path, namespace: 'agent', strategy, membrane });
+    if (typeof strategy.stillHeldAsStored !== 'function') throw new Error('premise: the strategy knows whether it holds a list as stored');
+    if (broken === 'believes') strategy.stillHeldAsStored = () => true;
+    const order = [];
+    let [turn, threw, deaf, thrown] = [0, null, false, 0];
+    const read = JsStore.prototype.getStateJson;
+    JsStore.prototype.getStateJson = function (...args) { if (deaf && LISTS.test(String(args[0]))) throw new Error('zz the list cannot be read'); return read.apply(this, args); };
+    try {
+      await between(own, (name, n, write) => {
+        order.push(name.replace('agent/', ''));
+        if (n !== at) return write();
+        threw = turn;
+        if (lands) write();
+        deaf = Boolean(blind);
+        throw new Error(`zz write ${n} threw`);
+      }, async () => {
+        for (; turn < lets.length; turn++) {
+          try { cm.retractRows(lets[turn]); } catch { thrown++; }
+          deaf = false;
+          await new Promise(done => setImmediate(done));
+        }
+      });
+    } finally { JsStore.prototype.getStateJson = read; }
+    const [held, kept] = [told(strategy.summaries, strategy.chunkRecords), memories(cm)];
+    cm.close();
+    return { path, order, threw, thrown, held, kept };
+  };
+  /** Where two saved lists differ, the first few places. */
+  const differences = (one, other) => {
+    const found = [];
+    const walk = (a, b, where) => {
+      if (found.length > 4 || same(a, b)) return;
+      if (a && b && typeof a === 'object' && typeof b === 'object') { for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) walk(a[key], b[key], `${where}/${key}`); return; }
+      found.push(`${where}: ${String(JSON.stringify(a)).slice(0, 90)} and not ${String(JSON.stringify(b)).slice(0, 90)}`);
+    };
+    walk(one, other, '');
+    return found.join('; ') || 'only in how they are written down';
+  };
+  const started = async (path, build) => {
+    const copy = copyOf(path, 'started');
+    const after = await look(copy, gone, { host: false, build });
+    const lists = JSON.stringify([...everything(copy)].filter(([id]) => LISTS.test(id)).sort());
+    const store = JsStore.open({ path: copy }), raw = {};
+    try { for (const { id } of store.listStates()) if (LISTS.test(id)) raw[id.split(':').at(-1)] = id.endsWith('chunks') ? readable(store.getStateJson(id) ?? []) : store.getStateJson(id); } finally { store.close(); }
+    const done = await look(copy, gone, { host: false, build, settle: true });
+    return { after, lists, raw, faults: [...after.faults, ...done.faults] };
+  };
+
+  const whole = await run(-1);
+  const made = whole.order.length;
+  note(`throws: three let-gos one after the other make ${made} writes to the lists: ${inOrder(whole.order)}`, '');
+  const ends = [];
+  for (const [, build] of builds) ends.push(await started(whole.path, build));
+  if (ends[0].after.removed !== gone.length) throw new Error('premise: all rows are taken out');
+  if (astray(whole.path) || !same(whole.held, whole.kept) || ends.some(one => one.faults.length)) note('BAD let-gos in which nothing throws leave faults', `${astray(whole.path)} ${same(whole.held, whole.kept)} ${ends.map(one => one.faults.slice(0, 2))}`);
+
+  const judge = async (one, where, say) => {
+    try {
+      if (one.thrown) say('throws: the caller hears of it', where);
+      const wrong = astray(one.path);
+      if (wrong) say('BAD an entry was written over another', `${where}: ${wrong}`);
+      // The last let-go has no later one that finishes it: that is left to the next start.
+      if (one.threw < lets.length - 1) {
+        if (!same(one.held, one.kept)) say('BAD memory and store differ although another let-go followed', where);
+        say(same(one.kept, whole.kept) ? 'ok, throws: the next let-go already finished it' : 'throws: the next start finishes it', where);
+      }
+      for (const [i, [who, build]] of builds.entries()) {
+        const { after, lists, raw, faults: found } = await started(one.path, build);
+        const here = `${where}, then started by ${who}`;
+        if (found.length) say('BAD the memories disagree', `${here}: ${found.slice(0, 3).join('; ')}`);
+        if (after.rows !== ends[i].after.rows) say('BAD rows are missing', `${here}: ${after.rows} of ${ends[i].after.rows}`);
+        if (after.removed !== gone.length || lists !== ends[i].lists) say('BAD other lists than when nothing throws', `${here}: ${after.removed} of ${gone.length} rows out, ${after.memories.summaries.length} of ${ends[i].after.memories.summaries.length} summaries, ${after.memories.chunks.length} of ${ends[i].after.memories.chunks.length} records. ${differences(raw, ends[i].raw)}`);
+        else say('ok, throws: the same lists as when nothing throws', here);
+      }
+    } catch (error) { say('BAD the store does not open or fold', `${where}: ${error.message.slice(0, 300)}`); }
+  };
+  const KINDS = { refused: {}, landed: { lands: true }, 'refused, and the list unreadable after it': { blind: true }, 'landed, and the list unreadable after it': { lands: true, blind: true } };
+  let caught = 0;
+  const just = process.argv.find(one => one.startsWith('--at='))?.slice(5);
+  for (let at = 0; at < made; at++) if (!just || just.split(',').includes(String(at))) for (const [kind, how] of Object.entries(KINDS)) {
+    const where = `throws: write ${at} of ${made} (${whole.order[at]}) ${kind}`;
+    const one = await run(at, how);
+    if (one.threw === null) { note('BAD the throw never came', where); continue; }
+    await judge(one, where, note);
+    const broken = await run(at, how, 'believes');
+    const heard = [];
+    await judge(broken, where, name => heard.push(name));
+    if (heard.some(name => name.startsWith('BAD'))) caught++;
+  }
+  note(caught ? `control, a strategy that takes its lists for the store's after a throw: caught at ${caught} of ${made * 4} throws` : 'BAD the control, a strategy that takes its lists for the store\'s after a throw, was never caught', '');
+
+  if (!UNREADABLE) return;
+  const heard = [];
+  await judge(await run(-1, {}, 'forgets'), 'forgets', name => heard.push(name));
+  note(heard.some(name => name.startsWith('BAD')) ? 'control, let-gos after a load that forgets what it left out: caught' : 'BAD the control, let-gos after a load that forgets what it left out, was not caught', '');
+  // Folding on, with no let-go before it, marks records while the unreadable one is still in the list.
+  const path = copyOf(folded, 'folding-on');
+  const cm = await open(path);
+  for (let i = 0; i < 12; i++) cm.presentRows([cm.addMessage(i % 2 ? 'Claude' : 'User', [text(`LATER${i} ${'word '.repeat(60)}`)])]);
+  await drain(cm);
+  const found = faults(cm, []);
+  const there = list(cm, 'chunks').some(one => one.id === 'c-lost');
+  cm.close();
+  const wrong = astray(path, true);
+  if (records(path).length <= rowsOf.size) note('BAD premise: folding on adds chunk records', '');
+  note(found.length || wrong ? 'BAD folding on past an unreadable record leaves faults' : `ok, folding on past an unreadable record, which is ${there ? 'still there' : 'gone'} after it`, `${wrong} ${found.slice(0, 3)}`);
+}
+
+/**
  * Every write of one let-go, by the three ways into it: a retraction, a start after the rows left unheard, and a start
  * after a row was presented again elsewhere. The process dies before each write and after the last. Then this build
  * and the one a host would go back to (--back=) each do the next start, killed before each of its own writes too, and
@@ -371,7 +505,6 @@ async function steps() {
   const cutsOnly = process.argv.includes('--cuts');
   // The control starts with the repairs off (report, audit-only), so what a kill left stays, and the test must say so.
   const control = process.argv.includes('--control');
-  const copyOf = (from, name) => { const copy = join(base, name); rmSync(copy, { recursive: true, force: true }); cpSync(from, copy, { recursive: true }); return copy; };
   const plainly = async (path, work) => { const cm = await ContextManager.open({ path, namespace: 'agent', strategy: new PassthroughStrategy() }); try { work(cm); } finally { cm.close(); } };
 
   // Rows fold until a merge waits in the queue, which is where the store is left.
@@ -399,7 +532,12 @@ async function steps() {
   if (!up(under) || under.sourceIds.length < 2 || !far) throw new Error('premise: two merged summaries of several rows, apart');
   // One record keeps a row, one keeps none, and the waiting merge loses a source.
   const rows = [ids[4], ...far.sourceIds, row(queued[0])];
+  // Two more let-gos for throwing(): one row of the last summary, and all rows of one in between.
+  const rest = low.filter(one => !one.sourceIds.some(id => rows.includes(id)));
+  const more = [[rest.at(-1).sourceIds[0]], rest[rest.length >> 1].sourceIds];
   note(`steps: ${ids.length} rows folded into ${summaries.length} summaries, a merge of ${queued.length} waits`, '');
+
+  if (process.argv.includes('--throws')) return throwing(builds, folded, rows, more);
 
   const left = copyOf(folded, 'rows-left');
   await plainly(left, plain => plain.retractRows(rows));
@@ -551,11 +689,11 @@ async function steps() {
     note(heard.some(name => name.startsWith('BAD')) ? 'control, a cut into synced bytes: caught' : 'BAD the control, a cut into synced bytes, was not caught', label);
   }
 
-  if (!cutsOnly && !control) await besideAnother(builds, folded, ids[4], copyOf);
+  if (!cutsOnly && !control) { await besideAnother(builds, folded, ids[4]); await throwing(builds, folded, rows, more); }
 }
 
 /** Two writers: the first one's merges after the second moved the list, killed before each write, by both builds. */
-async function besideAnother(builds, folded, row, copyOf) {
+async function besideAnother(builds, folded, row) {
   const mode = 'presented, retractRows';
   const other = ['two writers', 'two writers, go back'];
   const run = (at, i) => { const path = copyOf(folded, other[i]); return { path, ...child(path, { build: builds[i][1], mode, rows: [row], at, during: 'two writers' }) }; };

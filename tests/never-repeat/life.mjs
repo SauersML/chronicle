@@ -74,11 +74,19 @@ const listBytes = items => {
   bytes.write(']', at, 'latin1');
   return bytes;
 };
-export const digest = bytes => (bytes == null || bytes.length <= 2 ? null : createHash('sha256').update(bytes).digest('hex').slice(0, 24));
+const hashed = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 24);
+// With `fractions` a digest has a second half, of the value with every fraction rounded to 12 digits: chronicle up to 0.8.1
+// changes the last digit of some when it builds a value. That is counted apart. Everything else that differs is an error.
+let halves = false;
+export const readFractions = () => { halves = true; };
+const rounded = bytes => Buffer.from(bytes).toString('latin1').replace(/-?\d+\.\d+/g, one => Number(one).toPrecision(12));
+export const digest = bytes => (bytes == null || bytes.length <= 2 ? null : halves ? `${hashed(bytes)}:${hashed(rounded(bytes))}` : hashed(bytes));
+export const onlyDigits = (one, other) => one !== other && Boolean(one?.includes(':')) && one.split(':')[1] === other?.split(':')[1];
 
 export class Life {
   constructor(config) {
     this.config = config;
+    halves = Boolean(config.fractions);
     this.r = random(config.seed);
     this.branches = { main: {} };
     this.on = 'main';
@@ -128,11 +136,13 @@ export class Life {
     const bytes = size ?? Math.ceil(messageScale * (roll < 0.7 ? 200 + r.int(800) : roll < 0.95 ? 1000 + r.int(3000) : 4000 + r.int(12_000)));
     const n = this.number++;
     const key = this.config.crowd ? `"key":"${this.key(n)}",` : '';
-    return `{"id":"m${n}","at":${1_700_000_000_000 + n * 1000},"from":"${from}",${key}"text":"${text(r, bytes)}"}`;
+    return `{"id":"m${n}","at":${1_700_000_000_000 + n * 1000},"from":"${from}",${key}${this.fraction()}"text":"${text(r, bytes)}"}`;
   }
   key(n) { return `k${n}/`.padEnd(170, 'keys-of-messages/'); }
   summary() { const n = this.number++; return `{"id":"s${n}","tier":1,"merged":null,"text":"${text(this.r, this.config.summaryBytes)}"}`; }
-  entry(bytes) { const n = this.number++; return `{"id":"e${n}","turn":${10_000 + this.turnsLived},"note":"${text(this.r, bytes)}"}`; }
+  /** Any number with 17 digits, between 0.0001 and a billion. */
+  fraction() { return this.config.fractions ? `"weight":${(this.r.next() + this.r.next() / 2 ** 32 + 2 ** -40) * 10 ** (this.r.int(12) - 3)},` : ''; }
+  entry(bytes) { const n = this.number++; return `{"id":"e${n}","turn":${10_000 + this.turnsLived},${this.fraction()}"note":"${text(this.r, bytes)}"}`; }
 
   /** A small change to a table that is then set whole. */
   table(state) {
@@ -155,9 +165,9 @@ export class Life {
     const head = `{"request":"${text(r, 200)}","turn":${this.turnsLived},"system":"`;
     const system = this.system;
     const window = this.window.slice();
-    const fresh = head.length + (this.sent ? 0 : system.length) + (this.unsent ?? 0);
+    // The messages in it are in the store already, so only the head is new.
+    const fresh = head.length + (this.sent ? 0 : system.length);
     this.sent = true;
-    this.unsent = 0;
     return { kind: 'body', chunked: config.body === 'chunked', make: () => Buffer.from(`${head}${system}","messages":[${window.join(',')}]}`, 'latin1'), fresh };
   }
   seen(item) {
@@ -165,7 +175,6 @@ export class Life {
     const part = `{"role":"user","content":[{"type":"text","text":${item.slice(item.indexOf('"text":') + 7)}]}`;
     (this.window ??= []).push(part);
     this.windowBytes = (this.windowBytes ?? 0) + part.length;
-    this.unsent = (this.unsent ?? 0) + part.length;
   }
 
   *turn(t) {
@@ -195,6 +204,15 @@ export class Life {
     this.turnsLived++;
   }
 
+  /** A host that syncs once a second syncs within a turn too: after its first writes, and at its end. */
+  *syncing(steps) {
+    let left = this.config.syncsPerTurn - 1;
+    for (const op of steps) {
+      yield op;
+      if (left > 0 && ['append', 'edit', 'set', 'body'].includes(op.kind)) { left--; yield { kind: 'sync', fresh: 0 }; }
+    }
+  }
+
   /** The older half of the window goes, a summary stands for it, and ten old summaries are marked as merged into it. */
   *fold() {
     const made = this.summary();
@@ -206,7 +224,6 @@ export class Life {
     for (const at of open) yield this.edit('summaries', at, items[at].replace('"merged":null', `"merged":"${name}"`), name.length + 2);
     this.window.splice(0, this.window.length >> 1, `{"role":"user","content":[{"type":"text","text":"${text(this.r, this.config.summaryBytes)}"}]}`);
     this.windowBytes = this.window.reduce((sum, part) => sum + part.length, 0);
-    this.unsent += this.window[0].length;
   }
 
   /** A whole rewrite: twenty summaries get another tier, and the list is set again. After a leap it also brings what was skipped. */
@@ -226,7 +243,7 @@ export class Life {
 
   *live() {
     const { config } = this;
-    for (const [id, slot] of Object.entries(SLOTS)) yield { kind: 'register', slot: { id, ...slot }, fresh: 0 };
+    for (const [id, slot] of Object.entries(SLOTS)) yield { kind: 'register', slot: { id, ...slot, ...(config.strategies?.[id] && { strategy: config.strategies[id] }) }, fresh: 0 };
     // With a crowd the store starts with that many short messages, each with a long key of its own that is indexed. That
     // makes the files a store saves beside its log large, as they are in a real one: some builds only then save them less often.
     if (config.crowd) {
@@ -248,7 +265,7 @@ export class Life {
       for (let t = 0; t < config.turns; t++) {
         if (t === first && !config.everyDay) { yield this.fork(`side-${day}`); this.sides.push(`side-${day}`); }
         if (t === first + 1 && day === 0) { yield this.fork('idle'); if (config.everyDay) { yield this.fork('side-0'); this.sides.push('side-0'); } }
-        yield* this.turn(t);
+        yield* config.syncsPerTurn ? this.syncing(this.turn(t)) : this.turn(t);
       }
       yield this.rewrite(0);
       yield { kind: 'sync', fresh: 0 };

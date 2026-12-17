@@ -2,14 +2,15 @@
 //   node yard.mjs age   --build <package> --name <text> --age day|month|year|tenyears [--shape full|count] [--body whole|chunked|none]
 //                       --dir <folder> [--looks 1000] [--look-seconds 600] [--set '{"turns":100}'] [--old name=<package>]...
 //                       [--from <package> [--convert '<command>']]
+//   node yard.mjs damage --build <package> --name <text> --age month --dir <folder> [--hurts 60] [--looks 100] [--set '{...}']
 //   node yard.mjs kills --build <package> --name <text> --dir <folder> [--kills 1000] [--rounds write,open,steps,power,convert]
-//                       [--wide] [--beside <package>] [--body whole|chunked] [--broken late|nosync] [--from <package> [--convert '<command>']]
+//                       [--wide] [--beside <package>] [--body whole|chunked] [--broken late|nosync|nologsync] [--from <package> [--convert '<command>']]
 // `--wide` makes the files beside the log larger than 1 MiB. `--beside` opens a copy of each killed store too, and it is BAD if
 // only --build refuses it. With one round alone, all of --kills go to it.
 // `--from` lives the life with an older package and then converts: `--convert` gets the store's path as its last word. Without
 // it, the first open, sync and close by --build is the conversion. `--broken` is the control: such a run must find losses.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, writeSync, closeSync, copyFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, writeSync, closeSync, copyFileSync, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -21,8 +22,8 @@ import { settings } from './life.mjs';
 
 const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
-  kills: { type: 'string', default: '1000' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, lives: { type: 'string' }, times: { type: 'string', default: '8' }, keep: { type: 'string' }, reader: { type: 'string', default: 'close' }, red: { type: 'string', default: '0' }, reads: { type: 'string', default: '20000' }, wide: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
-if (!o.dir || !o.build || !['age', 'kills', 'readings'].includes(what)) throw new Error('say age or kills, --build and --dir');
+  kills: { type: 'string', default: '1000' }, hurts: { type: 'string', default: '60' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, lives: { type: 'string' }, times: { type: 'string', default: '8' }, keep: { type: 'string' }, reader: { type: 'string', default: 'close' }, wide: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
+if (!o.dir || !o.build || !['age', 'kills', 'damage'].includes(what)) throw new Error('say age, kills or damage, --build and --dir');
 const BUILD = realpathSync(o.build);
 const FROM = o.from ? realpathSync(o.from) : null;
 const BESIDE = o.beside ? realpathSync(o.beside) : null;
@@ -83,6 +84,8 @@ async function age() {
     say(`day ${day.age + 1}: W ${(day.given / day.fresh).toFixed(1)}  (written ${mb(day.given)}, at the disk ${mb(day.disk)}, new ${mb(day.fresh)}, ${day.seconds} s; store ${mb(day.size.sum)} in ${day.size.files} files; state.bin ${mb(day.state['state.bin']?.[1] ?? 0)}, indexes ${mb(day.state['state-indexes.bin']?.[1] ?? 0)})`);
   const last = wrote.days.at(-1);
   for (const [name, one] of Object.entries(last.kinds).sort((a, b) => b[1].given - a[1].given)) say(`  ${row(name, one)}`);
+  for (const [name, one] of Object.entries(last.files).filter(([, one]) => one.n).sort((a, b) => b[1].given - a[1].given)) say(`  file ${name.padEnd(20)} ${String(one.n).padStart(6)} times  written ${mb(one.given).padStart(9)}  W ${(one.given / last.fresh).toFixed(2)} of the whole${one.inPlace ? `, ${one.inPlace} times in place, not counted here` : ''}`);
+  if (last.device) say(`last day at the device, with the file system's journal: ${mb(last.device)}, W ${(last.device / last.fresh).toFixed(1)}; ${last.syncs} syncs, ${((last.device - last.given) / Math.max(1, last.syncs) / 1000).toFixed(1)} kB each beyond what was written`);
   say(`leaps: written ${mb(wrote.leaps.given)}, new ${mb(wrote.leaps.fresh)}. close: written ${mb(wrote.closing.given)}. operations ${wrote.ops}. store ${mb(wrote.size.sum)} in ${wrote.size.files} files`);
   if (FROM) {
     const before = join(DIR, 'before');
@@ -103,23 +106,77 @@ async function age() {
     const one = await step('open', { module: BUILD, store, moments });
     if (one.failed) { say(`O ${label} FAILED: ${one.failed}`); process.exitCode = 1; continue; }
     if (one.wrong.length) process.exitCode = 1;
+    if (one.digits.length) say(`only the last digit of a fraction changed: ${one.digits.join(', ')}`);
     say(`O ${label}: ${one.total} ms (open ${one.opened}, newest 200 ${one.tail}, ${Object.entries(one.states).map(([state, took]) => `${state} ${took}`).join(', ')}); memory: node ${one.memory.node}, after open ${one.memory.open}, all read ${one.memory.all} MB${one.wrong.length ? `; WRONG: ${one.wrong.join(', ')}` : '; all as written'}`);
   }
   const looked = await step('look', { module: BUILD, store, moments, seconds: Number(o['look-seconds']), count: Number(o.looks) });
   if (looked.failed || looked.wrong || looked.badBodies) process.exitCode = 1;
-  say(looked.failed ? `T FAILED: ${looked.failed}` : `T: ${looked.looks} of ${looked.of} moments on ${looked.branches} branches, ${looked.wrong} states WRONG${looked.wrong ? ` (${looked.first.join('; ')})` : ''}; bodies ${looked.bodies}, ${looked.badBodies} bad; one moment takes ${looked.median} ms (median), ${looked.slowest} ms (slowest); mean by state ${JSON.stringify(looked.mean)}; memory ${looked.memory.looks} MB`);
+  say(looked.failed ? `T FAILED: ${looked.failed}` : `T: ${looked.looks} of ${looked.of} moments on ${looked.branches} branches, ${looked.wrong} states WRONG${looked.digits ? `, ${looked.digits} with only the last digit of a fraction changed` : ''}${looked.wrong ? ` (${looked.first.join('; ')})` : ''}; bodies ${looked.bodies}, ${looked.badBodies} bad; one moment takes ${looked.median} ms (median), ${looked.slowest} ms (slowest); mean by state ${JSON.stringify(looked.mean)}; memory ${looked.memory.looks} MB`);
   for (const old of o.old) {
     const [name, path] = old.split('=');
     const away = join(DIR, `old-${name}`);
     copy(store, away);
     const one = await step('look', { module: realpathSync(path), store: away, moments, seconds: 60, count: 40 });
-    say(`R ${name}: ${one.failed ? `refuses: ${one.failed}` : one.wrong || one.badBodies ? `READS WRONGLY: ${one.wrong} states, ${one.badBodies} of ${one.bodies} bodies (${[...one.first, ...one.firstBody].slice(0, 2).join('; ')})` : `reads all ${one.looks} moments and ${one.bodies} bodies right`}`);
+    say(`R ${name}: ${one.failed ? `refuses to open: ${one.failed}` : one.wrong || one.badBodies ? `${one.silent ? `READS WRONGLY, ${one.silent} times without an error` : 'opens it, and refuses with an error'}: ${one.wrong} states, ${one.badBodies} of ${one.bodies} bodies (${[...one.first, ...one.firstBody].slice(0, 2).join('; ')})` : `reads all ${one.looks} moments and ${one.bodies} bodies right`}`);
     wipe(away);
   }
   const touched = join(DIR, 'touched');
   copy(store, touched);
   const one = await step('touch', { module: BUILD, store: touched });
   say(one.failed ? `M FAILED: ${one.failed}` : `M: a write to the largest list: append ${one.append} ms, edit ${one.edit} ms, sync ${one.sync} ms, ${mb(one.given)} written; memory after open ${one.memory.open} MB, at the writes ${one.memory.writes} MB`);
+}
+
+// ---- damage ----
+/** One byte is broken somewhere in the log, once and again. How much of the memory is gone with it? */
+async function damage() {
+  const config = settings(o.age, o.shape, { body: 'none', ...JSON.parse(o.set) });
+  const store = join(DIR, 'store'), moments = join(DIR, 'moments.json'), hurts = Number(o.hurts), looks = o.looks === '1000' ? 100 : Number(o.looks);
+  const wrote = await step('write', { module: BUILD, store, config, moments: 1000, out: moments });
+  if (wrote.failed) { say(`writing FAILED: ${wrote.failed}`); process.exitCode = 1; return; }
+  const log = join(store, 'records.log'), size = statSync(log).size, starts = [];
+  const file = openSync(log, 'r'), head = Buffer.alloc(300);
+  // Where each record begins and where its content lies.
+  for (let at = 0; at < size;) {
+    const got = readSync(file, head, 0, 300, at);
+    if (head.toString('latin1', 0, 4) !== 'REC\0') throw new Error(`no record at ${at}`);
+    const lengthAt = 40 + head.readUInt16LE(38) + 1, content = at + lengthAt + 4, length = head.readUInt32LE(lengthAt);
+    if (got < lengthAt + 4) throw new Error('a record head longer than thought');
+    starts.push([at, content, length]);
+    let end = content + length;
+    for (let n = 0; n < 2; n++) { readSync(file, head, 0, 2, end); end += 2 + 8 * head.readUInt16LE(0); }
+    at = end + 4;
+  }
+  closeSync(file);
+  say(`=== ${o.name}, damage, ${o.age}: ${starts.length} records, log ${mb(size)}, ${hurts} times one broken byte, each time every value of today and ${looks} earlier moments`);
+  const sum = { refuses: 0, nothing: 0, today: 0, now: [0, 0], then: [0, 0], shares: [], states: {}, wrong: 0 };
+  let next = 0;
+  await Promise.all(Array.from({ length: Number(o.workers) }, async (_, worker) => {
+    while (next < hurts) {
+      const n = next++, mine = join(DIR, `hurt-${worker}`);
+      copy(store, mine);
+      // Bytes break where bytes are, so a large record is hit more often than a small one. Every fourth time it is a record's
+      // head: its type, branch, number and links. A checksum of the content alone doesn't notice that.
+      const inHead = n % 4 === 3, spot = inHead ? starts[Math.floor(rand('spot', n) * starts.length)][0] : Math.floor(rand('spot', n) * size);
+      let low = 0, high = starts.length - 1;
+      while (low < high) { const middle = (low + high + 1) >> 1; if (starts[middle][0] <= spot) low = middle; else high = middle - 1; }
+      const [begin, content, length] = starts[low], at = inHead ? begin + Math.floor(rand('head', n) * (content - begin)) : Math.min(Math.max(spot, content), content + Math.max(0, length - 1));
+      const hurt = openSync(join(mine, 'records.log'), 'r+'), one = Buffer.alloc(1);
+      readSync(hurt, one, 0, 1, at); one[0] ^= 0x20; writeSync(hurt, one, 0, 1, at); closeSync(hurt);
+      const seen = await step('damage', { module: BUILD, store: mine, moments, count: looks });
+      wipe(mine);
+      if (seen.failed) { say(`hurt ${n} FAILED: ${seen.failed}`); process.exitCode = 1; continue; }
+      if (seen.refuses) { if (!sum.refuses++) say(`it refuses to open: ${seen.refuses}`.slice(0, 300)); continue; }
+      const lost = part => Object.values(part.lost).reduce((all, many) => all + many, 0), [now, then] = [lost(seen.now), lost(seen.then)];
+      if (!now && !then) sum.nothing++;
+      if (now) sum.today++;
+      sum.now[0] += now; sum.now[1] += seen.now.of; sum.then[0] += then; sum.then[1] += seen.then.of; sum.shares.push(then / seen.then.of);
+      for (const [state, many] of [...Object.entries(seen.now.lost), ...Object.entries(seen.then.lost)]) sum.states[state] = (sum.states[state] ?? 0) + many;
+      if (seen.wrong.length) { sum.wrong++; process.exitCode = 1; say(`READS WRONGLY after a broken byte at ${at}${inHead ? `, byte ${at - begin} of a record's head` : ''}: ${seen.wrong.slice(0, 3).join('; ')}`); }
+    }
+  }));
+  const opened = sum.shares.length, percent = ([some, all]) => `${(100 * some / Math.max(1, all)).toFixed(2)} %`;
+  sum.shares.sort((a, b) => a - b);
+  say(`damage: ${sum.refuses} of ${hurts} times the store doesn't open at all${opened ? `. Of the ${opened} times it opens: ${sum.nothing} times nothing is missing, ${sum.today} times a value of today is. Values of today that can't be read: ${percent(sum.now)}. Earlier values: ${percent(sum.then)} on average, ${(100 * sum.shares.at(-1)).toFixed(1)} % at worst. By state: ${JSON.stringify(sum.states)}. Wrong reads: ${sum.wrong}` : ''}`);
 }
 
 // ---- kills ----
@@ -175,11 +232,28 @@ function compare(round, mine, other, detail) {
   return true;
 }
 const linesOf = acks => (existsSync(acks) ? readFileSync(acks, 'utf8').split('\n').filter(Boolean) : []);
+/** Files that only describe the log. They are never synced, so anything may have happened to them, and it may cost time but no data. */
+const INDEX = ['records.rows', 'records.idx'];
+function spoilIndex(store, key) {
+  if (rand('index', key) > 0.4) return null;
+  const file = INDEX[Math.floor(rand('which', key) * 2)], path = join(store, file), size = statSync(path, { throwIfNoEntry: false })?.size;
+  if (!size) return null;
+  const how = ['gone', 'cut', 'zeros', 'one byte', 'longer'][Math.floor(rand('index how', key) * 5)], at = Math.floor(rand('index at', key) * size);
+  if (how === 'gone') unlinkSync(path); else if (how === 'cut') truncateSync(path, at); else if (how === 'longer') appendFileSync(path, createHash('sha256').update(key).digest()); else {
+    const open = openSync(path, 'r+'), bytes = Buffer.alloc(how === 'zeros' ? Math.min(4096, size - at) : 1);
+    if (how === 'one byte') { readSync(open, bytes, 0, 1, at); bytes[0] ^= 0x10; }
+    writeSync(open, bytes, 0, bytes.length, at);
+    closeSync(open);
+  }
+  return `${file} ${how}`;
+}
 /** Cut or spoil what files gained since the last sync, when nothing else changed since. Says what it did. */
 function spoilTail(store, said, key) {
   if (!said.files) return null;
-  const now = Object.fromEntries(readdirSync(store).map(name => [name, statSync(join(store, name))]).filter(([, one]) => one.isFile()).map(([name, one]) => [name, [one.ino, one.size]]));
-  const grown = Object.entries(now).filter(([name, [ino, size]]) => said.files[name]?.[0] === ino && size > said.files[name][1]);
+  const now = Object.fromEntries(readdirSync(store).filter(name => !INDEX.includes(name)).map(name => [name, statSync(join(store, name))]).filter(([, one]) => one.isFile()).map(([name, one]) => [name, [one.ino, one.size]]));
+  let grown = Object.entries(now).filter(([name, [ino, size]]) => said.files[name]?.[0] === ino && size > said.files[name][1]);
+  // A line goes into the journal once the log is synced, so with a new line the log's end is safe and only that line can be torn.
+  if (grown.some(([name]) => name === 'state.journal')) grown = grown.filter(([name]) => name === 'state.journal');
   const other = Object.entries(now).some(([name, [ino, size]]) => said.files[name] && (said.files[name][0] !== ino || size < said.files[name][1])) || Object.keys(now).some(name => !said.files[name]);
   if (other || !grown.length) return null;
   // The end is missing, never got its bytes, or got wrong ones. A hole is another case: wrong bytes with whole records after
@@ -198,36 +272,6 @@ function spoilTail(store, said, key) {
     closeSync(file);
   }
   return how;
-}
-
-/** One healthy store that nobody kills, read again and again under the same load. How often would the old way have called it red, and how often does the new one? */
-async function readings() {
-  const first = { store: join(DIR, 'first'), acks: join(DIR, 'first-acks'), config: tiny(1) };
-  const whole = await killed('write', { module: BUILD, ...first }, null);
-  if (whole.code !== 0) throw new Error(`the life failed: ${whole.err.slice(0, 500)}`);
-  const most = Number(o.reads), enough = Number(o.red), said = {};
-  const started = performance.now();
-  let many = 0, red = 0, empty = 0;
-  await Promise.all(Array.from({ length: Number(o.workers) }, async (_, worker) => {
-    while (many < most && !(enough && empty >= enough) && performance.now() - started < 3_600_000) {
-      const [one, two] = ['a', 'b'].map(side => join(DIR, `healthy-${worker}-${side}`));
-      copy(first.store, one); copy(first.store, two);
-      for (const got of await Promise.all([one, two].map(store => step('check', { module: BUILD, store, acks: first.acks, config: first.config })))) {
-        if (++many % 2000 === 0) say(`${many} readings, ${red} red`);
-        const why = got.bad ?? got.failed;
-        if (why === undefined) continue;
-        red++;
-        if (why === '0: ') empty++;
-        said[why] = (said[why] ?? 0) + 1;
-        if (o.keep) { mkdirSync(o.keep, { recursive: true }); writeFileSync(join(o.keep, `reading-${o.name}-${o.reader}-${red}.json`), JSON.stringify(got.raw)); }
-      }
-      wipe(one); wipe(two);
-    }
-  }));
-  await new Promise(resolve => setTimeout(resolve, 2000));
-  say(`${o.name}, one healthy store that nobody killed, answers taken at \`${o.reader}\`: ${many} readings, ${red} red ${JSON.stringify(said)}. ${Math.round((performance.now() - started) / 1000)} s`);
-  say(`of ${answers.all} answers ${answers.late} were not there when the process ended. ${answers.came.slice(0, 12).join(' | ')}`);
-  if (o.reader === 'exit' ? empty < enough || red > empty : red) process.exitCode = 1;
 }
 
 async function kills() {
@@ -259,7 +303,7 @@ async function kills() {
         (where[round] ??= {})[said.kind] = (where[round][said.kind] ?? 0) + 1;
         count(round, 'kills');
         lag(round, linesOf(acks), store);
-        if (!o.broken && rand('spoil', key) < 0.35) { spoiled = spoilTail(store, said, key); if (spoiled) count(round, `then the end of the log ${spoiled}`); }
+        if (!o.broken && rand('spoil', key) < 0.35) { spoiled = spoilTail(store, said, key); if (spoiled) count(round, `then the end of the log ${spoiled}`); const index = spoilIndex(store, key); if (index) count(round, `then ${index}`); }
       }
       if (round === 'open' && existsSync(store)) for (let again = 0; again < 3; again++) {
         const opening = await killed('open-close', { module: BUILD, store }, rand('open', key, again) * openTime * 1.2);
@@ -351,7 +395,7 @@ async function power(images, plain) {
   for (let n = 0; n < lives; n++) {
     const config = tiny(900 + n, { turns: 10, days: 60, ...(o.body === 'chunked' && { bodyBytes: 80_000 }) });
     const store = join(DIR, `power-${n}`), acks = join(DIR, `power-acks-${n}`), record = join(DIR, `power-record-${n}`);
-    const preload = o.broken === 'nosync' ? ['-E', `LD_PRELOAD=${process.env.NOSYNC}`] : [];
+    const preload = o.broken?.endsWith('sync') ? ['-E', `LD_PRELOAD=${process.env.NOSYNC}`, ...(o.broken === 'nologsync' ? ['-E', 'NOSYNC_FILE=records.log'] : [])] : [];
     const one = await killed('write', { ...plain, store, acks, config }, null, ['strace', '-f', '-y', '-xx', '-s', '8388608', '-o', record, '-e', `trace=${CALLS}`, ...preload]);
     if (one.code !== 0) { say(`power: the recorded life FAILED: ${one.err.slice(0, 400)}`); process.exitCode = 1; return; }
     const calls = parse(readFileSync(record, 'latin1'));
@@ -423,5 +467,5 @@ async function conversions(many) {
 }
 const LIFE_GUESS = 1500;
 
-await { age, kills, readings }[what]();
+await { age, kills, damage }[what]();
 wipe(join(DIR, 'store'));
