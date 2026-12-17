@@ -1,0 +1,154 @@
+diff --git a/changelog.d/end-states.added.md b/changelog.d/end-states.added.md
+index d80e727..94384f8 100644
+--- a/changelog.d/end-states.added.md
++++ b/changelog.d/end-states.added.md
+@@ -3,5 +3,6 @@
+   job. Their heads
+   move from `state.bin`, which every `sync()` and registration writes whole,
+   into the log. Values, history and branches stay as they were, and a write
+-  takes a state up again. A store that never calls it is unchanged; after the
++  takes a state up again. `listStates()` leaves ended states out, and
++  `listStates(true)` gives them too. A store that never calls it is unchanged; after the
+   first call, earlier releases refuse to open the store.
+diff --git a/src/napi.rs b/src/napi.rs
+index f25a7c2..218b3cb 100644
+--- a/src/napi.rs
++++ b/src/napi.rs
+@@ -1831,8 +1831,9 @@ impl JsStore {
+     /// (`<namespace>/<other>/<name>`) stay. The ended ones leave `state.bin`, which
+     /// every sync writes whole, and keep their values and history: reads,
+     /// earlier moments and branches answer as before. A later write goes on
+-    /// from where the state was. `listStates` no longer lists an ended state,
+-    /// and its field indexes are dropped until they are registered again.
++    /// from where the state was. `listStates` lists an ended state only when
++    /// asked (`listStates(true)`), and its field indexes are dropped until they
++    /// are registered again.
+     /// Releases without this method refuse to open the store afterwards.
+     #[napi]
+     pub fn end_states(&self, namespace: String) -> Result<i64> {
+@@ -2000,42 +2001,42 @@ impl JsStore {
+         Ok(result)
+     }
+ 
+-    /// List all registered states with their info.
++    /// List all registered states with their info, in no set order. With
++    /// `ended`, the branch's states that have ended (see `endStates`) and hold
++    /// a value come first, ordered by id.
+     #[napi]
+-    pub fn list_states(&self) -> Result<Vec<JsStateInfo>> {
++    pub fn list_states(&self, ended: Option<bool>) -> Result<Vec<JsStateInfo>> {
+         let (store, branch_id) = self.target()?;
+-        Ok(store
+-            .state
+-            .state_ids()
+-            .into_iter()
+-            .map(|id| {
+-                let strategy = store
+-                    .state
+-                    .get_strategy(&id)
+-                    .map(|s| match s {
+-                        StateStrategy::Snapshot => "snapshot".to_string(),
+-                        StateStrategy::Patch => "patch".to_string(),
+-                        StateStrategy::PatchFromLog => "patch_from_log".to_string(),
+-                        StateStrategy::AppendLog { .. } => "append_log".to_string(),
+-                        StateStrategy::Delta { .. } => "delta".to_string(),
+-                        StateStrategy::Tree { .. } => "tree".to_string(),
+-                        StateStrategy::Struct { .. } => "struct".to_string(),
+-                        StateStrategy::List => "list".to_string(),
+-                    })
+-                    .unwrap_or_else(|| "unknown".to_string());
+-
+-                let (item_count, ops_since_snapshot) = store
+-                    .state
+-                    .get_head(branch_id, &id)
+-                    .map(|h| (Some(h.item_count as i64), h.ops_since_delta_snapshot as i64))
+-                    .unwrap_or((None, 0));
+-
+-                JsStateInfo {
+-                    id,
+-                    strategy,
+-                    item_count,
+-                    ops_since_snapshot,
++        let ended = match ended {
++            Some(true) => store.state.ended_after(branch_id, Sequence(0)).map_err(to_napi_error)?,
++            _ => Vec::new(),
++        };
++        // A state that ended on this branch only is still registered.
++        let ended_ids: std::collections::HashSet<String> = ended.iter().map(|state| state.id.clone()).collect();
++        let registered = store.state.state_ids().into_iter().filter(|id| !ended_ids.contains(id));
++        let registered = registered.map(|id| {
++            let (strategy, head) = (store.state.get_strategy(&id), store.state.get_head(branch_id, &id));
++            (id, strategy, head)
++        });
++        let ended = ended.into_iter().map(|state| (state.id, state.strategy, state.head));
++        Ok(ended
++            .chain(registered)
++            .map(|(id, strategy, head)| JsStateInfo {
++                id,
++                strategy: match strategy {
++                    Some(StateStrategy::Snapshot) => "snapshot",
++                    Some(StateStrategy::Patch) => "patch",
++                    Some(StateStrategy::PatchFromLog) => "patch_from_log",
++                    Some(StateStrategy::AppendLog { .. }) => "append_log",
++                    Some(StateStrategy::Delta { .. }) => "delta",
++                    Some(StateStrategy::Tree { .. }) => "tree",
++                    Some(StateStrategy::Struct { .. }) => "struct",
++                    Some(StateStrategy::List) => "list",
++                    None => "unknown",
+                 }
++                .to_string(),
++                item_count: head.as_ref().map(|head| head.item_count as i64),
++                ops_since_snapshot: head.map_or(0, |head| head.ops_since_delta_snapshot as i64),
+             })
+             .collect())
+     }
+diff --git a/tests/ended-list.test.mjs b/tests/ended-list.test.mjs
+new file mode 100644
+index 0000000..5063326
+--- /dev/null
++++ b/tests/ended-list.test.mjs
+@@ -0,0 +1,44 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtempSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { JsStore } from '../index.js';
++
++test('listStates leaves out what has ended, and gives it when asked, each state once', (t) => {
++  const path = join(mkdtempSync(join(tmpdir(), 'chronicle-ended-list-')), 'store');
++  let store = JsStore.openOrCreate({ path });
++  t.after(() => store.close());
++  const job = (ended) => store.listStates(ended)
++    .filter((state) => state.id.startsWith('job/'))
++    .map((state) => [state.id, state.strategy, state.itemCount])
++    .sort();
++  for (const n of [1, 2]) {
++    store.registerState({ id: `job/${n}/log`, strategy: 'append_log' });
++    store.appendToStateJson(`job/${n}/log`, { n: 1 });
++    store.appendToStateJson(`job/${n}/log`, { n: 2 });
++    store.registerState({ id: `job/${n}/note`, strategy: 'snapshot' });
++    store.setStateJson(`job/${n}/note`, { n });
++  }
++  const all = job();
++  assert.equal(all.length, 4);
++  assert.deepEqual(job(true), all, 'nothing has ended');
++
++  assert.equal(store.endStates('job/1'), 2);
++  const second = all.filter(([id]) => id.startsWith('job/2/'));
++  assert.deepEqual(job(), second);
++  assert.deepEqual(job(false), second);
++  assert.deepEqual(job(true), all);
++  store.close();
++  store = JsStore.open({ path });
++  assert.deepEqual(job(), second);
++  assert.deepEqual(job(true), all);
++
++  // On another branch the states of job 2 go on, so their ids stay registered.
++  store.createBranch('side');
++  store.endStates('job/2');
++  assert.deepEqual(job(true), all);
++  store.appendToStateJson('job/1/log', { n: 3 });
++  const longer = all.map(([id, strategy, items]) => [id, strategy, id === 'job/1/log' ? 3 : items]);
++  assert.deepEqual(job(true), longer, 'one that a write took up again');
++});

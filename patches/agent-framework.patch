@@ -1,72 +1,199 @@
 diff --git a/changelog.d/end-agent-tables.changed.md b/changelog.d/end-agent-tables.changed.md
 new file mode 100644
-index 00000000..3b732a01
+index 00000000..055b82cb
 --- /dev/null
 +++ b/changelog.d/end-agent-tables.changed.md
-@@ -0,0 +1,5 @@
+@@ -0,0 +1,9 @@
 +- With a chronicle that has `endStates`, the tables of an agent that has ended
-+  and had a namespace of its own leave the store's checkpoint, which kept the
-+  11 to 15 tables of every subagent for good and is written whole at every
-+  save. They read as before, and a resumed agent goes on from them. A chronicle
-+  without `endStates` can't open the store afterwards.
++  and had a namespace of its own leave the store's checkpoint. It kept the 11
++  to 15 tables of every subagent for good and is written whole at every save.
++  The first start ends those of all earlier subagents too. They read as
++  before, the store search finds them, and a resumed agent goes on from them.
++  - **Going back:** updating chronicle alone turns this on, at the next start
++    or the first subagent that finishes. A chronicle without `endStates` then
++    refuses to open the store. The converter of the newer chronicle writes a
++    copy that it opens again.
+diff --git a/src/api/server.ts b/src/api/server.ts
+index b4182b4f..9e118e1f 100644
+--- a/src/api/server.ts
++++ b/src/api/server.ts
+@@ -12,6 +12,7 @@ import { timingSafeEqual } from 'node:crypto';
+ import type { ContentBlock } from '@animalabs/membrane';
+ import type { AgentFramework } from '../framework.js';
+ import { ResumeBlockedError } from '../framework.js';
++import { allTables } from '../ended-tables.js';
+ import { isReleaseModel } from '../provider-waits.js';
+ import type { TraceEvent, ProcessEvent } from '../types/index.js';
+ import type {
+@@ -755,7 +756,7 @@ export class ApiServer {
+ 
+   private async cmdStoreStates(params?: StoreStatesParams): Promise<{ states: StateInfo[] }> {
+     const store = this.framework.getStore();
+-    let stateInfos = store.listStates();
++    let stateInfos = allTables(store);
+ 
+     // Filter by namespace
+     if (params?.namespace) {
+@@ -777,7 +778,7 @@ export class ApiServer {
+ 
+   private async cmdStoreSearch(params?: StoreSearchParams): Promise<{ results: Array<{ stateId: string; preview: string }>; total: number; hasMore: boolean }> {
+     const store = this.framework.getStore();
+-    let stateInfos = store.listStates();
++    let stateInfos = allTables(store);
+ 
+     // Filter by namespace
+     if (params?.namespace) {
+diff --git a/src/ended-tables.ts b/src/ended-tables.ts
+new file mode 100644
+index 00000000..8c00731b
+--- /dev/null
++++ b/src/ended-tables.ts
+@@ -0,0 +1,30 @@
++/**
++ * The tables of agents that have ended. A chronicle with `endStates` takes
++ * them out of the files it writes at every save; until then each of them
++ * stays there for good. They read as before, at every earlier moment too, and
++ * what is written to them later goes on from where they were. An older
++ * chronicle ends none, and nothing here changes with it.
++ */
++import type { JsStore } from '@animalabs/chronicle';
++
++type StateInfo = ReturnType<JsStore['listStates']>[number];
++
++/** End the tables `<namespace>/<name>`. A failure is logged: they then stay in the store's saves, and nothing else is different. */
++export function endTables(store: JsStore, namespace: string): void {
++  try {
++    (store as { endStates?: (namespace: string) => number }).endStates?.(namespace);
++  } catch (error) {
++    console.error(`[dendrite] the tables of ${namespace}, whose agent has ended, stay in the store's saves until a later start ends them:`, error);
++  }
++}
++
++/** The namespaces that still have tables in the store's saves. None for a store that can't end any. */
++export function namespacesHeld(store: JsStore): Set<string> {
++  if (typeof (store as { endStates?: unknown }).endStates !== 'function') return new Set();
++  return new Set(store.listStates().map(({ id }) => id.slice(0, Math.max(0, id.lastIndexOf('/')))));
++}
++
++/** Every table of the store, those that have ended included, which `listStates` alone leaves out. */
++export function allTables(store: JsStore): StateInfo[] {
++  return (store as unknown as { listStates(ended: boolean): StateInfo[] }).listStates(true);
++}
 diff --git a/src/framework.ts b/src/framework.ts
-index 478b60a0..0cf55adf 100644
+index 478b60a0..cbc8602d 100644
 --- a/src/framework.ts
 +++ b/src/framework.ts
-@@ -12143,7 +12143,8 @@ export class AgentFramework {
-       emitTrace: (e: UsageUpdatedEvent) => this.emitTrace({ ...e }),
-       restored: usage as PersistedUsageState,
-       wasEphemeral: (name) =>
--        (states.has(`subagent/${name}/context`) || name === EPHEMERAL_USAGE_NAME) && !persistent(name),
-+        (states.has(`subagent/${name}/context`) || name === EPHEMERAL_USAGE_NAME ||
-+          this.store.getStateLen(`subagent/${name}/messages`) != null) && !persistent(name), // an ended one isn't listed
-     });
+@@ -241,6 +241,7 @@ import { coverTest, covers, readMarkThrough, type MarkedRow, type ReadMark } fro
+ import { contentAsStored, nameAsStored } from './text-as-stored.js';
+ import { STORED_INJECTION_KEY, STORED_INJECTION_KIND, asStoredRow, hasRenderedContent, isAnotherAgentsInjection, isOwnInjection, isStoredKind, storedInjectionMarkOf, unitHash, type StoredInjectionMark } from './stored-injections.js';
+ import { appendAll } from './append-all.js';
++import { allTables, endTables, namespacesHeld } from './ended-tables.js';
+ 
+ /** An MCPL tool call refused because its server isn't in the registry: one
+  *  closed for good, one removed, or one whose connect failed without
+@@ -12136,7 +12137,7 @@ export class AgentFramework {
+     if (problem === 'not a record') throw refuse(`are ${jsonKind(usage)}, not a usage record`);
+     if (problem === 'totals') throw refuse(`are a record whose totals aren't token counts`);
+     if (problem === 'byAgent') throw refuse(`are a record whose byAgent isn't a list`);
+-    const states = new Set(this.store.listStates().map((state) => state.id));
++    const states = new Set(allTables(this.store).map((state) => state.id));
+     const persistent = (name: string): boolean => configured.includes(name) ||
+       states.has(`agents/${name}/context`) || states.has(`conversations/${name}/context`);
+     this.usageTracker = new UsageTracker({
+@@ -13972,6 +13973,7 @@ export class AgentFramework {
+         record.orphaned?.reason ?? parent.ended?.reason ?? 'stopped',
+       );
+     }
++    for (const record of [...outcome.cascaded, outcome.ended]) this.endAgentTables(record.name);
    }
  
-@@ -14021,6 +14022,26 @@ export class AgentFramework {
-   private appendEndedAgentRecord(record: AgentRecord): void {
-     this.rewriteEndedRecovery([...this.endedRecovery, record]);
+   /** An agent whose spawner has ended, and its first adoption candidate, are told; the trace says so. */
+@@ -14023,6 +14025,35 @@ export class AgentFramework {
      this.store.appendToStateJson(AGENT_REGISTRY_ENDED_ID, record);
-+    this.endAgentTables(record);
+   }
+ 
++  /**
++   * End the tables of an agent that has ended and left the framework. A
++   * shared fork's tables are its branch's, and stay.
++   */
++  private endAgentTables(name: string): void {
++    const record = this.registry.inspect(name);
++    const own = record?.ended ? record.ownSlot : undefined;
++    if (this.agents.has(name) || typeof own?.namespace !== 'string' || own.branch !== undefined) return;
++    endTables(this.store, own.namespace);
 +  }
 +
 +  /**
-+   * End the tables of an ended agent that had a namespace of its own, where
-+   * the store can (chronicle's endStates). Otherwise the store keeps each of
-+   * them in the files it writes at every save, for good. They read as before,
-+   * at every earlier moment too, and what is still written to them, by a
-+   * resume say, goes on from where they were. One that a late write took back
-+   * ends at the next start. A shared fork's tables are its branch's.
++   * At a start, once the configured agents are back and what the restart cut
++   * off is settled: end the tables of finished agents that the store still
++   * holds in its saves, because they ended before it could, or because a late
++   * write or a crash left them there. `subagent/` is told by its name, since
++   * the oldest have no record any more. An agent in use keeps its own.
 +   */
-+  private endAgentTables(record: AgentRecord): void {
-+    const store = this.store as { endStates?: (namespace: string) => number };
-+    const own = record.ownSlot;
-+    if (typeof store.endStates !== 'function' || typeof own?.namespace !== 'string' || own.branch !== undefined) return;
-+    try {
-+      store.endStates(own.namespace);
-+    } catch (error) {
-+      console.error(`[dendrite] the tables of ${record.name}, which has ended, stay in the store's saves until the next start ends them:`, error);
++  private endLeftoverTables(): void {
++    const held = namespacesHeld(this.store);
++    if (held.size === 0) return;
++    const inUse = new Set(this.registry.snapshot().records.map((record) => record.ownSlot?.namespace));
++    const finished = new Set(this.registry.endedHistory().map((record) => record.ownSlot?.namespace));
++    for (const namespace of held) {
++      if (inUse.has(namespace)) continue;
++      if (namespace.startsWith('subagent/') || finished.has(namespace)) endTables(this.store, namespace);
 +    }
++  }
++
+   /**
+    * A requested change was put back in the registry's memory: the recovery
+    * files, each written before the branch-local store, are rewritten from it
+@@ -14338,6 +14369,7 @@ export class AgentFramework {
+     }
+ 
+     for (const mail of this.registry.listMail()) this.deliverHeldMail(mail);
++    this.endLeftoverTables();
    }
  
    /**
-@@ -14188,6 +14209,7 @@ export class AgentFramework {
+@@ -14881,6 +14913,8 @@ export class AgentFramework {
+         // The identity ends with its run. Whatever it spawned is settled by
+         // the registry's rules (attention tenants end, task work is orphaned).
+         this.settleEndedAgent(this.registry.end(agent.name, run.endReason ?? 'failed', run.endedBy, { record: true }));
++        // One stopped from outside ended before its run had left.
++        if (run.endedFromOutside) this.endAgentTables(agent.name);
+       }
      }
-     if (!Array.isArray(ended)) throw refuse(endedFrom, 'has an ended log that reads as something other than a list of records');
-     this.endedRecovery = (ended as AgentRecord[]).slice(-AGENT_REGISTRY_ENDED_RELOAD);
-+    for (const record of this.endedRecovery) this.endAgentTables(record);
-     return this.registry.restore(snapshot as RegistrySnapshot | null, ended as AgentRecord[]).interrupted;
    }
- 
 diff --git a/test/dendrite-lifecycle.test.ts b/test/dendrite-lifecycle.test.ts
-index e72ee9bb..efadd935 100644
+index e72ee9bb..4969aa73 100644
 --- a/test/dendrite-lifecycle.test.ts
 +++ b/test/dendrite-lifecycle.test.ts
-@@ -841,6 +841,62 @@ describe('Dendrite restart', () => {
+@@ -16,6 +16,7 @@ import {
+   AgentRegistry,
+   AgentSpecError,
+   AgentStoppedError,
++  ApiServer,
+   taskForkSpec,
+   workerSpec,
+ } from '../src/index.js';
+@@ -768,13 +769,14 @@ describe('Dendrite restart', () => {
+    * AgentFramework over the same store, with the previous one simply
+    * abandoned mid-flight (never stopped — that is the crash).
+    */
+-  async function process(gates: GateModule): Promise<AgentFramework> {
++  async function process(gates: GateModule, more: Partial<Parameters<typeof AgentFramework.create>[0]> = {}): Promise<AgentFramework> {
+     const framework = await AgentFramework.create({
+       store,
+       membrane: membrane.asMembrane(),
+       agents: [{ name: 'mira', model: 'test-model', systemPrompt: 'You are mira.' }],
+       modules: [gates],
+       syncIntervalMs: 0,
++      ...more,
+     });
+     frameworks.push(framework);
+     return framework;
+@@ -841,6 +843,86 @@ describe('Dendrite restart', () => {
      );
    });
  
-+  it("ends a finished agent's own tables where the store can, and the ones left over at the next start", async () => {
++  it("ends a finished agent's own tables where the store can, and those left over at the next start, but none in use", async () => {
 +    const calls: Array<{ namespace: string; recorded: boolean; running: boolean }> = [];
 +    let framework: AgentFramework | undefined;
 +    let failing = false;
@@ -76,49 +203,73 @@ index e72ee9bb..efadd935 100644
 +      if (failing) throw new Error('disk full (test)');
 +      return 1;
 +    } });
++    const namespaces = () => calls.splice(0).map((call) => call.namespace).sort();
++    const subconscious = { enabled: true, systemPrompt: 'You watch.' } as never;
 +    const gates = new GateModule();
-+    framework = await process(gates);
-+    assert.equal(calls.length, 0, 'nothing has ended yet');
++    framework = await process(gates, { subconscious });
 +    framework.start();
 +    await blockedJob(framework, gates, 'job', workerSpec('job', { spawnedBy: 'mira' }));
-+    assert.equal(calls.length, 0, 'nor while it works');
++    assert.deepEqual(namespaces(), [], 'nothing has ended yet');
 +    failing = true;
 +    gates.release('job');
 +    await until(() => framework!.getAgentRecord('job')?.ended !== undefined, 'the job to end, whatever its tables do');
-+    assert.deepEqual(calls, [{ namespace: 'subagent/job', recorded: true, running: false }]);
++    assert.deepEqual(calls.splice(0), [{ namespace: 'subagent/job', recorded: true, running: false }]);
++
++    // Stopped now, back at the next start and at each one after it.
++    const watcher = framework.getAgentRecord('Subconscious')!.ownSlot!.namespace!;
++    framework.stopAgent('Subconscious');
++    assert.deepEqual(namespaces(), [watcher]);
 +    await framework.stop();
 +
 +    failing = false;
 +    framework = undefined;
-+    calls.length = 0;
-+    await process(new GateModule());
-+    assert.deepEqual(calls.map((call) => call.namespace), ['subagent/job'], 'and no resident\'s');
++    // A subagent from before the registry, which has no record of it.
++    store.registerState({ id: 'subagent/old/messages', strategy: 'append_log' });
++    store.appendToStateJson('subagent/old/messages', { text: 'long ago' });
++    for (const start of ['the next start', 'the one after it']) {
++      const again = await process(new GateModule(), { subconscious });
++      assert.ok(again.getAgent('Subconscious'), `premise: it is back at ${start}`);
++      assert.deepEqual(namespaces(), ['subagent/job', 'subagent/old'], `${start}: no resident's, and none that is in use again`);
++      await again.stop();
++    }
 +  });
 +
-+  it("a finished agent's tables leave the store's list, read as before, and a resume goes on from them", { skip: !('endStates' in JsStore.prototype) }, async () => {
-+    const listed = () => store.listStates().map((state) => state.id).filter((id) => id.startsWith('subagent/job/'));
++  it("a finished agent's tables leave the store's saves at once, read as before, and a resume goes on from them", { skip: !('endStates' in JsStore.prototype) }, async () => {
++    const saved = (name: string) => store.listStates().map((state) => state.id).filter((id) => id.startsWith(`subagent/${name}/`));
 +    const gates = new GateModule();
 +    const first = await process(gates);
 +    first.start();
-+    await blockedJob(first, gates, 'job', workerSpec('job', { spawnedBy: 'mira' }));
-+    assert.ok(listed().length > 0, 'premise: a running job has tables of its own');
++    for (const name of ['job', 'stopped']) {
++      await blockedJob(first, gates, name, workerSpec(name, { spawnedBy: 'mira' }));
++      assert.ok(saved(name).length > 0, `premise: ${name} runs and has tables of its own`);
++    }
 +    gates.release('job');
 +    await until(() => first.getAgentRecord('job')?.ended !== undefined, 'the job to end');
++    assert.deepEqual(saved('job'), [], 'right after its end');
++    first.stopAgent('stopped');
++    await until(() => first.getAgent('stopped') === null, 'the stopped job to leave');
++    gates.release('stopped');
++    await first.runUntilIdle();
++    assert.deepEqual([...saved('job'), ...saved('stopped')], [], 'while the process runs on');
++    const server = new ApiServer(first, { port: 0, host: '127.0.0.1' }) as unknown as {
++      cmdStoreSearch(params: unknown): Promise<{ results: Array<{ stateId: string }> }>;
++    };
++    const found = await server.cmdStoreSearch({ namespace: 'subagent/', contentPattern: 'job done' });
++    assert.ok(found.results.some((result) => result.stateId === 'subagent/job/messages'), 'a search still finds what it wrote');
 +    await first.stop();
++    assert.deepEqual([...saved('job'), ...saved('stopped')], [], 'after the stop');
 +
 +    const second = await process(new GateModule());
-+    assert.deepEqual(listed(), [], 'none is left after the next start, whatever was written late');
 +    assert.match(JSON.stringify(store.getStateJson('subagent/job/messages')), /Go\..*job done/);
 +    second.start();
 +    const resumed = await second.resumeAgent('job', { model: 'test-model', systemPrompt: 'Do the task.' });
 +    assert.match(JSON.stringify(resumed.contextManager.getAllMessages()), /Go\..*job done/);
 +    membrane.script('job', say('job again'));
 +    resumed.contextManager.addMessage('user', [{ type: 'text', text: 'Once more.' }]);
++    assert.ok(saved('job').length > 0, 'premise: a write takes them up again');
 +    assert.equal((await second.runEphemeralToCompletion(resumed.agent, resumed.contextManager)).speech, 'job again');
++    assert.deepEqual(saved('job'), [], 'ended again');
 +    await second.stop();
-+
-+    await process(new GateModule());
-+    assert.deepEqual(listed(), []);
 +    assert.match(JSON.stringify(store.getStateJson('subagent/job/messages')), /Go\..*job done.*Once more\..*job again/);
 +  });
 +
