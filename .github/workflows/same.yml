@@ -7,17 +7,22 @@ permissions:
 jobs:
   bodies:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        run: ['150 native 11', '150 xml 12', '300 native 13']
+        run: ['220 native 21', '150 xml 22;100 xmltools 23']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: npm init -y >/dev/null && npm install --no-audit --no-fund @animalabs/agent-framework@0.37.2 2>&1 | tail -3
-      - run: npm ls @animalabs/chronicle @animalabs/membrane @animalabs/context-manager || true
       - run: rustc --edition 2021 -O -o same same.rs
-      - run: node same.mjs ${{ matrix.run }} 2>errors.txt || { tail -c 4000 errors.txt; exit 1; }
-      - run: wc -l errors.txt; cut -c1-160 errors.txt | sed 's/[0-9][0-9]*/N/g' | sort | uniq -c | sort -rn | head -8
+      - env:
+          RUNS: ${{ matrix.run }}
+        run: |
+          IFS=';' read -ra runs <<< "$RUNS"
+          for r in "${runs[@]}"; do
+            node same.mjs $r 2>errors.txt || { tail -c 4000 errors.txt; exit 1; }
+            cut -c1-160 errors.txt | sed 's/[0-9][0-9]*/N/g' | sort | uniq -c | sort -rn | head -6
+          done

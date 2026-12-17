@@ -65,10 +65,14 @@ for (let k = 0; k < CASES; k++) {
 }
 console.log(`${CASES} logs, ${different} judged differently`); console.log(tally); for (const w of wrong) console.log(w);
 
+if (process.argv[4] === 'small') process.exit(0);
 // Damaged lengths in a large log: time and memory of the tool.
-const measure = (name, path) => { const r = spawnSync('python3', ['-I', '-c', 'import resource,subprocess,sys,time;t=time.time();p=subprocess.run([sys.executable,"-I","trim.py",sys.argv[1]],capture_output=True,text=True);print(p.returncode,round(time.time()-t,1),"s",resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss//1024,"MB",p.stdout.split("\\n")[0][:120],p.stderr[-200:])', path], { encoding: 'utf8' }); console.log(name, r.stdout.trim(), r.stderr.slice(-300)); };
+const measure = (name, path) => { const r = spawnSync('python3', ['-I', 'peak.py', path], { encoding: 'utf8' }); console.log(name, r.stdout.trim(), r.stderr.slice(-300)); };
 const sparse = (name, first, size) => { const p = join(root, name), f = openSync(p, 'w'); writeSync(f, first, 0, first.length, 0); ftruncateSync(f, size); closeSync(f); return p; };
 const damaged = record(newest + 5, noise(100)), good = record(newest + 1, noise(100)); damaged.writeUInt32LE(3 * 2 ** 30 - 1000, 45);
 measure('a length of 3 GB in a log of 3 GB:', sparse('big', Buffer.concat([good, damaged]), 3 * 2 ** 30));
 const heads = []; for (let i = 0; i < 100; i++) { const h = record(newest + 9, noise(4)); h.writeUInt32LE(100 * 2 ** 20, 45); heads.push(h); }
 measure('100 false record starts of 100 MB each in a torn end of 200 MB:', sparse('many', Buffer.concat([good, damaged.subarray(0, 40), ...heads]), 200 * 2 ** 20));
+// A damaged length of 1 GB, and behind the record's real end a whole record: nothing may be cut.
+const mid = record(newest + 5, noise(100)); mid.writeUInt32LE(2 ** 30, 45);
+measure('a length of 1 GB with a whole record behind it, log of 3 GB:', sparse('mid', Buffer.concat([good, mid, record(newest + 6, noise(100))]), 3 * 2 ** 30));
