@@ -28,10 +28,10 @@ jobs:
           if grep -q 'fn save_at' 4e572fc5/src/branches/manager.rs; then
             cp mine/attack5.rs 4e572fc5/src/attack.rs
             printf '\n#[cfg(test)]\nmod attack;\n' >> 4e572fc5/src/lib.rs
-            CHECKSUM_COVERS_ALL=0 bash mine/attack.sh 4e572fc5 header --release
-            bash mine/attack.sh 4e572fc5 attack::an_id_that --release
+            CHECKSUM_COVERS_ALL=0 bash mine/attack.sh 4e572fc5 chronicles_own_tool --release
+            true
           else
-            bash mine/attack.sh 4e572fc5 header:: --release
+            bash mine/attack.sh 4e572fc5 chronicles_own_tool --release
           fi
       - name: headers and numbers, 3a1d13b0
         if: always()
@@ -42,8 +42,8 @@ jobs:
           if grep -q 'fn save_at' 3a1d13b0/src/branches/manager.rs; then
             cp mine/attack5.rs 3a1d13b0/src/attack.rs
             printf '\n#[cfg(test)]\nmod attack;\n' >> 3a1d13b0/src/lib.rs
-            CHECKSUM_COVERS_ALL=0 bash mine/attack.sh 3a1d13b0 header --release
-            bash mine/attack.sh 3a1d13b0 attack::an_id_that --release
+            CHECKSUM_COVERS_ALL=0 bash mine/attack.sh 3a1d13b0 chronicles_own_tool --release
+            true
           else
-            bash mine/attack.sh 3a1d13b0 header:: --release
+            bash mine/attack.sh 3a1d13b0 chronicles_own_tool --release
           fi

@@ -399,9 +399,15 @@ fn chronicles_own_tool() {
     };
     const RUN: [&str; 5] = ["--state", "body", "--state", "table", "--apply"];
     let log_len = |path: &Path| fs::metadata(path.join("records.log")).unwrap().len();
-    let values = |store: &Store| -> Vec<Result<Option<Vec<u8>>, String>> {
-        let read = |branch: &Branch, state: &str| store.get_state_on(branch.id, state).map_err(|error| error.to_string());
-        store.list_branches().iter().flat_map(|branch| ["body", "list", "table"].map(|state| read(branch, state))).collect()
+    // By branch and state: `list_branches` gives the branches in any order.
+    let values = |store: &Store| -> BTreeMap<(u64, &'static str), Result<Option<Vec<u8>>, String>> {
+        let mut found = BTreeMap::new();
+        for branch in store.list_branches() {
+            for state in ["body", "list", "table"] {
+                found.insert((branch.id.0, state), store.get_state_on(branch.id, state).map_err(|error| error.to_string()));
+            }
+        }
+        found
     };
     // Everything that the store answers, beside the same store without an index.
     let as_without_index = |path: &Path| -> String {
@@ -442,17 +448,35 @@ fn chronicles_own_tool() {
             let long = log_len(&path);
             let untouched = dir.path().join(format!("{kind}, untouched"));
             copy_all(&path, &untouched);
+            assert_eq!(values(&open(&untouched).unwrap()), before, "the premise: two opens give the same values");
+            assert!(before.values().all(|value| value.is_ok()) && before.values().filter(|value| matches!(value, Ok(Some(_)))).count() >= 3, "the premise: values to lose");
+
+            // The tool knows its own files by their inodes, so going back needs stores of its own: at once, and after an open of the shorter log.
+            let went_back = |name: &str, open_between: bool| -> String {
+                let path = dir.path().join(format!("{kind}, {name}"));
+                copy_all(&untouched, &path);
+                let (ran, said) = tool(&path, &RUN);
+                assert!(ran, "{said}");
+                if open_between {
+                    drop(open(&path).unwrap());
+                }
+                match tool(&path, &["--go-back"]) {
+                    (false, said) => format!("no: {said}"),
+                    (true, _) => match open(&path) {
+                        Err(error) => format!("yes, then REFUSED: {error}"),
+                        Ok(store) if values(&store) != before => "yes, OTHER VALUES".into(),
+                        Ok(store) => format!("yes, {}", compare(&untouched, &store)),
+                    },
+                }
+            };
+            let (at_once, later) = (went_back("back", false), went_back("opened, then back", true));
 
             let (ran, said) = tool(&path, &RUN);
             let outcome = if !ran {
                 format!("the tool ended with an error: {said}")
             } else {
                 let shorter = log_len(&path) < long;
-                let back = dir.path().join(format!("{kind}, back"));
-                let opened_then_back = dir.path().join(format!("{kind}, opened, then back"));
-                copy_all(&path, &back);
                 let reads = as_without_index(&path);
-                copy_all(&path, &opened_then_back);
                 let after = match open(&path) {
                     Err(error) => format!("the next open REFUSED: {error}"),
                     Ok(store) => {
@@ -464,23 +488,17 @@ fn chronicles_own_tool() {
                         format!("values as before: {same}; written on and read again: {kept}")
                     }
                 };
-                // Back at once, and back after an open that saved an index of the shorter log.
-                let [at_once, later] = [&back, &opened_then_back].map(|path| {
-                    let (went, said) = tool(path, &["--go-back"]);
-                    match went {
-                        false => format!("no: {said}"),
-                        true => match open(path) {
-                            Err(error) => format!("yes, then REFUSED: {error}"),
-                            Ok(store) => format!("yes, {}", compare(&untouched, &store)),
-                        },
-                    }
-                });
                 format!("ran, log shorter: {shorter}; beside the same without an index: {reads}; {after}; back at once: {at_once}; back after an open: {later}")
             };
             *outcomes.entry(format!("{kind}, {index}: {outcome}")).or_default() += 1;
         }
     }
-    for (outcome, stores) in outcomes {
+    for (outcome, stores) in &outcomes {
         println!("ATTACK tool, {stores} of 20 stores, {outcome}");
     }
+    const RIGHT: &str = "ran, log shorter: true; beside the same without an index: 0 answers are errors, silently different: {}; \
+                         values as before: true; written on and read again: true; \
+                         back at once: yes, 0 answers are errors, silently different: {}; back after an open: ";
+    assert_eq!(outcomes.values().sum::<usize>(), 40);
+    assert!(outcomes.keys().all(|outcome| outcome.contains(RIGHT) && !outcome.contains("REFUSED") && !outcome.contains("OTHER VALUES")), "a store that the tool harms");
 }
