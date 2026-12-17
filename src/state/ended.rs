@@ -168,7 +168,7 @@ impl EndingItem {
 /// [`ENDED_STATES`] as lookups use it. Every list of endings it returns is
 /// ordered from the newest ending to the oldest: a state that was written
 /// again and ended again is as its newest ending says.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct EndingList {
     items: Vec<EndingItem>,
     /// Each namespace's endings, oldest first.
@@ -180,11 +180,14 @@ impl EndingList {
         let mut list = Self::default();
         for index in 0..items.len() {
             let item = items.get(index)?.unwrap_or_default();
-            let item = EndingItem::decode(&item)?;
-            list.by_namespace.entry(item.namespace.clone()).or_default().push(item.record);
-            list.items.push(item);
+            list.push(EndingItem::decode(&item)?);
         }
         Ok(list)
+    }
+
+    pub fn push(&mut self, item: EndingItem) {
+        self.by_namespace.entry(item.namespace.clone()).or_default().push(item.record);
+        self.items.push(item);
     }
 
     /// The endings that may hold `state_id`.

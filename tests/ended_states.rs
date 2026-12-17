@@ -363,6 +363,51 @@ fn the_store_keeps_its_list_to_itself_and_says_what_it_needs() {
     assert_eq!(ending.record_type, "states_ended");
 }
 
+/// The store holds its list of endings decoded and adds each new one to it, on
+/// each branch, past the snapshots that the list itself gets. An open reads the
+/// list from the log, so both have to lead to the same states. Each branch
+/// writes values of its own: an ending on one must not show on the other.
+#[test]
+fn a_long_list_of_endings_leads_where_a_new_open_finds_it() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    let main = store.current_branch().id;
+    let mut branches = vec![main];
+    let mut lists: BTreeMap<(BranchId, String), Vec<usize>> = BTreeMap::new();
+    // Each job ends three times, the first time before anything is written.
+    for n in 0..330 {
+        if n == 150 {
+            let fork = store.create_branch("fork", None).unwrap().id;
+            let inherited: Vec<_> = lists.iter().map(|((_, id), list)| ((fork, id.clone()), list.clone())).collect();
+            lists.extend(inherited);
+            branches.push(fork);
+        }
+        let job = format!("job/{}", n % 110);
+        let log = format!("{job}/log");
+        register(&store, &log);
+        register(&store, &format!("{job}/never-written"));
+        for (side, &branch) in branches.iter().enumerate() {
+            if n >= 110 {
+                let value = n + 1000 * side;
+                store.update_state_on(branch, &log, StateOperation::Append(bytes(json!(value)))).unwrap();
+                lists.entry((branch, log.clone())).or_default().push(value);
+            }
+            assert!(store.end_states_on(branch, &job).unwrap() > 0, "{job} at {n}");
+        }
+    }
+    let check = |store: &Store| {
+        for ((branch, id), list) in &lists {
+            let read = store.get_state_on(*branch, id).unwrap().map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap());
+            assert_eq!(read, Some(json!(list)), "{id} on {branch:?}");
+        }
+    };
+    check(&store);
+    let crashed = dir.path().join("crashed");
+    crash_copy(&path, &crashed);
+    check(&Store::open(config(&crashed)).unwrap());
+}
+
 /// Everything that looks at a state without writing to it first finds an ended
 /// one of each kind that names bytes elsewhere in the log.
 #[test]

@@ -9,6 +9,7 @@
 //! that share a chunk share its values.
 
 use super::cache::CHUNK;
+use super::ended::namespace_of;
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
 use crate::types::BranchId;
@@ -171,10 +172,10 @@ pub(super) struct FieldIndex {
     pub(super) found: Mutex<(Option<u64>, ChunkValues)>,
 }
 
-/// The fields every branch may search.
+/// The fields every branch may search, by state and pointer.
 #[derive(Debug, Default)]
 pub(super) struct FieldIndexes {
-    by_branch: HashMap<BranchId, HashMap<(String, String), Arc<FieldIndex>>>,
+    by_branch: HashMap<BranchId, BTreeMap<(String, String), Arc<FieldIndex>>>,
     checkpoint: Checkpoint,
 }
 
@@ -193,10 +194,16 @@ impl FieldIndexes {
         self.by_branch.remove(&branch);
     }
 
-    /// Remove the fields `branch` registered for the states that `ended` names.
-    pub(super) fn remove_ended(&mut self, branch: BranchId, ended: impl Fn(&str) -> bool) {
-        if let Some(fields) = self.by_branch.get_mut(&branch) {
-            fields.retain(|(state_id, _), _| !ended(state_id));
+    /// Remove the fields `branch` registered for the states of `namespace`,
+    /// not for those of a namespace inside it.
+    pub(super) fn remove_namespace(&mut self, branch: BranchId, namespace: &str) {
+        let Some(fields) = self.by_branch.get_mut(&branch) else { return };
+        let within = format!("{namespace}/");
+        let from = fields.range((within.clone(), String::new())..).map(|(field, _)| field);
+        let inside = from.take_while(|(state_id, _)| state_id.starts_with(&within));
+        let own: Vec<_> = inside.filter(|(state_id, _)| namespace_of(state_id) == Some(namespace)).cloned().collect();
+        for field in own {
+            fields.remove(&field);
         }
     }
 

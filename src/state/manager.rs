@@ -421,8 +421,17 @@ pub struct StateIndex {
     /// Chain heads per (branch_id, state_id).
     pub heads: BranchHeads,
 
-    /// Registered state strategies.
-    pub strategies: HashMap<String, StateStrategy>,
+    /// Registered state strategies, ordered as the heads are.
+    pub strategies: BTreeMap<String, StateStrategy>,
+}
+
+/// The entries of `states` whose id starts with `prefix`, in order.
+fn starting_with<'a, T>(
+    states: &'a BTreeMap<String, T>,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a T)> + 'a {
+    let from = (std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded);
+    states.range::<str, _>(from).take_while(move |(id, _)| id.starts_with(prefix))
 }
 
 impl StateIndex {
@@ -1006,12 +1015,24 @@ impl StateManager {
         // keeps the decoded tree current.
         if let Some(prev) = preserved_from {
             self.tree_cache.write().rekey(&cache_key, prev, offset);
+            self.ending_lists.write().rekey(&cache_key, prev, offset);
         }
 
-        // An ending takes effect with the item that lists it.
+        // An ending takes effect with the item that lists it. A list that is
+        // decoded already goes on with it, as the items above do: otherwise
+        // every ending would decode all those before it.
         if let (ENDED_STATES, StateOperation::Append(item)) = (state_id, operation) {
+            let item = EndingItem::decode(item)?;
+            let record = item.record;
+            {
+                let mut lists = self.ending_lists.write();
+                if let Some(mut list) = prev_offset.and_then(|prev| lists.take(&cache_key, prev)) {
+                    Arc::make_mut(&mut list).push(item);
+                    lists.put(cache_key, offset, list);
+                }
+            }
             drop(index);
-            self.drop_ended(branch_id, EndingItem::decode(item)?.record)?;
+            self.drop_ended(branch_id, record)?;
         }
 
         Ok(())
@@ -1882,12 +1903,14 @@ impl StateManager {
     /// recorded by ids (see `EndedHead::new`) isn't in it, so it doesn't end.
     pub(crate) fn ending(&self, branch_id: BranchId, namespace: &str) -> Result<Ending<EndedHead>> {
         let log = self.log.as_ref().ok_or(StoreError::NotInitialized)?;
+        let within = format!("{namespace}/");
         let own = |id: &&String| namespace_of(id) == Some(namespace) && id.as_str() != ENDED_STATES;
         let ids: BTreeSet<String> = {
             let index = self.index.read();
-            let heads = index.heads.branch(branch_id).into_iter().flat_map(|heads| heads.keys()).filter(own);
-            let unwritten = index.strategies.keys().filter(own).filter(|id| !index.heads.holds(id));
-            heads.chain(unwritten).cloned().collect()
+            let heads = index.heads.branch(branch_id).into_iter().flat_map(|heads| starting_with(heads, &within));
+            let heads = heads.map(|(id, _)| id).filter(own);
+            let registered = starting_with(&index.strategies, &within).map(|(id, _)| id).filter(own);
+            heads.chain(registered.filter(|id| !index.heads.holds(id))).cloned().collect()
         };
         let mut states = Vec::with_capacity(ids.len());
         for id in ids {
@@ -1923,7 +1946,7 @@ impl StateManager {
 
     /// Drop the field indexes of the states of `namespace` on `branch_id`.
     pub(crate) fn drop_field_indexes(&self, branch_id: BranchId, namespace: &str) {
-        self.field_indexes.write().remove_ended(branch_id, |id| namespace_of(id) == Some(namespace));
+        self.field_indexes.write().remove_namespace(branch_id, namespace);
     }
 
     /// The ended states of `branch_id` with a value that `selection` names, for
@@ -2178,14 +2201,7 @@ impl StateManager {
             .state_ids
             .iter()
             .filter_map(move |id| heads.get_key_value(id.as_str()));
-        let prefixed = selection.state_prefixes.iter().flat_map(move |prefix| {
-            heads
-                .range::<str, _>((
-                    std::ops::Bound::Included(prefix.as_str()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .take_while(move |(id, _)| id.starts_with(prefix.as_str()))
-        });
+        let prefixed = selection.state_prefixes.iter().flat_map(move |prefix| starting_with(heads, prefix));
         exact.chain(prefixed)
     }
 
