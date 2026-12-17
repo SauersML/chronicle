@@ -161,7 +161,7 @@ const SCENARIOS = {
       const { signal } = await write(dir, { ...config, create: round === 0 && !HEAVY }, { kill: r.int(1 + r.int(120)) });
       if (!existsSync(join(config.store, 'MANIFEST'))) break;
       if (round === 0 && !lines(config).some(line => line.opened)) break;
-      if (!checkKilled('kill', config)) break;
+      if (!checkKilled(signal === 'SIGKILL' ? 'kill' : 'kill, the last run ended by itself', config)) break;
       if (signal !== 'SIGKILL') break;
     }
     for (const one of lines(config).filter(said => said.live)) outcome('kill', 'BAD the open store shows something else', { seed, op: one.i, wrong: one.live });

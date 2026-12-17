@@ -67,7 +67,7 @@ const [SAVE] = savesOf(undisturbed);
 const grows = said => { const all = said.filter(line => line.ok && line.i >= BURST_FROM - 1); return all.filter((line, n) => n && line.ok.idx !== all[n - 1].ok.idx).map(line => line.i); };
 const IDX = grows(undisturbed)[0];
 rmSync(join(dir, 'whole'), { recursive: true, force: true });
-if (!(SAVE > BURST_FROM + 1000 && SAVE % 10 === 0)) throw new Error(`the first save in the burst came at call ${SAVE}, so nothing here would test what it is for`);
+if (!(SAVE > BURST_FROM + 1000 && SAVE % 10 === 0)) throw new Error(`the first save in the burst came at call ${SAVE}, so nothing here would test what it is for. This test is for builds that put saves off (#99); the others save at every sync`);
 const RECORDS = 'records.idx';
 const copies = {};
 const copyAt = i => (copies[i] ??= join(dir, `at-${i}`));

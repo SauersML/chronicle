@@ -1,0 +1,295 @@
+// The yardstick for "a memory that never repeats itself". Linux only.
+//   node yard.mjs age   --build <package> --name <text> --age day|month|year|tenyears [--shape full|count] [--body whole|chunked|none]
+//                       --dir <folder> [--looks 1000] [--look-seconds 600] [--set '{"turns":100}'] [--old name=<package>]...
+//                       [--from <package> [--convert '<command>']]
+//   node yard.mjs kills --build <package> --name <text> --dir <folder> [--kills 1000] [--rounds write,open,steps,power,convert]
+//                       [--body whole|chunked] [--broken late|nosync] [--from <package> [--convert '<command>']]
+// `--from` lives the life with an older package and then converts: `--convert` gets the store's path as its last word. Without
+// it, the first open, sync and close by --build is the conversion. `--broken` is the control: such a run must find losses.
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, writeSync, closeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { acknowledged } from './drive.mjs';
+import { CALLS, MODES, follow, parse, writeImage } from './images.mjs';
+import { settings } from './life.mjs';
+
+const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
+  dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
+  kills: { type: 'string', default: '1000' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, workers: { type: 'string', default: '4' } } });
+if (!o.dir || !o.build || !['age', 'kills'].includes(what)) throw new Error('say age or kills, --build and --dir');
+const BUILD = realpathSync(o.build);
+const FROM = o.from ? realpathSync(o.from) : null;
+mkdirSync(o.dir, { recursive: true });
+const DIR = join(realpathSync(o.dir), `yard-${process.pid}`);
+mkdirSync(DIR);
+const DRIVE = fileURLToPath(new URL('./drive.mjs', import.meta.url));
+const say = text => console.log(`${new Date().toISOString().slice(11, 19)} ${text}`);
+const mb = bytes => (bytes >= 1e10 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes >= 1e7 ? `${Math.round(bytes / 1e6)} MB` : `${(bytes / 1e6).toFixed(2)} MB`);
+const wipe = path => { if (!path.startsWith(`${DIR}/`)) throw new Error(`not mine: ${path}`); rmSync(path, { recursive: true, force: true }); };
+const rand = (...key) => createHash('sha256').update(key.join('/')).digest().readUInt32LE(0) / 2 ** 32;
+let files = 0;
+const paramsFile = params => { const file = join(DIR, `p${files++}.json`); writeFileSync(file, JSON.stringify(params)); return file; };
+const NODE = ['--max-old-space-size=12000', DRIVE];
+/** Run one step to its end and give back its JSON, or what went wrong. */
+const step = (mode, params) => new Promise(resolve => {
+  const child = spawn(process.execPath, [...NODE, mode, paramsFile(params)], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', err = '';
+  child.stdout.on('data', part => { out += part; });
+  child.stderr.on('data', part => { err += part; });
+  child.on('exit', (code, signal) => { let value; try { value = JSON.parse(out.trim().split('\n').at(-1)); } catch { /* below */ } resolve(code === 0 && value ? value : { failed: `${signal ?? code}: ${err.split('\n').filter(line => /Error|error|panick|fatal/i.test(line)).slice(0, 2).join(' ').slice(0, 500) || err.slice(0, 300)}` }); });
+});
+const copy = (from, to) => { const { status, stderr } = spawnSync('cp', ['-a', '--reflink=auto', from, to], { encoding: 'utf8' }); if (status) throw new Error(stderr); };
+const cold = () => spawnSync('sudo', ['-n', 'sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches'], { stdio: 'ignore' }).status === 0;
+const sizeOf = path => { let sum = 0; for (const name of existsSync(path) ? readdirSync(path, { recursive: true }) : []) sum += statSync(join(path, name), { throwIfNoEntry: false })?.size ?? 0; return sum; };
+const CONVERTER = o.convert ? null : fileURLToPath(new URL('./first-open.mjs', import.meta.url));
+const convertCommand = store => (o.convert ? ['sh', ['-c', `${o.convert} "$0"`, store]] : [process.execPath, [CONVERTER, BUILD, store]]);
+
+async function age() {
+  const config = settings(o.age, o.shape, { body: o.body, ...JSON.parse(o.set) });
+  const store = join(DIR, 'store'), moments = join(DIR, 'moments.json');
+  say(`=== ${o.name}, ${o.age}, ${o.shape}, bodies ${o.body}: ${config.days} days, ${config.lived} of them lived in full`);
+  const wrote = await step('write', { module: FROM ?? BUILD, store, config, moments: Number(o.looks), out: moments });
+  if (wrote.failed) { say(`writing FAILED: ${wrote.failed}`); process.exitCode = 1; return; }
+  const row = (name, one) => `${name.padEnd(20)} ${String(one.n).padStart(6)} x  written ${mb(one.given).padStart(9)}  new ${mb(one.fresh).padStart(9)}  W ${one.fresh ? (one.given / one.fresh).toFixed(1) : '-'}`;
+  for (const day of wrote.days) if (day === wrote.days[0] || day === wrote.days.at(-1) || wrote.days.length < 12 || wrote.days.indexOf(day) % Math.ceil(wrote.days.length / 8) === 0)
+    say(`day ${day.age + 1}: W ${(day.given / day.fresh).toFixed(1)}  (written ${mb(day.given)}, at the disk ${mb(day.disk)}, new ${mb(day.fresh)}, ${day.seconds} s; store ${mb(day.size.sum)} in ${day.size.files} files; state.bin ${mb(day.state['state.bin']?.[1] ?? 0)}, indexes ${mb(day.state['state-indexes.bin']?.[1] ?? 0)})`);
+  const last = wrote.days.at(-1);
+  for (const [name, one] of Object.entries(last.kinds).sort((a, b) => b[1].given - a[1].given)) say(`  ${row(name, one)}`);
+  say(`leaps: written ${mb(wrote.leaps.given)}, new ${mb(wrote.leaps.fresh)}. close: written ${mb(wrote.closing.given)}. operations ${wrote.ops}. store ${mb(wrote.size.sum)} in ${wrote.size.files} files`);
+  if (FROM) {
+    const before = join(DIR, 'before');
+    copy(store, before);
+    const [command, args] = convertCommand(store);
+    const started = performance.now();
+    let most = 0;
+    const child = spawn('/usr/bin/time', ['-f', 'peak %M', command, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let text = '';
+    for (const pipe of [child.stdout, child.stderr]) pipe.on('data', part => { text += part; });
+    const watch = setInterval(() => { most = Math.max(most, sizeOf(store)); }, 500);
+    const code = await new Promise(resolve => child.on('exit', resolve));
+    clearInterval(watch);
+    say(`C conversion: ${code === 0 ? 'done' : `FAILED ${text.slice(0, 400)}`} in ${((performance.now() - started) / 1000).toFixed(1)} s, memory ${Math.round(Number(/peak (\d+)/.exec(text)?.[1] ?? 0) / 1024)} MB, store ${mb(sizeOf(before))} -> ${mb(sizeOf(store))}, largest on the way ${mb(most)}`);
+  }
+  for (const [label, prepare] of [['cold', cold], ['warm', () => true]]) {
+    if (!prepare()) { say(`O ${label}: the cache can't be emptied here`); continue; }
+    const one = await step('open', { module: BUILD, store, moments });
+    if (one.failed) { say(`O ${label} FAILED: ${one.failed}`); process.exitCode = 1; continue; }
+    if (one.wrong.length) process.exitCode = 1;
+    say(`O ${label}: ${one.total} ms (open ${one.opened}, newest 200 ${one.tail}, ${Object.entries(one.states).map(([state, took]) => `${state} ${took}`).join(', ')}); memory: node ${one.memory.node}, after open ${one.memory.open}, all read ${one.memory.all} MB${one.wrong.length ? `; WRONG: ${one.wrong.join(', ')}` : '; all as written'}`);
+  }
+  const looked = await step('look', { module: BUILD, store, moments, seconds: Number(o['look-seconds']), count: Number(o.looks) });
+  if (looked.failed || looked.wrong || looked.badBodies) process.exitCode = 1;
+  say(looked.failed ? `T FAILED: ${looked.failed}` : `T: ${looked.looks} of ${looked.of} moments on ${looked.branches} branches, ${looked.wrong} states WRONG${looked.wrong ? ` (${looked.first.join('; ')})` : ''}; bodies ${looked.bodies}, ${looked.badBodies} bad; one moment takes ${looked.median} ms (median), ${looked.slowest} ms (slowest); mean by state ${JSON.stringify(looked.mean)}; memory ${looked.memory.looks} MB`);
+  for (const old of o.old) {
+    const [name, path] = old.split('=');
+    const away = join(DIR, `old-${name}`);
+    copy(store, away);
+    const one = await step('look', { module: realpathSync(path), store: away, moments, seconds: 60, count: 40 });
+    say(`R ${name}: ${one.failed ? `refuses: ${one.failed}` : one.wrong || one.badBodies ? `READS WRONGLY: ${one.wrong} states, ${one.badBodies} of ${one.bodies} bodies (${[...one.first, ...one.firstBody].slice(0, 2).join('; ')})` : `reads all ${one.looks} moments and ${one.bodies} bodies right`}`);
+    wipe(away);
+  }
+  const touched = join(DIR, 'touched');
+  copy(store, touched);
+  const one = await step('touch', { module: BUILD, store: touched });
+  say(one.failed ? `M FAILED: ${one.failed}` : `M: a write to the largest list: append ${one.append} ms, edit ${one.edit} ms, sync ${one.sync} ms, ${mb(one.given)} written; memory after open ${one.memory.open} MB, at the writes ${one.memory.writes} MB`);
+}
+
+// ---- kills ----
+const tally = {}, bad = [], where = {};
+const count = (round, outcome) => { (tally[round] ??= {})[outcome] = (tally[round][outcome] ?? 0) + 1; };
+const note = (round, result, detail) => {
+  if (result.bad || result.failed) { count(round, 'BAD'); bad.push(`${round} ${detail}: ${result.bad ?? result.failed}`); if (bad.length <= 12) say(`BAD ${bad.at(-1)}`.slice(0, 900)); return false; }
+  count(round, result.unborn ? 'nothing there yet' : 'right');
+  if (result.unsyncedLost) count(round, 'of these, writes after the last sync gone');
+  if (result.softBodies) count(round, 'of these, a body gone that was stored after the last sync');
+  if (result.inflight) count(round, 'of these, the body in flight went in again');
+  return !result.unborn;
+};
+const tiny = (seed, more = {}) => settings('day', 'tiny', { seed, body: o.body, ...(o.body === 'chunked' && { bodyBytes: 250_000 }), ...JSON.parse(o.set), ...more });
+/** Start a step, and end it `after` ms after it says go, or not at all. Gives back how it ended. */
+const killed = (mode, params, after, wrap = []) => new Promise(resolve => {
+  const args = [process.execPath, DRIVE, mode, paramsFile({ ...params, waits: true })];
+  const [command, ...rest] = [...wrap, ...args];
+  const child = spawn(command, rest, { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  let err = '', started = 0, timer;
+  child.stderr.on('data', part => { err += part; });
+  const stop = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* it has ended */ } };
+  createInterface({ input: child.stdout }).on('line', line => { if (line === 'go') { started = performance.now(); if (after !== null) timer = setTimeout(stop, after); } });
+  child.on('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal, err, took: performance.now() - started }); });
+});
+const linesOf = acks => (existsSync(acks) ? readFileSync(acks, 'utf8').split('\n').filter(Boolean) : []);
+/** Cut or spoil what files gained since the last sync, when nothing else changed since. Says what it did. */
+function spoilTail(store, said, key) {
+  if (!said.files) return null;
+  const now = Object.fromEntries(readdirSync(store).map(name => [name, statSync(join(store, name))]).filter(([, one]) => one.isFile()).map(([name, one]) => [name, [one.ino, one.size]]));
+  const grown = Object.entries(now).filter(([name, [ino, size]]) => said.files[name]?.[0] === ino && size > said.files[name][1]);
+  const other = Object.entries(now).some(([name, [ino, size]]) => said.files[name] && (said.files[name][0] !== ino || size < said.files[name][1])) || Object.keys(now).some(name => !said.files[name]);
+  if (other || !grown.length) return null;
+  const how = ['cut', 'zeros', 'noise'][Math.floor(rand('how', key) * 3)];
+  for (const [name, [, size]] of grown) {
+    const path = join(store, name), from = said.files[name][1];
+    const point = from + Math.floor(rand('point', key, name) * (size - from));
+    if (how === 'cut') { truncateSync(path, point); continue; }
+    const file = openSync(path, 'r+');
+    const length = Math.min(size - point, how === 'zeros' ? size : 512);
+    const bytes = Buffer.alloc(length);
+    if (how === 'noise') for (let i = 0; i < length; i++) bytes[i] = Math.floor(rand(key, i) * 256);
+    writeSync(file, bytes, 0, length, point);
+    closeSync(file);
+  }
+  return how;
+}
+
+async function kills() {
+  const total = Number(o.kills), rounds = o.rounds.split(',');
+  const plain = { module: BUILD, broken: o.broken === 'late' ? 'late' : undefined };
+  // How long a whole life takes, so that the kills fall all over it.
+  const first = { store: join(DIR, 'first'), acks: join(DIR, 'first-acks'), config: tiny(1) };
+  const whole = await killed('write', { ...plain, ...first }, null);
+  if (whole.code !== 0) { say(`a life that nobody kills FAILED: ${whole.signal ?? whole.code} ${whole.err.slice(0, 600)}`); process.exitCode = 1; return; }
+  const seen = await step('check', { module: BUILD, ...first });
+  say(`=== ${o.name}, kills, bodies ${o.body}${o.broken ? `, BROKEN on purpose: ${o.broken}` : ''}. One life: ${linesOf(first.acks).filter(line => line.startsWith('b')).length} writes in ${Math.round(whole.took)} ms, store ${mb(sizeOf(first.store))}; unharmed it reads ${seen.bad ?? seen.failed ?? 'right'}`);
+  if (seen.bad || seen.failed) { process.exitCode = 1; return; }
+  const LIFE = whole.took;
+  const openTime = (await killed('open-close', { module: BUILD, store: first.store }, null)).took;
+
+  /** One store that gets killed again and again until its life is over. */
+  async function chain(seed, room, round, stop) {
+    const store = join(room, 'store'), acks = join(room, 'acks'), config = tiny(seed);
+    let from = 0;
+    for (let n = 0; n < 12 && left > 0; n++) {
+      left--;
+      const key = `${round}/${seed}/${n}`;
+      const end = await stop({ ...plain, store, acks, config, from }, key, 1 - from / 1200);
+      const said = acknowledged(linesOf(acks));
+      const alone = end.signal !== 'SIGKILL' && end.code !== 137;
+      if (alone && end.code !== 0) { note(round, { bad: `the writer stopped by itself: ${end.err.slice(0, 400)}` }, key); return; }
+      let spoiled = null, shot = false;
+      if (alone) count(round, 'ended before the kill'); else {
+        (where[round] ??= {})[said.kind] = (where[round][said.kind] ?? 0) + 1;
+        count(round, 'kills');
+        if (!o.broken && rand('spoil', key) < 0.35) { spoiled = spoilTail(store, said, key); if (spoiled) count(round, `then the end of the log ${spoiled}`); }
+      }
+      if (round === 'open' && existsSync(store)) for (let again = 0; again < 3; again++) {
+        const opening = await killed('open-close', { module: BUILD, store }, rand('open', key, again) * openTime * 1.2);
+        if (opening.signal === 'SIGKILL') { count(round, 'kills while opening'); shot = true; }
+      }
+      if (!existsSync(store)) { count(round, 'nothing there yet'); return; }
+      const result = await step('check', { module: BUILD, store, acks, config });
+      if (!note(round, result, `${key} (killed in ${said.kind}${spoiled ? `, end ${spoiled}` : ''}${shot ? ', and while opening' : ''})`)) return;
+      if (alone) return;
+      appendFileSync(acks, `r ${result.match}\n`);
+      from = result.match + 1;
+    }
+  }
+  let left = 0, seed = 10;
+  const crew = async (many, round, stop) => {
+    left = many;
+    const started = performance.now();
+    await Promise.all(Array.from({ length: Number(o.workers) }, async () => {
+      while (left > 0 && bad.length < 40) { const own = seed++; const room = join(DIR, `room-${own}`); mkdirSync(room); await chain(own, room, round, stop); wipe(room); }
+    }));
+    say(`${round}: ${Object.entries(tally[round] ?? {}).map(([name, n]) => `${name} ${n}`).join(', ')}. Killed in: ${Object.entries(where[round] ?? {}).sort((a, b) => b[1] - a[1]).map(([name, n]) => `${name} ${n}`).join(', ')}. ${Math.round((performance.now() - started) / 1000)} s`);
+  };
+  const byTime = (params, key, rest) => killed('write', params, rand('when', key) * LIFE * Math.max(0.15, rest) * 1.15);
+  if (rounds.includes('write')) await crew(Math.round(total * 0.6), 'write', byTime);
+  if (rounds.includes('open')) await crew(Math.round(total * 0.1), 'open', byTime);
+  if (rounds.includes('steps')) {
+    // The process ends exactly as it asks the system for its n-th rename, sync, file or write: between two pieces, between
+    // the last piece and the list that names them, between a save and its rename.
+    const SETS = [['rename', 'rename,renameat,renameat2'], ['sync', 'fsync,fdatasync'], ['file', 'openat'], ['write', 'write,pwrite64,writev']];
+    const most = {};
+    for (const [name, calls] of SETS) {
+      const record = join(DIR, `count-${name}`);
+      const store = join(DIR, `count-store-${name}`);
+      const one = await killed('write', { ...plain, store, acks: join(DIR, `count-acks-${name}`), config: tiny(2), from: 0 }, null, ['strace', '-f', '-qq', '-o', record, '-e', `trace=${calls}`]);
+      if (one.code !== 0) { say(`steps: strace FAILED: ${one.err.slice(0, 300)}`); process.exitCode = 1; return; }
+      const per = {};
+      for (const line of readFileSync(record, 'utf8').split('\n')) { const thread = line.split(' ')[0]; if (thread) per[thread] = (per[thread] ?? 0) + 1; }
+      most[name] = Object.values(per).sort((a, b) => b - a)[0];
+      wipe(store);
+    }
+    say(`steps: calls of the busiest thread in one life: ${JSON.stringify(most)}`);
+    const weights = ['rename', 'rename', 'sync', 'sync', 'file', 'write'];
+    await crew(Math.round(total * 0.2), 'steps', (params, key) => {
+      const [name, calls] = SETS.find(([one]) => one === weights[Math.floor(rand('set', key) * weights.length)]);
+      const n = 1 + Math.floor(rand('n', key) * most[name]);
+      return killed('write', params, null, ['strace', '-f', '-qq', '-o', '/dev/null', '-e', `trace=${calls}`, '-e', `inject=${calls}:signal=SIGKILL:when=${n}`]);
+    });
+  }
+  if (rounds.includes('power')) await power(Math.round(total * 0.1), plain);
+  if (rounds.includes('convert')) await conversions(Math.round(total * 0.1));
+  const lost = Object.values(tally).reduce((sum, one) => sum + (one.BAD ?? 0), 0);
+  if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost ? 0 : 1; }
+  else { say(lost ? `K: ${lost} BAD` : 'K: always opened, nothing synced was missing'); if (lost) process.exitCode = 1; }
+}
+
+/** A power loss keeps what was synced and any part of the rest. The images come from a recording of the writer's calls. */
+async function power(images, plain) {
+  const lives = Math.max(1, Math.ceil(images / 60));
+  for (let n = 0; n < lives; n++) {
+    const config = tiny(900 + n, { turns: 10, days: 60, ...(o.body === 'chunked' && { bodyBytes: 80_000 }) });
+    const store = join(DIR, `power-${n}`), acks = join(DIR, `power-acks-${n}`), record = join(DIR, `power-record-${n}`);
+    const preload = o.broken === 'nosync' ? ['-E', `LD_PRELOAD=${process.env.NOSYNC}`] : [];
+    const one = await killed('write', { ...plain, store, acks, config }, null, ['strace', '-f', '-y', '-xx', '-s', '8388608', '-o', record, '-e', `trace=${CALLS}`, ...preload]);
+    if (one.code !== 0) { say(`power: the recorded life FAILED: ${one.err.slice(0, 400)}`); process.exitCode = 1; return; }
+    const calls = parse(readFileSync(record, 'latin1'));
+    let last = 0;
+    const lines = [], points = [];
+    try { follow(calls, { root: store, acks, line: () => {}, at: (_, i) => { last = i; } }); } catch (error) { say(`power: NOT COVERED: ${error.message}`); return; }
+    const chosen = new Map(Array.from({ length: Math.min(60, images - n * 60) }, (_, j) => [Math.floor(rand('image', n, j) * last), j]));
+    follow(calls, { root: store, acks, line: line => { lines.push(line); }, at: (disk, i) => {
+      if (!chosen.has(i)) return;
+      const j = chosen.get(i), mode = Object.keys(MODES)[j % 3], to = join(DIR, `image-${n}-${j}`);
+      writeImage(disk, store, to, mode, { next: () => Math.random(), int: most => Math.floor(rand('part', n, j, most) * most) });
+      points.push({ to, mode, lines: lines.slice(), i });
+    } });
+    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i }) => {
+      count('power', 'images');
+      const result = await step('check', { module: BUILD, store: to, config, acks: '', lines: heard, power: true });
+      note('power', result, `life ${n}, call ${i}, unsynced part ${mode}`);
+      wipe(to);
+    }));
+    wipe(record);
+  }
+  say(`power: ${Object.entries(tally.power ?? {}).map(([name, n]) => `${name} ${n}`).join(', ')}`);
+}
+
+/** An old store, whole or killed itself, is converted. The conversion is killed up to three times and then runs to its end. */
+async function conversions(many) {
+  if (!FROM) { say('convert: needs --from'); return; }
+  const run = (store, after) => new Promise(resolve => {
+    const [command, args] = convertCommand(store);
+    const started = performance.now();
+    const child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+    let err = '';
+    child.stderr.on('data', part => { err += part; });
+    const timer = after === null ? null : setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* it has ended */ } }, after);
+    child.on('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal, err, took: performance.now() - started }); });
+  });
+  let done = 0, took = null;
+  await Promise.all(Array.from({ length: Number(o.workers) }, async (_, worker) => {
+    for (let n = 0; done < many; n++) {
+      const key = `convert/${worker}/${n}`, room = join(DIR, `convert-${worker}-${n}`), store = join(room, 'store'), acks = join(room, 'acks'), config = tiny(5000 + worker * 1000 + n);
+      mkdirSync(room);
+      const made = await killed('write', { module: FROM, store, acks, config }, rand('old', key) < 0.3 ? null : LIFE_GUESS * (0.3 + rand('when', key)));
+      if (made.signal !== 'SIGKILL' && made.code !== 0) { note('convert', { bad: `the old package stopped by itself: ${made.err.slice(0, 300)}` }, key); return; }
+      if (!existsSync(join(store, 'MANIFEST'))) { wipe(room); continue; }
+      took ??= await (async () => { copy(store, `${store}-try`); return (await run(`${store}-try`, null)).took; })();
+      for (let again = 0; again < 3; again++) { const one = await run(store, rand('cut', key, again) * took * 1.1); if (one.signal === 'SIGKILL') { count('convert', 'kills'); done++; } }
+      const end = await run(store, null);
+      if (end.code !== 0) note('convert', { bad: `after the kills the conversion stops: ${end.err.slice(0, 400)}` }, key);
+      else note('convert', await step('check', { module: BUILD, store, acks, config }), key);
+      wipe(room);
+    }
+  }));
+  say(`convert: ${Object.entries(tally.convert ?? {}).map(([name, n]) => `${name} ${n}`).join(', ')}`);
+}
+const LIFE_GUESS = 1500;
+
+await (what === 'age' ? age() : kills());
+wipe(join(DIR, 'store'));
