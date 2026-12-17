@@ -159,6 +159,8 @@ fn rewrite(from: &Path, to: &Path, mut change: impl FnMut(&mut Record, Option<&m
             update.prev_update_offset = update.prev_update_offset.map(|prev| moved[&prev]);
             record.payload = update.encode().unwrap().0;
         }
+        // As sealed as in the store it comes from. headers_on.py turns this on where a version has sealed records.
+        // SEALED: if source.is_sealed(offset) { log.seal(); }
         moved.insert(offset, log.append_record(&record).unwrap());
     }
     StateManager::load(from.join("state.bin")).unwrap().save_moved(&to.join("state.bin"), &moved, false).unwrap();
@@ -919,6 +921,10 @@ fn verdict(check: impl FnOnce()) -> String {
 fn headers_under_patches_that_name_records() {
     let dir = tempfile::TempDir::new().unwrap();
     let (names, written) = named_store(dir.path(), &mut Dice(800), 200);
+    let log = log_of(&names);
+    let flags: Vec<u8> = flags_of(&log).into_iter().map(|at| log[at]).collect();
+    println!("ATTACK new kind, patches that name records: flags {:?}", distinct(&flags));
+    assert!(!crate::header::strict() || flags.iter().all(|flags| *flags == 1), "the premise: every record is sealed");
     drop(open(&names));
     crate::header::attack(&names, "patches that name records", &mut crate::header::Die(2), 100, usize::MAX, true, &|store, answers| {
         for body in &written {

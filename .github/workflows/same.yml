@@ -25,6 +25,7 @@ jobs:
           cat mine/compiled_from.rs >> 5002460f/src/lib.rs
           if grep -q 'fn save_at' 5002460f/src/branches/manager.rs; then
             cp mine/attack5.rs 5002460f/src/attack.rs
+            if grep -q 'fn seal' 5002460f/src/records/log.rs; then sed -i 's|// SEALED: ||' 5002460f/src/attack.rs; fi
             printf '\n#[cfg(test)]\nmod attack;\n' >> 5002460f/src/lib.rs
             CHECKSUM_COVERS_ALL=1 bash mine/attack.sh 5002460f header --release
             bash mine/attack.sh 5002460f attack::an_id_that --release
