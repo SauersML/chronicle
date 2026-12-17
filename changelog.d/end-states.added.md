@@ -3,5 +3,6 @@
   job. Their heads
   move from `state.bin`, which every `sync()` and registration writes whole,
   into the log. Values, history and branches stay as they were, and a write
-  takes a state up again. A store that never calls it is unchanged; after the
+  takes a state up again. `listStates()` leaves ended states out, and
+  `listStates(true)` gives them too. A store that never calls it is unchanged; after the
   first call, earlier releases refuse to open the store.

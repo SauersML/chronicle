@@ -1859,8 +1859,9 @@ impl JsStore {
     /// (`<namespace>/<other>/<name>`) stay. The ended ones leave `state.bin`, which
     /// every sync writes whole, and keep their values and history: reads,
     /// earlier moments and branches answer as before. A later write goes on
-    /// from where the state was. `listStates` no longer lists an ended state,
-    /// and its field indexes are dropped until they are registered again.
+    /// from where the state was. `listStates` lists an ended state only when
+    /// asked (`listStates(true)`), and its field indexes are dropped until they
+    /// are registered again.
     /// Releases without this method refuse to open the store afterwards.
     #[napi]
     pub fn end_states(&self, namespace: String) -> Result<i64> {
@@ -2028,42 +2029,47 @@ impl JsStore {
         Ok(result)
     }
 
-    /// List all registered states with their info.
+    /// List all registered states with their info, in no set order. With
+    /// `ended`, the branch's states that have ended (see `endStates`) come
+    /// first, ordered by id.
     #[napi]
-    pub fn list_states(&self) -> Result<Vec<JsStateInfo>> {
+    pub fn list_states(&self, ended: Option<bool>) -> Result<Vec<JsStateInfo>> {
         let (store, branch_id) = self.target()?;
-        Ok(store
-            .state
-            .state_ids()
-            .into_iter()
-            .map(|id| {
-                let strategy = store
-                    .state
-                    .get_strategy(&id)
-                    .map(|s| match s {
-                        StateStrategy::Snapshot => "snapshot".to_string(),
-                        StateStrategy::Patch => "patch".to_string(),
-                        StateStrategy::PatchFromLog => "patch_from_log".to_string(),
-                        StateStrategy::AppendLog { .. } => "append_log".to_string(),
-                        StateStrategy::Delta { .. } => "delta".to_string(),
-                        StateStrategy::Tree { .. } => "tree".to_string(),
-                        StateStrategy::Struct { .. } => "struct".to_string(),
-                        StateStrategy::List => "list".to_string(),
-                    })
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                let (item_count, ops_since_snapshot) = store
-                    .state
-                    .get_head(branch_id, &id)
-                    .map(|h| (Some(h.item_count as i64), h.ops_since_delta_snapshot as i64))
-                    .unwrap_or((None, 0));
-
-                JsStateInfo {
-                    id,
-                    strategy,
-                    item_count,
-                    ops_since_snapshot,
+        let ended = match ended {
+            Some(true) => store.state.ended_after(branch_id, Sequence(0)).map_err(to_napi_error)?,
+            _ => Vec::new(),
+        };
+        // One that ended on this branch only, or was registered again since, is
+        // in both.
+        let ended_ids: std::collections::HashSet<String> = ended.iter().map(|state| state.id.clone()).collect();
+        let registered = store.state.state_ids().into_iter().filter(|id| !ended_ids.contains(id));
+        let registered = registered.map(|id| {
+            let (strategy, head) = (store.state.get_strategy(&id), store.state.get_head(branch_id, &id));
+            (id, strategy, head)
+        });
+        let ended = ended.into_iter().map(|state| {
+            // Registered again since, it may have got another strategy.
+            let strategy = store.state.get_strategy(&state.id).or(state.strategy);
+            (state.id, strategy, state.head)
+        });
+        Ok(ended
+            .chain(registered)
+            .map(|(id, strategy, head)| JsStateInfo {
+                id,
+                strategy: match strategy {
+                    Some(StateStrategy::Snapshot) => "snapshot",
+                    Some(StateStrategy::Patch) => "patch",
+                    Some(StateStrategy::PatchFromLog) => "patch_from_log",
+                    Some(StateStrategy::AppendLog { .. }) => "append_log",
+                    Some(StateStrategy::Delta { .. }) => "delta",
+                    Some(StateStrategy::Tree { .. }) => "tree",
+                    Some(StateStrategy::Struct { .. }) => "struct",
+                    Some(StateStrategy::List) => "list",
+                    None => "unknown",
                 }
+                .to_string(),
+                item_count: head.as_ref().map(|head| head.item_count as i64),
+                ops_since_snapshot: head.map_or(0, |head| head.ops_since_delta_snapshot as i64),
             })
             .collect())
     }

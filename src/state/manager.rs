@@ -1926,18 +1926,20 @@ impl StateManager {
         self.field_indexes.write().remove_ended(branch_id, |id| namespace_of(id) == Some(namespace));
     }
 
-    /// The ended states of `branch_id` that `selection` names, for a branch
-    /// that takes only those states. None if it takes the list itself.
+    /// The ended states of `branch_id` with a value that `selection` names, for
+    /// a branch that takes only those. None if it takes the list itself.
     pub(crate) fn ended_selected(&self, branch_id: BranchId, selection: &StateSelection) -> Result<Vec<EndedState>> {
         match self.ending_list(branch_id)? {
             Some(list) if !selection.matches(ENDED_STATES) => {
-                self.newest_ended(branch_id, list.touching(selection), |id| selection.matches(id))
+                let taken = |ended: &EndedState| ended.head.is_some() && selection.matches(&ended.id);
+                self.newest_ended(branch_id, list.touching(selection), taken)
             }
             _ => Ok(Vec::new()),
         }
     }
 
-    /// The states of `branch_id` that ended after `at`.
+    /// The states of `branch_id` that ended after `at`, those that were never
+    /// written included.
     pub(crate) fn ended_after(&self, branch_id: BranchId, at: Sequence) -> Result<Vec<EndedState>> {
         match self.ending_list(branch_id)? {
             Some(list) => self.newest_ended(branch_id, list.after(at.0), |_| true),
@@ -1945,21 +1947,21 @@ impl StateManager {
         }
     }
 
-    /// The states with a head in the endings `records`, newest first, each
-    /// as the first of them says, without those that the index holds.
+    /// The states in the endings `records`, newest first, each as the first of
+    /// them says, without those that the index holds a head for.
     fn newest_ended(
         &self,
         branch_id: BranchId,
         records: Vec<RecordId>,
-        wanted: impl Fn(&str) -> bool,
+        wanted: impl Fn(&EndedState) -> bool,
     ) -> Result<Vec<EndedState>> {
         let mut found = BTreeMap::new();
         for record in records {
-            for ended in self.ending_in(record)?.states.iter().filter(|ended| wanted(&ended.id)) {
+            for ended in self.ending_in(record)?.states.iter().filter(|ended| wanted(ended)) {
                 found.entry(ended.id.clone()).or_insert_with(|| ended.clone());
             }
         }
-        found.retain(|id, ended| ended.head.is_some() && self.get_head(branch_id, id).is_none());
+        found.retain(|id, _| self.get_head(branch_id, id).is_none());
         Ok(found.into_values().collect())
     }
 
