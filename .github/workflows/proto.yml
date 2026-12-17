@@ -15,6 +15,15 @@ jobs:
       N: 100
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --tests --no-fail-fast
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          cargo test --lib || red=1
+          for test in tests/*.rs; do cargo test --test $(basename $test .rs) || red=1; done
+          exit ${red:-0}
+        shell: bash
+      - if: always()
+        run: npm ci && npm run build:debug && npm test
       - if: always()
         run: df -h . && nproc && free -g | head -2 && bash .github/aged.sh
