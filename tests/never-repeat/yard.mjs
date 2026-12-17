@@ -20,7 +20,7 @@ import { acknowledged } from './drive.mjs';
 import { CALLS, MODES, follow, loneLogSyncs, parse, writeImage } from './images.mjs';
 import { settings } from './life.mjs';
 
-const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, ends: { type: 'boolean', default: false }, first: { type: 'string', default: '0' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
+const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, repairs: { type: 'boolean', default: false }, ends: { type: 'boolean', default: false }, first: { type: 'string', default: '0' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
   kills: { type: 'string', default: '1000' }, hurts: { type: 'string', default: '60' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, lives: { type: 'string' }, times: { type: 'string', default: '8' }, keep: { type: 'string' }, reader: { type: 'string', default: 'close' }, wide: { type: 'boolean', default: false }, journal: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
 if (!o.dir || !o.build || !['age', 'kills', 'damage'].includes(what)) throw new Error('say age, kills or damage, --build and --dir');
@@ -233,7 +233,8 @@ let halfRecords = 0;
 function compare(round, mine, other, detail) {
   for (const [who, one] of [['', mine], [', in the other package', other]]) if (one?.unreadable) { count(round, `an unfinished record passes for a whole one that can't be read${who}`); if (halfRecords++ < 8) say(`UNFINISHED RECORD ${round} ${detail}${who}: ${JSON.stringify(one.unreadable)}, promised entries missing: ${one.entriesGone ?? 0}, otherwise ${one.bad ?? one.failed ?? 'right'}`); }
   if (!other) return true;
-  if (JSON.stringify(mine.unreadable) !== JSON.stringify(other.unreadable) && ![mine, other].some(one => /^it does not open/.test(one.bad ?? ''))) { note(round, { bad: `the packages differ in what can't be read: ${JSON.stringify(mine.unreadable)} and ${JSON.stringify(other.unreadable)}` }, detail); return false; }
+  if (o.repairs && !mine.unreadable && other.unreadable) count(round, `what the other package can't read is gone here`);
+  else if (JSON.stringify(mine.unreadable) !== JSON.stringify(other.unreadable) && ![mine, other].some(one => /^it does not open/.test(one.bad ?? ''))) { note(round, { bad: `the packages differ in what can't be read: ${JSON.stringify(mine.unreadable)} and ${JSON.stringify(other.unreadable)}` }, detail); return false; }
   const [a, b] = [mine, other].map(one => (one.bad || one.failed ? 'not' : 'right'));
   if (a === 'not' && b === 'right') { note(round, { bad: `only this build fails: ${mine.bad ?? mine.failed}` }, detail); return false; }
   if (b === 'not' && a === 'right') { note(round, { bad: `only the other package fails: ${other.bad ?? other.failed}` }, detail); return false; }
