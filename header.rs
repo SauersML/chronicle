@@ -446,6 +446,7 @@ fn whole_values() {
 #[cfg_attr(debug_assertions, ignore)]
 fn numbers_of_healthy_stores() {
     let mut found = BTreeMap::<&str, (usize, usize, BTreeMap<String, usize>)>::new();
+    let mut tool = BTreeMap::<String, usize>::new();
     let mut check = |what: &'static str, path: &Path| {
         // Opening it shows that the store counts as healthy.
         let store = open(path).unwrap_or_else(|error| panic!("{what}: {error}"));
@@ -496,6 +497,33 @@ fn numbers_of_healthy_stores() {
         drop(store);
         check("states compacted", &path);
 
+        // chronicle's own tool, which takes old values out of the log.
+        let path = copy("tool");
+        let values = |store: &Store| ["body", "list", "table"].map(|state| store.get_state_on(BranchId(1), state).map_err(|error| error.to_string()));
+        let before = values(&open(&path).unwrap());
+        let records = starts(&fs::read(path.join("records.log")).unwrap()).len();
+        let ran = std::process::Command::new("python3")
+            .args(["-I", "-c", "import runpy, sys; sys.path.insert(0, sys.argv[1]); tool = sys.argv[1] + '/compact-set-states.py'; sys.argv = [tool] + sys.argv[2:]; runpy.run_path(tool, run_name='__main__')"])
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tools"))
+            .arg(&path)
+            .args(["--state", "body", "--state", "table", "--apply"])
+            .output()
+            .unwrap();
+        let left = starts(&fs::read(path.join("records.log")).unwrap()).len();
+        let said = String::from_utf8_lossy(&ran.stdout).lines().last().unwrap_or("").chars().filter(|c| !c.is_ascii_digit()).take(200).collect::<String>();
+        let outcome = match open(&path) {
+            _ if !ran.status.success() => format!("the tool ended with {:?}: {said}", ran.status.code()),
+            Err(error) => format!("the tool ran, then the open refused: {}", error.to_string().chars().filter(|c| !c.is_ascii_digit()).take(200).collect::<String>()),
+            Ok(store) => {
+                let same = values(&store) == before;
+                go_on(&store, &mut die, &[store.current_branch().id], 20);
+                drop(store);
+                check("old values taken out by chronicle's tool, then written on", &path);
+                format!("ran, values as before: {same}, records taken out: {}", left < records)
+            }
+        };
+        *tool.entry(outcome).or_default() += 1;
+
         // A kill, then a power cut: state files from the last sync, a log that goes on, its end cut.
         let path = copy("killed");
         let store = open(&path).unwrap();
@@ -529,6 +557,7 @@ fn numbers_of_healthy_stores() {
         }
         check("a failed write, then others", &path);
     }
+    println!("ATTACK healthy, chronicle's tool: {tool:?}");
     for (what, (stores, records, numbers)) in found {
         println!("ATTACK healthy, {what}: {stores} stores, {records} records, out of step: {numbers:?}");
     }
