@@ -534,10 +534,9 @@ impl StateManager {
             for offset in offsets.into_iter().flatten() {
                 if offset >= valid_len {
                     return Err(StoreError::Corruption(format!(
-                        "state '{}' on branch {:?} has chain offset {} at/past the valid log \
-                         length {}; state metadata is newer than the durable log (torn tail or \
-                         corrupt state.bin)",
-                        state_id, branch, offset, valid_len
+                        "state '{state_id}' has one at offset {offset}, on the branch with ID {}, and \
+                         the log's whole records end at {valid_len}",
+                        branch.0
                     )));
                 }
             }

@@ -54,6 +54,10 @@ pub struct RecoveryReport {
     /// crash after creating one can leave its updates without it. 0 from
     /// [`RecordLog::recovery`].
     pub updates_on_missing_branches: u64,
+    /// One sentence on the records that a sync had saved and the log lacks:
+    /// how many on which branch. `None` when none are missing, and from
+    /// [`RecordLog::recovery`].
+    pub missing: Option<String>,
 }
 
 /// Outcome of a full validating scan of the log.
@@ -142,7 +146,7 @@ thread_local! {
 
 impl RecordLog {
     /// Default sync interval - sync every 100 writes for balance of durability and performance.
-    const DEFAULT_SYNC_INTERVAL: u64 = 100;
+    pub(crate) const DEFAULT_SYNC_INTERVAL: u64 = 100;
 
     const SYNC_BYTES: usize = 64 * 1024 * 1024;
 
@@ -192,6 +196,18 @@ impl RecordLog {
     /// Corruption in the *middle* of the log — a bad record with valid records
     /// after it — is NOT auto-recoverable and fails with `StoreError::Corruption`.
     pub fn open_with_sync_interval(path: impl AsRef<Path>, sync_interval: u64) -> Result<Self> {
+        Self::open_checked(path, sync_interval, |_, _| Ok(()))
+    }
+
+    /// `open_with_sync_interval`, but `check` sees a log that isn't empty
+    /// before a torn tail is cut off, and no cut is made if it refuses. It
+    /// gets the length of the log's whole records and each branch's highest
+    /// sequence among them.
+    pub(crate) fn open_checked(
+        path: impl AsRef<Path>,
+        sync_interval: u64,
+        check: impl FnOnce(u64, &HashMap<BranchId, Sequence>) -> Result<()>,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
 
         let mut file = OpenOptions::new()
@@ -208,6 +224,7 @@ impl RecordLog {
         // record; fails on mid-log corruption.
         let (next_id, file_size, branch_max_seq, recovery) = if file_size > 0 {
             let scan = Self::scan_log(&mut file, &path, file_size)?;
+            check(scan.valid_len, &scan.branch_max_seq)?;
             let recovery = if scan.valid_len < file_size {
                 let dropped = file_size - scan.valid_len;
                 tracing::warn!(
@@ -228,6 +245,7 @@ impl RecordLog {
                     unregistered_states: Vec::new(),
                     undecodable_state_updates: 0,
                     updates_on_missing_branches: 0,
+                    missing: None,
                 })
             } else {
                 None
