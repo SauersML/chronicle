@@ -5,34 +5,29 @@ on:
 permissions:
   contents: read
 jobs:
-  bodies:
+  attacks:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        run: ['220 native 21;150 xml 22;100 xmltools 23']
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: npm init -y >/dev/null && npm install --no-audit --no-fund @animalabs/agent-framework@0.37.2 2>&1 | tail -3
-      - run: rustc --edition 2021 -O -o same same.rs
-      - env:
-          RUNS: ${{ matrix.run }}
-        run: |
-          IFS=';' read -ra runs <<< "$RUNS"
-          for r in "${runs[@]}"; do
-            node same.mjs $r 2>errors.txt || { tail -c 4000 errors.txt; exit 1; }
-            cut -c1-160 errors.txt | sed 's/[0-9][0-9]*/N/g' | sort | uniq -c | sort -rn | head -6
-          done
-  trim:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
+        with: { path: mine }
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: npm init -y >/dev/null && npm install --no-audit --no-fund @animalabs/chronicle@0.8.1 2>&1 | tail -3
-      - run: node trimcheck.mjs 4000 7
-      - run: node trimcheck.mjs 4000 8 small
+        with: { path: old, ref: 30eceae9aa260ea3ed7ec121c1a7d3211c553902 }
+      - uses: actions/checkout@v4
+        with: { path: new, ref: 495bd919d793591b6525c2dae72f4a6e8f1d241b }
+      - run: |
+          cp mine/attack.rs old/src/attack.rs
+          cp mine/attack2.rs new/src/attack.rs
+          for d in old new; do printf '\n#[cfg(test)]\nmod attack;\n' >> $d/src/lib.rs; done
+      - name: the step before the fix, release
+        run: bash mine/attack.sh old --release || true
+      - name: with the fix, release
+        run: bash mine/attack.sh new --release
+      - name: with the fix, debug
+        if: always()
+        run: bash mine/attack.sh new
