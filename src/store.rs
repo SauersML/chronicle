@@ -937,7 +937,7 @@ impl Store {
             return Ok(None);
         };
         let mut update = StateUpdateRecord::decode(&record)?;
-        if let Some(offset) = self.index.get_offset_by_id(id) {
+        if let Some(offset) = self.index.get_offset_by_id(id)? {
             update.operation = crate::state::with_text(&self.log, &record, offset, update.operation)?;
         }
         Ok(Some(update))
@@ -6492,6 +6492,7 @@ mod tests {
             let store = Store::open(config).unwrap();
             let mut sequences: Vec<u64> = store
                 .get_records_by_type("message")
+                .unwrap()
                 .into_iter()
                 .map(|id| store.get_record(id).unwrap().unwrap().sequence.0)
                 .collect();
@@ -6560,7 +6561,7 @@ mod tests {
             serde_json::from_slice(&store.get_state("items").unwrap().unwrap()).unwrap();
         let expected: Vec<u64> = (0..100).chain([150]).collect();
         assert_eq!(items, expected);
-        assert!(store.get_records_by_type("event").is_empty());
+        assert!(store.get_records_by_type("event").unwrap().is_empty());
         store.register_state(registration("other")).unwrap();
     }
 
@@ -6733,6 +6734,7 @@ mod tests {
         let store = reopen(config);
         let payloads: Vec<Vec<u8>> = store
             .get_records_by_type("event")
+            .unwrap()
             .into_iter()
             .map(|id| store.get_record(id).unwrap().unwrap().payload)
             .collect();
