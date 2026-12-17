@@ -1,9 +1,11 @@
 // The last record of a log stops at every single byte of its head, and zeros follow. What does each build make of it?
 //   node halfrecord.mjs --dir <folder> --tail <zerotail.py> <name>=<package> ...      the first package writes the stores
+//   --clean <name,name>   these builds repair such records, so none may be left in them
+//   --mark <bytes>        the same around this place of the log, where a build that reads through a buffer fills it again
 // RECORD_JOURNAL=<record-journal.js of the framework> asks the framework's own journal as well, which a host loads when it starts.
 //   node halfrecord.mjs --dir <folder> --tail <zerotail.py> --kept <folder of kept images> --drive <drive.mjs> <name>=<package> ...
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -58,6 +60,14 @@ if (process.argv[2] === '--write') {
   store.registerState({ id: 'messages', strategy: 'append_log', deltaSnapshotEvery: 50, fullSnapshotEvery: 100 });
   store.registerState({ id: 'whole', strategy: 'snapshot' });
   for (let n = 0; n < 5; n++) { store.appendToStateJson('messages', { n, text: 'made up '.repeat(n + 3) }); store.setStateJson('whole', { n }); store.appendJson(JOURNAL, { n }); }
+  const pad = Number(process.env.PAD_TO ?? 0), size = () => statSync(join(path, 'records.log')).size;
+  if (pad) {
+    // A plain record takes 53 bytes, the name of its type and its content. The last one fills up to the byte.
+    const over = 53 + 'made-up/filler'.length;
+    while (pad - size() > 130_000) store.append('made-up/filler', Buffer.alloc(60_000, 'made up '));
+    store.append('made-up/filler', Buffer.alloc(pad - size() - over, 'made up '));
+    if (size() !== pad) throw new Error(`premise: the log is ${size()} bytes, not ${pad}`);
+  }
   if (last === 'a raw one, behind an empty raw one that was synced') store.append('made-up/raw', Buffer.alloc(0));
   store.sync();
   console.log(readFileSync(join(path, 'records.log')).length);
@@ -78,7 +88,9 @@ if (process.argv[2] === '--look') {
   process.exit(0);
 }
 
-const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { dir: { type: 'string' }, tail: { type: 'string' }, kept: { type: 'string' }, drive: { type: 'string' } } });
+const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { dir: { type: 'string' }, tail: { type: 'string' }, kept: { type: 'string' }, drive: { type: 'string' }, clean: { type: 'string', default: '' }, mark: { type: 'string' } } });
+const CLEAN = o.clean.split(',').filter(Boolean);
+for (const name of CLEAN) if (!positionals.some(one => one.startsWith(`${name}=`))) throw new Error(`--clean names ${name}, which is no build here`);
 mkdirSync(o.dir, { recursive: true });
 const DIR = join(realpathSync(o.dir), `half-${process.pid}`), me = fileURLToPath(import.meta.url), builds = positionals.map(one => one.split('='));
 mkdirSync(DIR);
@@ -98,7 +110,43 @@ let red = 0;
 const say = text => console.log(text);
 const ranges = list => list.reduce((all, n) => { const last = all.at(-1); if (last && last[1] === n - 1) last[1] = n; else all.push([n, n]); return all; }, []).map(([a, b]) => (a === b ? a : `${a}-${b}`)).join(', ');
 
-if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state', 'a raw one, behind an empty raw one that was synced']) {
+/** The unfinished record lies across a border of the reader's buffer, moved over it byte by byte. */
+if (o.mark) for (const last of ['a journal entry', 'a message']) {
+  const mark = Number(o.mark), cases = [];
+  for (let back = 0; back < 75; back++) {
+    const store = join(DIR, 'store');
+    const wrote = spawnSync(process.execPath, [me, '--write', builds[0][1], store, last], { encoding: 'utf8', env: { ...process.env, PAD_TO: String(mark - back) } });
+    if (wrote.signal !== 'SIGKILL') throw new Error(`the writer ended with ${wrote.status}: ${wrote.stderr.slice(-500)}`);
+    const promised = Number(wrote.stdout.trim()), record = records(readFileSync(join(store, 'records.log'))).at(-1);
+    if (record.at !== promised || promised !== mark - back) throw new Error(`premise: the last record begins at ${record.at}, not at ${mark - back}`);
+    const named = record.named - record.at;
+    for (const from of [5, named]) for (const behind of [5000, 0]) {
+      const path = join(DIR, `mark-${back}-${from}-${behind}`);
+      cpSync(store, path, { recursive: true });
+      // Without zeros behind it, the file ends where the empty record does: 13 bytes behind the name of its type.
+      truncateSync(join(path, 'records.log'), promised + from); truncateSync(join(path, 'records.log'), promised + named + 13 + behind);
+      cases.push([path, `begins ${back} bytes before, zeros from its byte ${from}, ${behind} bytes behind it`, `ends ${named + 13 - back} bytes behind it`]);
+    }
+    gone(store);
+  }
+  say(`\n=== around byte ${mark}: the last record is ${last}, ${cases.length} stores`);
+  for (const [name, where] of builds) {
+    const paths = cases.map(([from]) => { const path = `${from}-${name}`; cpSync(from, path, { recursive: true }); return path; }), seen = looks(where, paths);
+    let left = 0, bad = 0;
+    seen.forEach((one, n) => {
+      const entries = one.journal?.replace(/ ?UNREADABLE \(\d+ bytes\)/g, '');
+      if (one.refuses || one.fails || entries !== '0 1 2 3 4' || one.whole !== '{"n":4}' || one.messages?.startsWith('UN') || JSON.parse(one.messages).length !== 5 || !one.later?.journal.endsWith('later')) { if (bad++ < 5) say(`${name}: PROMISED DATA OTHERWISE, ${cases[n][1]}: ${JSON.stringify(one).slice(0, 400)}`); }
+      else if (one.empty) { if (CLEAN.includes(name) && left < 5) say(`${name}: LEAVES AN UNFINISHED RECORD, ${cases[n][1]}, ${cases[n][2]}`); left++; }
+    });
+    say(`${name}: ${seen.length} stores looked at, an unfinished record left in ${left}, bad ${bad}`);
+    if (bad || (left && CLEAN.includes(name)) || !seen.length) red++;
+    for (const path of paths) gone(path);
+    for (const path of paths) if (existsSync(`${path}-opened`)) gone(`${path}-opened`);
+  }
+  for (const [path] of cases) gone(path);
+}
+
+if (!o.kept && !o.mark) for (const last of ['a journal entry', 'a message', 'a whole state', 'a raw one, behind an empty raw one that was synced']) {
   const synced = last.startsWith('a raw one') ? 1 : 0;
   const store = join(DIR, 'store');
   emptyOnes = synced;
@@ -139,6 +187,7 @@ if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state'
     // Behind the byte that says raw, zeros make a record that can't be told from an empty raw one that was meant. There the tool has to keep its hands off.
     const twin = synced ? record.named - record.at + 1 : -1;
     const hit = seen.map((one, n) => (n !== twin && (one.journal?.includes('UNREADABLE') || one.empty) ? n : -1)).filter(n => n >= 0);
+    if (hit.length && CLEAN.includes(name)) { red++; say(`${name}: LEAVES AN UNFINISHED RECORD where it should repair it: from byte ${ranges(hit)}`); }
     if (twin >= 0 && seen[twin].raw > synced) {
       const path = join(DIR, `${name}-twin`);
       cpSync(store, path, { recursive: true }); truncateSync(join(path, 'records.log'), promised + twin); truncateSync(join(path, 'records.log'), log.length + 5000);
@@ -194,7 +243,7 @@ for (const image of images) {
     let answer; try { answer = JSON.parse(got.stdout.trim().split('\n').at(-1)); } catch { answer = { bad: `no answer: ${got.stderr.slice(-200)}` }; }
     const short = answer.bad ?? answer.failed ?? (answer.unreadable ? `opens, everything promised is there, but can't be read: ${JSON.stringify(answer.unreadable)}` : 'right');
     say(`${name}, ${word}: ${short.slice(0, 400)}`);
-    if (cut && short !== 'right') red++;
+    if ((cut || CLEAN.includes(name)) && short !== 'right') { red++; say(`${name}: NOT RIGHT, ${word}`); }
     gone(path);
   }
 }
