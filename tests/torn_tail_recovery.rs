@@ -6,8 +6,8 @@
 //! (history, checkpoints, lessons pointers) offline after any unclean kill.
 
 use chronicle::{
-    BranchId, PayloadEncoding, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store,
-    StoreConfig, StoreError,
+    BranchId, FieldIndexKind, PayloadEncoding, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy,
+    Store, StoreConfig, StoreError,
 };
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -40,7 +40,7 @@ fn create_store_with_records(store_path: &Path, n: u64) {
 /// The store's files at `to` as a process that dies now leaves them, but with `log` as the log.
 fn with_log(store: &Path, to: &Path, log: &[u8]) -> StoreConfig {
     std::fs::create_dir_all(to.join("blobs")).unwrap();
-    for file in ["MANIFEST", "state.bin", "state-indexes.bin", "branches.bin"] {
+    for file in ["MANIFEST", "state.bin", "state.journal", "state-indexes.bin", "branches.bin"] {
         if store.join(file).exists() {
             std::fs::copy(store.join(file), to.join(file)).unwrap();
         }
@@ -51,6 +51,263 @@ fn with_log(store: &Path, to: &Path, log: &[u8]) -> StoreConfig {
 
 fn log_of(store: &Path) -> Vec<u8> {
     std::fs::read(store.join("records.log")).unwrap()
+}
+
+/// What the open says when it refuses, having left the log as it was. It
+/// always says how to copy the store again.
+fn refusal(config: &StoreConfig) -> String {
+    let log = log_of(&config.path);
+    let refused = Store::open(config.clone()).err().expect("the open is refused");
+    assert!(matches!(refused, StoreError::Corruption(_)), "{refused}");
+    assert_eq!(log_of(&config.path), log, "a refused open leaves the log as it was");
+    let said = refused.to_string();
+    assert!(said.contains("cut nothing off the log") && said.contains("close the store and copy all of it again"), "{said}");
+    said
+}
+
+fn missing(store: &Store) -> Option<String> {
+    store.recovery().and_then(|report| report.missing)
+}
+
+fn missing_branches(store: &Store) -> Vec<(BranchId, u64)> {
+    store.recovery().map_or(Vec::new(), |report| report.missing_branches)
+}
+
+fn register(store: &Store, id: &str, strategy: StateStrategy) {
+    store.register_state(StateRegistration { id: id.into(), strategy, initial_value: None }).unwrap();
+}
+
+#[test]
+fn an_open_without_saved_records_says_so_once() {
+    [false, true].into_iter().for_each(says_so_once);
+}
+
+fn says_so_once(journaled: bool) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    if journaled {
+        register(&store, "list", StateStrategy::List);
+    }
+    let append = |text: &str| store.append(RecordInput::raw("message", text.as_bytes().to_vec())).unwrap();
+    append("on main");
+    store.create_branch("never written", None).unwrap();
+    store.create_branch("side", None).unwrap();
+    store.switch_branch("side").unwrap();
+    append("on side");
+    let before = log_of(&path).len();
+    append("promised");
+    store.checkpoint().unwrap();
+    let promised = log_of(&path).len();
+    append("not synced");
+    let log = log_of(&path);
+
+    let side = "the last 1 of branch 'side', after its sequence 2";
+    let both = "the last 1 of branch 'main', after its sequence 0; the last 2 of branch 'side', after its sequence 1";
+    for (what, len, head, says) in [
+        ("whole", log.len(), 4, None),
+        ("torn", log.len() - 3, 3, None),
+        ("promised", promised, 3, None),
+        ("cut in it", promised - 3, 2, Some(side)),
+        ("cut before it", before, 2, Some(side)),
+        ("cut to nothing", 0, 1, Some(both)),
+    ] {
+        let copy = with_log(&path, &dir.path().join(what), &log[..len]);
+        let opened = Store::open(copy.clone()).unwrap();
+        let side = opened.list_branches().into_iter().find(|branch| branch.name == "side").unwrap();
+        assert_eq!(side.head, Sequence(head), "{what}");
+        let log = copy.path.join("records.log");
+        let says = says.map(|says| format!("{} lacks records that a sync had saved: {says}", log.display()));
+        assert_eq!(missing(&opened), says, "{what}");
+        drop(opened);
+        assert_eq!(missing(&Store::open(copy).unwrap()), None, "{what}: said once");
+    }
+}
+
+/// A copy made file by file while a program writes and syncs opens, whatever
+/// the order, unless `state.bin` names a change that came after the log. A
+/// search finds what the copy holds.
+#[test]
+fn a_copy_of_a_store_in_use_opens_as_of_its_log() {
+    for n in 0..24 {
+        let mut left = vec!["state.bin", "state-indexes.bin", "branches.bin", "records.log"];
+        let order: Vec<&str> = [n / 6, n / 2 % 3, n % 2, 0].into_iter().map(|at| left.remove(at)).collect();
+        for changes_state in [false, true] {
+            let what = format!("{order:?}, changes_state: {changes_state}");
+            let dir = TempDir::new().unwrap();
+            let (path, to) = (dir.path().join("store"), dir.path().join("copy"));
+            let store = Store::create(config(&path)).unwrap();
+            register(&store, "mode", StateStrategy::Snapshot);
+            store.update_state("mode", StateOperation::Set(b"first".to_vec())).unwrap();
+            register(&store, "notes", StateStrategy::AppendLog { delta_snapshot_every: 100, full_snapshot_every: 10 });
+            let note = || {
+                store.update_state("notes", StateOperation::Append(br#"{"tag":"a"}"#.to_vec())).unwrap();
+            };
+            let tagged = |store: &Store| store.query_state_index_eq("notes", "/tag", "a", None, None).unwrap();
+            note();
+            store.register_state_field_index("notes", "/tag", FieldIndexKind::String).unwrap();
+            std::fs::create_dir_all(to.join("blobs")).unwrap();
+            std::fs::copy(path.join("MANIFEST"), to.join("MANIFEST")).unwrap();
+            let mut at_log = None;
+            for &file in &order {
+                store.append(RecordInput::raw("message", b"while it is copied".to_vec())).unwrap();
+                if changes_state {
+                    store.update_state("mode", StateOperation::Set(file.as_bytes().to_vec())).unwrap();
+                    note();
+                }
+                store.sync().unwrap();
+                std::fs::copy(path.join(file), to.join(file)).unwrap();
+                if file == "records.log" {
+                    at_log = Some((store.current_branch().head, store.get_state("mode").unwrap(), tagged(&store)));
+                }
+            }
+            let place = |name: &str| order.iter().position(|file| *file == name).unwrap();
+            let after_log = |name: &str| place(name).saturating_sub(place("records.log"));
+            if changes_state && after_log("state.bin") > 0 {
+                let said = refusal(&config(&to));
+                let how_many = after_log("branches.bin") > 0;
+                assert_eq!((said.contains("the last "), said.contains("state '")), (how_many, !how_many), "{what}: {said}");
+                continue;
+            }
+            let opened = Store::open(config(&to)).unwrap();
+            let as_opened = (opened.current_branch().head, opened.get_state("mode").unwrap(), tagged(&opened));
+            assert_eq!(Some(as_opened), at_log, "{what}");
+            let lost = after_log("branches.bin") * if changes_state { 3 } else { 1 };
+            let said = missing(&opened);
+            assert_eq!(said.is_some(), lost > 0, "{what}: {said:?}");
+            assert!(said.map_or(true, |said| said.contains(&format!("the last {lost} of branch 'main'"))), "{what}");
+        }
+    }
+}
+
+/// The order README gives under "Copying a store", while branches are made.
+#[test]
+fn a_copy_in_the_order_readme_gives_names_the_branches_made_meanwhile() {
+    for journaled in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let (path, to) = (dir.path().join("store"), dir.path().join("copy"));
+        let store = Store::create(config(&path)).unwrap();
+        register(&store, "mode", StateStrategy::Snapshot);
+        if journaled {
+            register(&store, "list", StateStrategy::List);
+        }
+        // So much that the closing store saves the log's index.
+        store.append(RecordInput::raw("message", vec![b'x'; 2 << 20])).unwrap();
+        drop(store);
+        let store = Store::open(config(&path)).unwrap();
+        let set = |to: String| store.update_state("mode", StateOperation::Set(to.into_bytes())).unwrap();
+        std::fs::create_dir_all(to.join("blobs")).unwrap();
+        let meanwhile = ["state.bin", "state.journal", "state-indexes.bin", "records.idx", "records.rows", "records.log"];
+        let mut at_log = None;
+        for file in ["branches.bin"].into_iter().chain(meanwhile).chain(["MANIFEST"]) {
+            set(format!("main before {file}"));
+            let branch = format!("made before {file}");
+            store.create_branch(&branch, None).unwrap();
+            store.switch_branch(&branch).unwrap();
+            set(format!("branch before {file}"));
+            store.switch_branch("main").unwrap();
+            store.sync().unwrap();
+            if path.join(file).exists() {
+                std::fs::copy(path.join(file), to.join(file)).unwrap();
+            }
+            if file == "records.log" {
+                at_log = Some((store.current_branch().head, store.get_state("mode").unwrap()));
+            }
+        }
+        assert_eq!(to.join("state.journal").exists(), journaled);
+        let opened = Store::open(config(&to)).unwrap();
+        assert!(opened.stats().unwrap().log_checked_from > 0, "the copied index is used");
+        assert_eq!(Some((opened.current_branch().head, opened.get_state("mode").unwrap())), at_log);
+        assert_eq!(missing(&opened), None);
+        let made: Vec<_> = opened.list_branches().into_iter().filter(|branch| branch.name != "main").collect();
+        assert_eq!(made.len(), 1);
+        assert_eq!(opened.get_state_on(made[0].id, "mode").unwrap(), Some(b"branch before branches.bin".to_vec()));
+        let after = made[0].id.0 + 1;
+        let expected: Vec<_> = (after..after + meanwhile.len() as u64).map(|id| (BranchId(id), 1)).collect();
+        assert_eq!(missing_branches(&opened), expected);
+    }
+}
+
+/// An older `branches.bin` under a newer log, as a disk that lost its last
+/// save leaves it. The records of a deleted branch stay in the log too.
+#[test]
+fn a_branch_made_after_branches_bin_was_saved_is_named_once() {
+    for journaled in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store");
+        let store = Store::create(config(&path)).unwrap();
+        if journaled {
+            register(&store, "list", StateStrategy::List);
+        }
+        let branch = |name: &str, records: u64| {
+            let id = store.create_branch(name, None).unwrap().id;
+            store.switch_branch(name).unwrap();
+            (0..records).for_each(|_| drop(store.append(RecordInput::raw("message", b"text".to_vec())).unwrap()));
+            store.switch_branch("main").unwrap();
+            (id, records)
+        };
+        branch("deleted", 2);
+        store.delete_branch("deleted").unwrap();
+        store.checkpoint().unwrap();
+        let older = std::fs::read(path.join("branches.bin")).unwrap();
+        let (first, empty, last) = (branch("first", 3), branch("empty", 0), branch("last", 1));
+        store.checkpoint().unwrap();
+
+        let whole = with_log(&path, &dir.path().join("whole"), &log_of(&path));
+        assert!(Store::open(whole).unwrap().recovery().is_none(), "a deleted branch isn't missing");
+        let copy = with_log(&path, &dir.path().join("copy"), &log_of(&path));
+        std::fs::write(copy.path.join("branches.bin"), older).unwrap();
+        let opened = Store::open(copy.clone()).unwrap();
+        assert_eq!(missing_branches(&opened), [first, last]);
+        assert_eq!((missing(&opened), opened.list_branches().len()), (None, 1));
+        let next = opened.create_branch("next", None).unwrap().id;
+        assert!(next > first.0.max(empty.0).max(last.0), "{next:?} was given out before");
+        drop(opened);
+        assert!(Store::open(copy).unwrap().recovery().is_none(), "said once");
+    }
+}
+
+/// The way README gives under "Missing saved records".
+#[test]
+fn a_refused_store_opens_by_hand_with_what_its_log_still_holds() {
+    opens_by_hand(StateStrategy::AppendLog { delta_snapshot_every: 3, full_snapshot_every: 2 });
+    opens_by_hand(StateStrategy::List);
+}
+
+fn opens_by_hand(list: StateStrategy) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let item = |store: &Store, n: u64| {
+        store.update_state("items", StateOperation::Append(n.to_string().into_bytes())).unwrap();
+    };
+    let store = Store::create(config(&path)).unwrap();
+    register(&store, "items", list);
+    (0..5).for_each(|n| item(&store, n));
+    store.checkpoint().unwrap();
+    let backup = with_log(&path, &dir.path().join("backup"), &log_of(&path)).path;
+    (5..10).for_each(|n| item(&store, n));
+    let (whole, head) = (log_of(&path).len(), store.current_branch().head);
+    item(&store, 10);
+    store.checkpoint().unwrap();
+
+    let config = with_log(&path, &dir.path().join("damaged"), &log_of(&path)[..whole + 20]);
+    refusal(&config);
+    if config.path.join("state.journal").exists() {
+        std::fs::rename(config.path.join("state.journal"), dir.path().join("moved out")).unwrap();
+    }
+    for file in ["state.bin", "state.journal", "state-indexes.bin", "branches.bin"] {
+        if backup.join(file).exists() {
+            std::fs::copy(backup.join(file), config.path.join(file)).unwrap();
+        }
+    }
+    let opened = Store::open(config.clone()).unwrap();
+    assert_eq!(opened.recovery().unwrap().dropped_bytes, 20);
+    assert_eq!(opened.current_branch().head, head);
+    assert_eq!(opened.get_state("items").unwrap(), Some(b"[0,1,2,3,4,5,6,7,8,9]".to_vec()));
+    (20..25).for_each(|n| item(&opened, n));
+    drop(opened);
+    let items = b"[0,1,2,3,4,5,6,7,8,9,20,21,22,23,24]".to_vec();
+    assert_eq!(Store::open(config).unwrap().get_state("items").unwrap(), Some(items));
 }
 
 /// A power cut can bring back what wasn't synced as zeros. What is left of a
@@ -370,11 +627,11 @@ fn stale_next_id_does_not_reissue_branch_id_over_durable_records() {
     //    still holds BranchId(2)'s three durable records.
     std::fs::write(&branches_path, &baseline_branches).unwrap();
 
-    // 4. Reopen. Reconciliation must clamp next_id above BranchId(2) and flag it
-    //    as orphaned.
+    // 4. Reopen. Reconciliation must clamp next_id above BranchId(2), and the
+    //    open names it with its three records. The log itself lacks nothing.
     let store = Store::open_or_create(config(&store_path)).unwrap();
-    let recovery = store.recovery();
-    assert!(recovery.is_none(), "log tail was intact; only metadata was rolled back");
+    assert_eq!(missing_branches(&store), [(BranchId(2), 3)]);
+    assert_eq!(missing(&store), None);
 
     // 5. The next branch MUST NOT reuse the dead BranchId(2) — it gets BranchId(3).
     let reborn = store.create_branch("other", None).unwrap();

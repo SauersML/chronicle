@@ -893,11 +893,12 @@ fn updates_on_a_branch_missing_from_branches_bin_are_not_replayed() {
 
     // It stays past the checkpoint, and counted, until a state update moves
     // the checkpoint past it.
-    for _ in 0..2 {
+    for missing_branches in [vec![(BranchId(7), 1)], Vec::new()] {
         let store = open_store(dir.path()).unwrap();
         assert_eq!(store.list_branches().len(), 1);
         assert_eq!(value(&store, "items"), json!([0]));
         let report = store.recovery().unwrap();
+        assert_eq!(report.missing_branches, missing_branches, "said until the first save");
         assert_eq!(report.updates_on_missing_branches, 1);
         assert_eq!(report.dropped_bytes, 0);
         assert!(report.unregistered_states.is_empty());

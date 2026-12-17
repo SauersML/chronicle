@@ -3,7 +3,9 @@
 //! grown as large. Whatever stops it, an open finds what a store without a
 //! journal finds, or refuses.
 
-use chronicle::{StateOperation, StateRegistration, StateSelection, StateStrategy, Store, StoreConfig, StoreError};
+use chronicle::{
+    BranchId, StateOperation, StateRegistration, StateSelection, StateStrategy, Store, StoreConfig, StoreError,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -516,7 +518,10 @@ fn files_that_dont_belong_together_are_refused() {
     let refusal = |what: &str, change: &dyn Fn(&Path)| {
         let copy = killed(&path, &dir.path().join(what));
         change(&copy);
+        let log = [read(&copy, "records.log"), b"torn".to_vec()].concat();
+        fs::write(copy.join("records.log"), &log).unwrap();
         let refused = Store::open(config(&copy)).err().unwrap_or_else(|| panic!("{what}: opened"));
+        assert!(read(&copy, "records.log") == log, "{what}: a refused open leaves the log as it was");
         if let Some((_, file)) = what.split_once("a changed byte in ") {
             assert!(matches!(refused, StoreError::Corruption(_)), "{what}: {refused}");
             assert!(refused.to_string().contains(&format!("{file} is damaged")), "{what}: {refused}");
@@ -663,6 +668,9 @@ fn files_from_different_moments_read_right_or_ask_for_a_new_copy() {
             }
         };
         opened += 1;
+        // The new branch, which one update was made on.
+        let missing = if from[0] >= 2 && from[3] < 2 { vec![(BranchId(3), 1)] } else { Vec::new() };
+        assert_eq!(store.recovery().map_or(Vec::new(), |found| found.missing_branches), missing, "{what}");
         for (branch, found) in values(&store) {
             // The branch as the log has it: when it was made, or at the log's end.
             let shows = |(_, values): &(PathBuf, Values)| values.get(&branch).cloned();

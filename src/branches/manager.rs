@@ -27,12 +27,12 @@ pub struct HeadReconciliation {
 pub struct ReconciliationReport {
     /// Per-branch head corrections (empty when every head already agreed).
     pub head_fixes: Vec<HeadReconciliation>,
-    /// BranchIds the durable log holds records for but that are absent from
-    /// `branches.bin` — orphaned records left by a branch that was created and
-    /// written to, then lost before its metadata was flushed. Their records
-    /// remain in the log but the branch is unreachable; `next_id` is clamped
-    /// above them so a future `create_branch` can never re-issue the id and
-    /// adopt them as ghosts.
+    /// Branches the durable log holds records of and `branches.bin` was saved
+    /// before, lowest first: orphaned records of a branch that was created and
+    /// written to, and whose metadata was lost. The branch is unreachable;
+    /// `next_id` is clamped above them so a future `create_branch` can never
+    /// re-issue the id and adopt them as ghosts. A deleted branch isn't one:
+    /// `branches.bin` has given out its id.
     pub orphaned_branch_ids: Vec<BranchId>,
 }
 use std::fs::File;
@@ -364,17 +364,14 @@ impl BranchManager {
         }
 
         // Clamp `next_id` above every BranchId present in the durable log, and
-        // flag ids the log holds but `branches.bin` doesn't (orphaned records).
-        // Because branches and `next_id` are serialised together in one file,
-        // any id in the log at or above `next_id` is necessarily one that never
-        // reached `branches.bin` — the reissue-danger case.
-        for &branch_id in log_max_seq.keys() {
-            if branch_id.0 >= index.next_id {
-                index.next_id = branch_id.0 + 1;
-            }
-            if !index.branches.contains_key(&branch_id) {
-                report.orphaned_branch_ids.push(branch_id);
-            }
+        // flag the ones it changes for (orphaned records). Because branches
+        // and `next_id` are serialised together in one file, any id in the log
+        // at or above `next_id` is necessarily one that never reached
+        // `branches.bin` — the reissue-danger case.
+        report.orphaned_branch_ids = log_max_seq.keys().copied().filter(|id| id.0 >= index.next_id).collect();
+        report.orphaned_branch_ids.sort();
+        if let Some(last) = report.orphaned_branch_ids.last() {
+            index.next_id = last.0 + 1;
         }
 
         report

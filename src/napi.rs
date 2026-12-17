@@ -306,6 +306,24 @@ pub struct JsRecoveryReport {
     /// checkpoint doesn't hold, which open didn't replay, since nothing can
     /// read that branch: an earlier release saved a branch only at sync.
     pub updates_on_missing_branches: i64,
+    /// Each branch that the log holds records of and that was made after
+    /// `branches.bin` was saved, so that nothing can read them: the disk
+    /// brought back an older `branches.bin`, or the store was put together
+    /// from files of different times. A damaged branch number in a record
+    /// from an earlier release also shows here.
+    pub missing_branches: Vec<JsMissingBranch>,
+    /// One sentence on the records that a sync had saved and the log lacks:
+    /// how many on which branch. Absent when none are missing.
+    pub missing: Option<String>,
+}
+
+/// A branch that `branches.bin` doesn't hold though the log has records of it.
+#[napi(object)]
+pub struct JsMissingBranch {
+    /// The branch's `id`, since its name is lost.
+    pub id: String,
+    /// How many records of it the log holds.
+    pub records: i64,
 }
 
 /// A state whose updates `open` replayed without a registration.
@@ -827,8 +845,9 @@ impl JsStore {
     /// Returns a report when `open` truncated a torn/partial tail record
     /// (crash during append), replayed updates for a state with no
     /// registration, skipped records typed `state_update` that don't decode
-    /// as state updates, or passed over updates on a branch the store never
-    /// saved, and `null` when none of these happened. A report doesn't by
+    /// as state updates, passed over updates on a branch the store never
+    /// saved, or found saved records or whole branches missing, and `null`
+    /// when none of these happened. A report doesn't by
     /// itself mean a tail was torn: `droppedBytes` is 0 when nothing was. Nor
     /// does a state with no registration mean damage: a state written without
     /// one is named whenever its updates are replayed. Lets JS callers detect
@@ -850,6 +869,15 @@ impl JsStore {
                 .collect(),
             undecodable_state_updates: r.undecodable_state_updates as i64,
             updates_on_missing_branches: r.updates_on_missing_branches as i64,
+            missing_branches: r
+                .missing_branches
+                .into_iter()
+                .map(|(id, records)| JsMissingBranch {
+                    id: id.0.to_string(),
+                    records: records as i64,
+                })
+                .collect(),
+            missing: r.missing,
         }))
     }
 

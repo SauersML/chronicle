@@ -374,7 +374,7 @@ fn a_store_whose_own_recovery_emptied_its_log_opens_again() {
 }
 
 #[test]
-fn a_log_whose_only_record_is_torn_keeps_the_torn_tail_words() {
+fn a_log_whose_only_record_is_torn_is_refused_and_keeps_what_is_left_of_it() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("store");
     closed_store(&path, |store| {
@@ -386,12 +386,9 @@ fn a_log_whose_only_record_is_torn_keeps_the_torn_tail_words() {
     file.set_len(5).unwrap();
     drop(file);
 
-    let message = corruption(Store::open(config(&path)));
-    assert!(
-        message.contains("state metadata is newer than the durable log (torn tail or corrupt state.bin)"),
-        "{message}"
-    );
-    assert_eq!(fs::metadata(&log).unwrap().len(), 0);
-
-    assert_names_the_empty_log(&corruption(Store::open(config(&path))), &path, "state.bin, state-indexes.bin and branches.bin");
+    for _ in 0..2 {
+        let message = corruption(Store::open(config(&path)));
+        assert!(message.contains("the last 1 of branch 'main', after its sequence 0. "), "{message}");
+        assert_eq!(fs::metadata(&log).unwrap().len(), 5);
+    }
 }
