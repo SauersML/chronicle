@@ -34,8 +34,9 @@ export function counted(store) {
 }
 /**
  * The whole records from the front up to the first that isn't one: the frame, and the checksum. The releases take it over the content.
- * Where byte 5 is 1 it covers everything before it, the header too (`sealed`). A record that only fits the older rule there is one with a
- * damaged byte 5, as long as none of the newer kind came before.
+ * Where byte 5 is 1 it covers everything before it, the header too (`sealed`). Behind the first of these all are of that kind. Before
+ * it, a record that only fits the older rule is one with a damaged byte 5,
+ * unless it is empty and zeros follow: then it is the front of a newer one.
  */
 export function walk(log) {
   const all = [];
@@ -48,12 +49,30 @@ export function walk(log) {
     for (let list = 0; list < 2 && end !== null; list++) end = end + 2 <= log.length ? end + 2 + 8 * log.readUInt16LE(end) : null;
     if (end === null || end + 4 > log.length) break;
     const checksum = log.readUInt32LE(end), sealed = log[from + 5] === 1 && crc32(log.subarray(from, end)) === checksum;
-    if (!sealed && ((log[from + 5] === 1 && newer) || crc32(log.subarray(named + 5, named + 5 + length)) !== checksum)) break;
+    if (!sealed && (newer || crc32(log.subarray(named + 5, named + 5 + length)) !== checksum)) break;
+    if (!sealed && log[from + 5] === 1 && !length && !log[end + 4]) break;
     newer ||= sealed;
     all.push({ at: from, named, end: end + 4, id: Number(log.readBigUInt64LE(from + 6)), sequence: Number(log.readBigUInt64LE(from + 14)), branch: Number(log.readBigUInt64LE(from + 22)), sealed, empty: !length, shell: !length && log[named] < 2 });
     from = end + 4;
   }
   return all;
+}
+/** The state change that branches.bin names behind its index while state.bin waits, and whether the log's whole records reach it. */
+export function change(path) {
+  const data = bytes(path, 'branches.bin'), at = data.length >= 21 ? 21 + Number(data.readBigUInt64LE(13)) : 0;
+  if (!at || data.length !== at + 16) return null;
+  const [branch, sequence] = [at, at + 8].map(spot => Number(data.readBigUInt64LE(spot)));
+  return { branch, sequence, there: walk(bytes(path, 'records.log')).some(one => one.branch === branch && one.sequence >= sequence) };
+}
+/** One file of a store, or nothing. */
+export const bytes = (path, name) => (existsSync(join(path, name)) ? readFileSync(join(path, name)) : Buffer.alloc(0));
+/** How a record begins whose checksum covers its header too. */
+export const SEALED = Buffer.from('REC\0\x01\x01', 'latin1');
+/** Before anybody opens it: does the MANIFEST name the newer kind of record, and what of the first one is there? */
+export function kind(path) {
+  const manifest = bytes(path, 'MANIFEST'), log = bytes(path, 'records.log'), whole = walk(log), end = whole.at(-1)?.end ?? 0;
+  return { named: manifest.length >= 13 && manifest[4] === 2 && Boolean(manifest.readBigUInt64LE(5) & 32n), some: log.includes(SEALED), whole: whole.some(record => record.sealed),
+    torn: log.subarray(end, end + SEALED.length).equals(SEALED) ? log.length - end : 0 };
 }
 /** Which of these records of the log as written are gone from what is left: not reached any more, or only their empty front is there, which is shorter. */
 export function gone(records, written, left) {

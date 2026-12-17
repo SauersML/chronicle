@@ -19,11 +19,11 @@ import { parseArgs } from 'node:util';
 import { acknowledged } from './drive.mjs';
 import { CALLS, MODES, follow, loneLogSyncs, parse, writeImage } from './images.mjs';
 import { settings } from './life.mjs';
-import { ANSWERS, ask, counted, counts, gone as goneOf, unclear, walk } from './truth.mjs';
+import { ANSWERS, ask, counted, counts, gone as goneOf, unclear, walk, kind } from './truth.mjs';
 
 const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, repairs: { type: 'string' }, ends: { type: 'boolean', default: false }, look: { type: 'string' }, first: { type: 'string', default: '0' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
-  kills: { type: 'string', default: '1000' }, hurts: { type: 'string', default: '60' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, lives: { type: 'string' }, times: { type: 'string', default: '8' }, keep: { type: 'string' }, reader: { type: 'string', default: 'close' }, wide: { type: 'boolean', default: false }, journal: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
+  kills: { type: 'string', default: '1000' }, hurts: { type: 'string', default: '60' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, untouched: { type: 'boolean', default: false }, refuses: { type: 'boolean', default: false }, lives: { type: 'string' }, times: { type: 'string', default: '8' }, keep: { type: 'string' }, reader: { type: 'string', default: 'close' }, wide: { type: 'boolean', default: false }, journal: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
 if (!o.dir || !o.build || !['age', 'kills', 'damage'].includes(what)) throw new Error('say age, kills or damage, --build and --dir');
 const BUILD = realpathSync(o.build);
 const FROM = o.from ? realpathSync(o.from) : null;
@@ -439,13 +439,13 @@ async function kills() {
   if (lost) say(`of the ${lost} BAD, ${silent} opened, and something synced was missing or wrong; the others refuse to open`);
   // Leaving out the syncs of the log alone has one meaning: a promised write is missing in a store that opens. Any other red proves nothing here.
   if (o.broken === 'lonelog') {
-    const could = Object.keys(rested).filter(kind => rested[kind]), good = could.length > 0 && could.every(kind => proven[kind]) && !missed;
+    const could = Object.keys(rested).filter(kind => rested[kind]), good = could.length > 0 && could.every(kind => (o.refuses && kind === 'message' ? !proven.silent && proven.refused : proven[kind])) && !missed;
     say(`the log alone held a promised message in ${rested.message} images and a promised journal entry in ${rested.entry}${could.length === 2 || !o.journal ? '' : ', so only one kind can go missing this way in this build'}`);
     say(good ? `CONTROL as it should be: in a store that opens, a promised message was missing ${proven.message} times and a promised journal entry ${proven.entry} times, and the check noticed every loss` : `CONTROL FAILED: noticed a missing message ${proven.message} times, a missing journal entry ${proven.entry} times, and missed ${missed} losses`);
     process.exitCode = good ? 0 : 1;
     return;
   }
-  if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost && !missed ? 0 : 1; }
+  if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost && !missed && !(o.refuses && proven.silent) ? 0 : 1; }
   else { say(lost ? `K: ${lost} BAD` : tooFew.length ? 'K: NO RESULT, too little was checked' : 'K: always opened, nothing synced was missing'); if (lost || missed) process.exitCode = 1; }
   for (const one of tooFew) say(`TOO FEW CASES, ${one}`);
   if (tooFew.length) process.exitCode = 1;
@@ -505,6 +505,10 @@ async function power(images, plain) {
       if (BESIDE) copy(to, `${to}-beside`);
       if (o.keep) copy(to, `${to}-as-left`);
       if (o.ends && mode === 'hole') copy(to, `${to}-ends`);
+      const newer = kind(to);
+      if (newer.some) count('power', newer.torn ? 'the log ends in the front of a record of the newer kind' : 'the log holds records of the newer kind');
+      if (newer.some && !newer.named) note('power', { bad: 'a record of the newer kind, without the MANIFEST naming it' }, detail);
+      const logThere = join(to, 'records.log'), logWas = existsSync(logThere) ? readFileSync(logThere) : null;
       const [result, other] = await Promise.all([step('check', { module: BUILD, store: to, ...asked }), BESIDE ? step('check', { module: BESIDE, store: `${to}-beside`, ...asked }) : null]);
       // A build may keep what is left of a promised record that is damaged. On any other image it has nothing to keep.
       const rest = existsSync(to) && readdirSync(to).some(name => name.startsWith('records.log.cut-'));
@@ -514,6 +518,11 @@ async function power(images, plain) {
         const left = /^it does not open/.test(bad) || !existsSync(join(mended, 'records.log')) ? [] : walk(readFileSync(join(mended, 'records.log'))).filter(one => one.shell);
         if (half) count('power', `the empty front at the end is ${left.length ? 'STILL THERE' : /^it does not open/.test(bad) ? 'in a store that is refused' : 'gone'} after the repaired package opened it`);
         if (left.length) note('power', { bad: `an empty front is still in the log after the open, at byte ${left[0].at}` }, detail);
+      }
+      if (logWas && /^it does not open/.test(result.bad ?? '')) {
+        const same = readFileSync(logThere).equals(logWas);
+        count('power', `the refused open leaves the log ${same ? 'as it was' : 'CHANGED'}`);
+        if (!same && o.untouched) note('power', { bad: `the open refuses, and cut the log from ${logWas.length} to ${readFileSync(logThere).length} bytes` }, detail);
       }
       const lookWas = lookWrong;
       if (looked) judge(looked, o.look, to, { result, ahead, lost: lostHere, maybe, never: ahead === null }, detail);
@@ -534,6 +543,9 @@ async function power(images, plain) {
         count('power', `PROMISED BYTES GONE from the log${lone ? ' after a sync of the log alone' : ''}: ${refuses ? 'it refuses to open' : noticed ? 'it opens, and the check noticed' : 'it opens, and the check MISSED it'}`);
         // The two promises a host relies on: a message, which is a state change, and a journal entry, which no state shows.
         const message = /^it shows no moment.*messages on /.test(result.bad ?? ''), entry = Boolean(result.entriesGone);
+        if (refuses) proven.refused = (proven.refused ?? 0) + 1;
+        if (o.refuses && message) say(`SILENT: a promised message is gone, and the store opens: power ${detail}`);
+        if (message) proven.silent = (proven.silent ?? 0) + 1;
         if (lone && message) proven.message++;
         if (lone && entry) proven.entry++;
         if (message || entry) count('power', `of the opened ones, missing: ${[message && 'a promised message', entry && 'a promised journal entry'].filter(Boolean).join(' and ')}${/every state is right$/.test(result.bad) ? ' alone' : ''}`);
