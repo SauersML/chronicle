@@ -5,7 +5,8 @@ use chronicle::{RecordInput, StateOperation, StateRegistration, StateStrategy, S
 use serde_json::json;
 use std::time::Instant;
 
-const ENTRIES: usize = 17_500;
+/// 17,500 entries unless COLD_ENTRIES says otherwise.
+fn entries() -> usize { std::env::var("COLD_ENTRIES").map_or(17_500, |n| n.parse().unwrap()) }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -19,7 +20,7 @@ fn main() {
         // Every second entry is small (about 500 bytes), the others about 29.5 kB.
         let entry = |n: usize, len: usize| serde_json::to_vec(&json!({"n": n, "text": text[..len]})).unwrap();
         let mut list = vec![b'['];
-        for n in 0..ENTRIES {
+        for n in 0..entries() {
             if n > 0 { list.push(b','); }
             list.extend(entry(n, if n % 2 == 0 { 480 } else { 29_460 }));
         }
@@ -30,10 +31,10 @@ fn main() {
         for i in 0..changes {
             if beside > 0 { store.append(RecordInput::raw("other", vec![i as u8; beside])).unwrap(); }
             let op = if args[3] == "edits" {
-                let index = i * 7 % (ENTRIES / 2) * 2;
+                let index = i * 7 % (entries() / 2) * 2;
                 StateOperation::Edit { index, new_value: entry(index, 430 + i % 100) }
             } else {
-                StateOperation::Append(entry(ENTRIES + i, 14_960))
+                StateOperation::Append(entry(entries() + i, 14_960))
             };
             let t = Instant::now();
             store.update_state("l", op).unwrap();
@@ -60,7 +61,7 @@ fn main() {
         for what in ["cold", "warm"] {
             let t = Instant::now();
             let value = store.get_state("l").unwrap().unwrap();
-            println!("{what} read of {} MB: {} ms, checksum {:08x}", value.len() / 1_000_000, t.elapsed().as_millis(),
+            println!("{what} read of {:.2} MB: {:.1} ms, checksum {:08x}", value.len() as f64 / 1e6, t.elapsed().as_secs_f64() * 1e3,
                 value.iter().fold(0u32, |sum, &b| sum.rotate_left(5) ^ u32::from(b)));
             store.clear_state_caches();
         }

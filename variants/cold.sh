@@ -1,7 +1,7 @@
-# One store by each rule, read from an empty disk cache by today's read, by the one that loads the stretch first (ahead) and by
-# the one that loads by gaps (back). $1: the folder for the stores. $2: edits or appends. $3: bytes of other records beside each change.
+# First reads from an empty disk cache, by today's reading (main) and by a log that loads ahead by gaps (back).
+# $1: the folder for the stores.
 set -u
-for v in main long ahead stretch nodelta back; do bash variants/use.sh $v
+for v in main stretch back; do bash variants/use.sh $v
   CARGO_TARGET_DIR=t-$v cargo build --release --example cold_list 2>&1 | grep -E '^error|^  *-->|^warning: unused' ; done
 python3 - "$1/x" <<'PY'
 import os, subprocess, sys, time
@@ -33,10 +33,11 @@ PY
 }
 gone() { python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1])' "$1"; }
 one() { echo "== $2 $3, $4 bytes beside each, rule $1"; ./t-$1/release/examples/cold_list build "$W/s" "$2" "$3" "$4"
-  for r in main ahead back main ahead back; do read_cold $r "$W/s"; done; gone "$W/s"; }
+  for r in main back main back main back; do read_cold $r "$W/s"; done; gone "$W/s"; }
 W=$1
-echo "#### just before the next copy under today's rules (the same store for all of them)"
-one main "$2" 16300 "$3"
-echo "#### after 60,000 changes"
-for w in main long stretch; do one $w "$2" 60000 "$3"; done
-if [ "$2" = appends ]; then one nodelta "$2" 60000 "$3"; fi
+echo "#### a table of 120 kB as the patches would leave it: 256 changes"
+export COLD_ENTRIES=8
+for beside in 7000 200000; do one main edits 256 $beside; done
+unset COLD_ENTRIES
+echo "#### a list of 260 MB with 20,000 changes behind its last copy"
+for beside in 0 4000 20000; do one stretch edits 20000 $beside; done
