@@ -15,8 +15,6 @@ jobs:
       N: 100
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --lib --test patches --test convert --no-fail-fast
+      - run: cargo test --tests --no-fail-fast
       - if: always()
         run: df -h . && nproc && free -g | head -2 && bash .github/aged.sh
-      - if: always()
-        run: cargo test --tests --no-fail-fast

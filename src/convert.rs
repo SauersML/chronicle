@@ -63,7 +63,8 @@ pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
 /// MANIFEST until it is complete, so nothing opens it before. A run that
 /// stopped goes on where it was.
 pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
-    let lock = OpenOptions::new().read(true).write(true).open(from.join("LOCK"))?;
+    // A copy that nothing opened yet has no such file.
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(from.join("LOCK"))?;
     lock.try_lock_exclusive().map_err(|_| StoreError::Locked)?;
     let features = Store::verify_manifest(from)?;
     refuse_a_store(to)?;

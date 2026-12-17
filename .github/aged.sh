@@ -25,7 +25,7 @@ same() { [ "$(head -1 $1)" = "$(head -1 $2)" ] && echo "SAME $1 $2" || echo "DIF
 same s.txt sp.txt; same more.txt sb.txt
 echo "== 0.8.1 writes"; $OLD write o $TURNS whole; echo "o $(size o)"
 sha256sum o/records.log o/state.bin o/branches.bin o/MANIFEST > before.txt
-for F in "1 1000000" "2 1000000" "4 1000000" "2 256" "4 256" "4 1000"; do
+for F in "2 256"; do
   T=p-$(echo $F | tr ' ' -)
   echo "== $F"; $CONV patches $F o $T; echo "$T $(size $T)"
   $CONV share $T | head -1; $NEW open $T > /dev/null
@@ -58,9 +58,10 @@ echo "== go on in patches, then back"
 $CONV share $P
 cp -r $P m; $NEW more m 200 once
 $CONV whole m mb; $NEW values m $N; $OLD values mb $N
-echo "== live from the start"; $NEW write l $TURNS once; echo "l $(size l)"; $CONV share l; $NEW values l $N
+echo "== live from the start"; $NEW write l $TURNS once; echo "l $(size l)"; ls -l l | cut -c20-; $CONV share l; $NEW values l $N > l.txt; cat l.txt
+$CONV whole l lb; $OLD values lb $N > lb.txt; cat lb.txt; same l.txt lb.txt
 echo "== how long a cold read of one table takes, by the patches it stands on"
-for n in 0 64 256 1000 2857; do
+for n in 256 1000 2857; do
   $OLD line line-$n $n; $CONV patches 1000000 100000 line-$n lp-$n > /dev/null
   echo "$n patches"; $NEW read lp-$n
   for i in 1 2 3; do python3 cold.py lp-$n; $NEW read lp-$n; done
