@@ -473,6 +473,7 @@ async function power(images, plain) {
     } });
     for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i, half, alone, lone, gone }) => {
       count('power', 'images');
+      if (existsSync(join(to, 'state.journal'))) count('power', 'with a state.journal');
       if (half) { count('power', 'the log ends in an unfinished record that passes for a whole one'); say(`ENDS UNFINISHED: life ${n}, call ${i}, unsynced part ${mode}, type ${half}`); }
       if (lone) count('power', 'cut after a promise that the log alone holds');
       for (const what of alone) { count('power', `the log alone holds a promised ${what}`); rested[what === 'message' ? 'message' : 'entry']++; }
@@ -481,6 +482,8 @@ async function power(images, plain) {
       if (o.keep) copy(to, `${to}-as-left`);
       if (o.ends && mode === 'hole') copy(to, `${to}-ends`);
       const [result, other] = await Promise.all([step('check', { module: BUILD, store: to, ...asked }), BESIDE ? step('check', { module: BESIDE, store: `${to}-beside`, ...asked }) : null]);
+      // A build may keep what is left of a promised record that is damaged. On any other image it has nothing to keep.
+      const rest = existsSync(to) && readdirSync(to).some(name => name.startsWith('records.log.cut-'));
       wipe(to);
       wipe(`${to}-beside`);
       if (o.keep) {
@@ -504,8 +507,9 @@ async function power(images, plain) {
         if (!refuses) count('power', result.behind ? 'of the opened ones, the newest record number is below the promised one' : 'of the opened ones, NO lower record number');
         if (!noticed) { missed++; say(`MISSED power ${detail}`); }
       }
-      if (result.tells) { count('power', `it says that something saved is missing, and promised bytes are ${gone ? 'gone' : 'NOT gone'}`); if (!gone) say(`SAYS MISSING without a loss: power ${detail}: ${result.tells}`); }
-      else if (gone && !/^it does not open/.test(result.bad ?? '')) count('power', 'promised bytes are gone, it opens and says nothing');
+      if (result.tells) { count('power', `it says that something saved is missing, and promised bytes are ${gone ? 'gone' : 'NOT gone'}`); if (!gone) note('power', { bad: `it says that something saved is missing, and nothing is: ${result.tells}` }, detail); }
+      if (rest) { count('power', `it keeps the rest of a damaged record, and promised bytes are ${gone ? 'gone' : 'NOT gone'}`); if (!gone) note('power', { bad: 'it keeps the rest of a record, and nothing promised is damaged' }, detail); }
+      if (!result.tells && gone && !/^it does not open/.test(result.bad ?? '')) count('power', 'promised bytes are gone, it opens and says nothing');
       if (other) { const [here, there] = [result, other].map(one => !/^it does not open/.test(one.bad ?? '')); if (here !== there) { count('power', here ? 'opens here, refused by the other package' : 'refused here, opens in the other package'); say(`ONE OPENS, ONE REFUSES: power ${detail}: ${(here ? other : result).bad.slice(0, 200)}`); } }
       if (!compare('power', result, other, detail)) return;
       if (mode === 'hole' && result.bad?.startsWith('it does not open')) {
