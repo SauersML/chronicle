@@ -742,6 +742,11 @@ impl BranchManager {
         self.save_selecting(current_id)
     }
 
+    /// The ID the next new branch gets.
+    pub(crate) fn next_id(&self) -> u64 {
+        self.index.read().next_id
+    }
+
     /// Whether the file is there as this manager last saved it.
     pub(crate) fn is_saved(&self) -> bool {
         self.checkpoint.saved_len(&self.path).is_some()

@@ -33,7 +33,8 @@ pub(crate) struct Checkpoint {
 #[derive(Debug)]
 struct SavedCheckpoint {
     path: PathBuf,
-    digest: [u8; 32],
+    /// `None` for a file this writer adopted.
+    digest: Option<[u8; 32]>,
     /// The caller's count of changes to the saved value, if it gave one
     /// (`save_versioned`): the same count again means the same bytes.
     version: Option<u128>,
@@ -62,7 +63,7 @@ impl SavedCheckpoint {
 }
 
 #[derive(Debug, PartialEq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     len: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -70,7 +71,7 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn read(metadata: Metadata) -> io::Result<Self> {
+    pub(crate) fn read(metadata: Metadata) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
@@ -119,6 +120,26 @@ impl Checkpoint {
             .as_ref()
             .filter(|previous| previous.still_published(path))
             .map(|previous| previous.stamp.len)
+    }
+
+    /// Take the file at `path` for this writer's own last save, if it is
+    /// still the one that had `stamp` when it was read. Syncs it and its name
+    /// first, as whoever wrote it may have died before that.
+    pub(crate) fn adopt(&self, path: &Path, stamp: FileStamp) -> io::Result<bool> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        if FileStamp::read(file.metadata()?)? != stamp {
+            return Ok(false);
+        }
+        file.sync_all()?;
+        sync_directory_of(path)?;
+        *self.saved.lock() = Some(SavedCheckpoint {
+            path: path.to_owned(),
+            digest: None,
+            version: None,
+            identity: Handle::from_file(file)?,
+            stamp,
+        });
+        Ok(true)
     }
 
     /// `save`, remembering that the bytes are the value at `version` (see
@@ -177,7 +198,7 @@ impl Checkpoint {
         let digest: [u8; 32] = hash.finalize().into();
         let mut saved = self.saved.lock();
         if let Some(previous) = saved.as_mut() {
-            if previous.digest == digest && previous.still_published(path) {
+            if previous.digest == Some(digest) && previous.still_published(path) {
                 // The same bytes under another count: remember the newer one,
                 // so the next `holds_version` of it skips the encoding.
                 if version.is_some() {
@@ -199,7 +220,7 @@ impl Checkpoint {
             if let Ok(stamp) = identity.as_file().metadata().and_then(FileStamp::read) {
                 *saved = Some(SavedCheckpoint {
                     path: path.to_owned(),
-                    digest,
+                    digest: Some(digest),
                     version,
                     identity,
                     stamp,

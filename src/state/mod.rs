@@ -10,6 +10,7 @@ mod field_index;
 mod logged_items;
 mod manager;
 mod operations;
+mod journal;
 mod places;
 mod tracked;
 
