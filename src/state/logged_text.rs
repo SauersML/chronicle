@@ -5,8 +5,9 @@
 //! mostly stands in the records between the two, and its patch can say where
 //! (`PatchStep::From`) instead of storing it again.
 
+use super::blob_text::name_blobs;
 use super::chain_walk::{ChainWalk, Reach, Step};
-use super::patch::{alone, apply, brought, check, with_entries, with_text, Blocks, Limits, Steps};
+use super::patch::{alone, apply, brought, check, named, size, with_sources, with_text, Blocks, Limits, Source, Steps};
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::types::{Patch, PatchStep, RecordId, StateOperation, StateUpdateRecord};
@@ -22,7 +23,7 @@ const FARTHEST: u64 = 1 << 20;
 
 impl Patch {
     /// `Patch::between`, which also names what the records from `offset` on
-    /// brought. `own` is the ID that its own record gets.
+    /// brought, and blobs. `own` is the ID that its own record gets.
     pub(crate) fn naming(
         log: &RecordLog,
         offset: u64,
@@ -43,8 +44,9 @@ impl Patch {
     ///
     /// It names what the patches since the last whole value named, and what
     /// that value named if it's such a patch too. Text that stands only in
-    /// them is stored again, so nothing names a patch or a whole value, and
-    /// damage to one ends here. So is what's left of a message (`mostly`).
+    /// them is stored again, or named where it's a blob's. So nothing names a
+    /// patch or a whole value, and damage to one ends here. What's left of a
+    /// message is stored again too (`mostly`).
     /// `None` where it would take as much as the value, or where a text can't
     /// be read.
     pub(crate) fn alone(self, log: &RecordLog, head: u64, own: RecordId) -> Option<Patch> {
@@ -64,30 +66,32 @@ impl Patch {
         }
         parts.reverse();
         let alone = Patch { steps: alone(parts).ok()?, patch_sum: 0, patches: 0, ..self };
-        let (read, lens) = with_entries(log, own, alone.clone()).ok()?;
+        let (read, lens) = with_sources(log, own, alone.clone()).ok()?;
         let mostly = mostly(&alone.steps, &lens);
         let mut out = Steps::default();
         for (step, text) in alone.steps.into_iter().zip(&read.steps) {
-            let keep = matches!(&step, PatchStep::From { record, .. } if mostly.contains(record));
+            let keep = named(&step).is_some_and(|(source, ..)| mostly.contains(&source));
             out.add(if keep { step } else { text.clone() });
         }
-        (out.size < alone.len && apply(&[], &[read]).is_ok()).then_some(Patch { steps: out.steps, ..alone })
+        let value = apply(&[], &[read]).ok()?;
+        let steps = name_blobs(log, &value, out.steps);
+        (steps.iter().map(size).sum::<u64>() < alone.len).then_some(Patch { steps, ..alone })
     }
 }
 
-/// The records of which `steps` take more than half of every entry. `lens`
-/// are the lengths of the entries that each record brought.
+/// The records and blobs of which `steps` take more than half of every text.
+/// `lens` are the lengths of the texts that each has.
 ///
 /// The others are what a value kept of a message that has left it, such as
 /// what every message starts with, or a passage that a summary quotes. For
 /// that the value shouldn't need its record. One checksum covers a record, so
 /// a message that has left counts too if it shares its record with one that
 /// hasn't.
-fn mostly(steps: &[PatchStep], lens: &HashMap<RecordId, Vec<u64>>) -> HashSet<RecordId> {
+fn mostly(steps: &[PatchStep], lens: &HashMap<Source, Vec<u64>>) -> HashSet<Source> {
     let mut parts: HashMap<_, Vec<Range<u64>>> = HashMap::new();
     for step in steps {
-        if let PatchStep::From { record, item, at, len } = step {
-            parts.entry((*record, *item)).or_default().push(*at..at + len);
+        if let Some((source, item, at, len)) = named(step) {
+            parts.entry((source, item)).or_default().push(at..at + len);
         }
     }
     let mut taken = |entry| {
@@ -101,13 +105,15 @@ fn mostly(steps: &[PatchStep], lens: &HashMap<RecordId, Vec<u64>>) -> HashSet<Re
         });
         new.sum::<u64>()
     };
-    let mut most = |record, lens: &[u64]| (0..).zip(lens).all(|(item, len)| *len == 0 || taken((record, item)) * 2 > *len);
-    lens.iter().filter(|(record, lens)| most(**record, lens)).map(|(record, _)| *record).collect()
+    let mut most = |source, lens: &[u64]| (0..).zip(lens).all(|(item, len)| *len == 0 || taken((source, item)) * 2 > *len);
+    lens.iter().filter(|(source, lens)| most(**source, lens)).map(|(source, _)| *source).collect()
 }
 
 /// What some records brought to the log, one entry behind the other.
 #[derive(Default)]
-pub(super) struct Entries {
+pub(super) struct Entries<'a> {
+    /// The log that they're from.
+    log: Option<&'a RecordLog>,
     bytes: Vec<u8>,
     entries: Vec<Entry>,
 }
@@ -119,11 +125,11 @@ struct Entry {
     at: Range<usize>,
 }
 
-impl Entries {
+impl<'a> Entries<'a> {
     /// Those of the records from `offset` on. Of two equal texts, the later
     /// one is found.
-    fn since(log: &RecordLog, offset: u64) -> Result<Self> {
-        let mut entries = Entries::default();
+    fn since(log: &'a RecordLog, offset: u64) -> Result<Self> {
+        let mut entries = Entries { log: Some(log), ..Entries::default() };
         for record in log.last_records(offset, FARTHEST)? {
             for (item, entry) in brought(&record).unwrap_or_default().iter().enumerate() {
                 entries.push(record.id, item as u32, entry);
@@ -137,6 +143,14 @@ impl Entries {
             let start = self.bytes.len();
             self.bytes.extend_from_slice(entry);
             self.entries.push(Entry { record, item, at: start..self.bytes.len() });
+        }
+    }
+
+    /// `steps`, which give `value`, with the blobs named that the log reads.
+    pub(super) fn name_blobs(&self, value: &[u8], steps: Vec<PatchStep>) -> Vec<PatchStep> {
+        match self.log {
+            Some(log) => name_blobs(log, value, steps),
+            None => steps,
         }
     }
 
@@ -180,11 +194,12 @@ impl Entries {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::patch::gives;
     use crate::types::{BranchId, RecordInput, Sequence};
     use proptest::prelude::*;
 
     /// Two of `texts` in each record, the first record being 10.
-    fn entries(texts: &[&[u8]]) -> Entries {
+    fn entries(texts: &[&[u8]]) -> Entries<'static> {
         let mut entries = Entries::default();
         for (i, text) in texts.iter().enumerate() {
             entries.push(RecordId(i as u64 / 2 + 10), i as u32 % 2, text);
@@ -256,11 +271,7 @@ mod tests {
             let text = new.windows(second.len()).position(|part| part == second).unwrap() + 7;
             let mut at = 0;
             for step in &patch.steps {
-                let (len, named) = match step {
-                    PatchStep::Copy(_, len) => (*len as usize, false),
-                    PatchStep::Insert(bytes) => (bytes.len(), false),
-                    PatchStep::From { len, .. } => (*len as usize, true),
-                };
+                let (len, named) = (gives(step) as usize, named(step).is_some());
                 assert!(named || at + len <= text || at >= text + same.len(), "{:?}", patch.steps);
                 at += len;
             }
@@ -301,7 +312,7 @@ mod tests {
     #[test]
     fn a_value_keeps_the_names_of_records_it_has_most_of() {
         let from = |record: u64, item, at, len| PatchStep::From { record: RecordId(record), item, at, len };
-        let kept = |steps: &[PatchStep], lens: &[u64]| mostly(steps, &HashMap::from([(RecordId(1), lens.to_vec())])).len() == 1;
+        let kept = |steps: &[PatchStep], lens: &[u64]| mostly(steps, &HashMap::from([(Source::Record(RecordId(1)), lens.to_vec())])).len() == 1;
         assert!(kept(&[from(1, 0, 0, 90)], &[100]));
         assert!(!kept(&[from(1, 0, 0, 50), PatchStep::Insert(b"x".to_vec())], &[100]));
         // Most of it, in two parts.

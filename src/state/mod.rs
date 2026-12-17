@@ -5,6 +5,7 @@
 //! of total events in the store.
 
 mod cache;
+mod blob_text;
 mod chain_walk;
 mod ended;
 mod field_index;

@@ -220,7 +220,7 @@ pub struct Store {
     pub(crate) index: Arc<RecordIndex>,
 
     /// Blob storage.
-    blobs: BlobStorage,
+    blobs: Arc<BlobStorage>,
 
     /// State manager.
     pub(crate) state: StateManager,
@@ -459,7 +459,8 @@ impl Store {
         // Initialize components
         let (log, index) = RecordLog::open_indexed(&config.path.join("records.log"), config.path.join("records.idx"))?;
         let log = Arc::new(log);
-        let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
+        let blobs = Arc::new(BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?);
+        log.read_blobs_from(Arc::clone(&blobs));
         // A blobs/ directory can outlive the rest of an earlier store (create
         // refuses only the store's data files), and hold staging files its
         // interrupted blob stores left. The lock is held, as at open.
@@ -555,7 +556,8 @@ impl Store {
             Ok(())
         })?;
         let log = Arc::new(log);
-        let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
+        let blobs = Arc::new(BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?);
+        log.read_blobs_from(Arc::clone(&blobs));
         blobs.remove_staging_files();
 
         // Reconcile branch heads against what the durable log actually holds.

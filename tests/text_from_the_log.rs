@@ -1,6 +1,8 @@
 //! A state with the `PatchFromLog` strategy doesn't store again what earlier
 //! records brought to the log, and gives back every value.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use chronicle::convert::{convert, Form, Limits};
 use chronicle::{
     BranchId, Record, RecordId, RecordInput, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig,
@@ -155,9 +157,9 @@ fn damage(path: &Path, text: &str) {
     fs::write(&log, bytes).unwrap();
 }
 
-/// Check that the bodies `lost` can't be read for a record they name, and that
-/// each other one gives its value: every seventh, and those at both ends of
-/// `lost`.
+/// Check that the bodies `lost` can't be read for a record or a blob they name,
+/// and that each other one gives its value: every seventh, and those at both
+/// ends of `lost`.
 fn check_reach(store: &Store, bodies: &[Body], lost: Range<usize>) {
     for (n, body) in bodies.iter().enumerate() {
         if n % 7 > 0 && n.abs_diff(lost.start) > 1 && n.abs_diff(lost.end) > 1 {
@@ -166,7 +168,7 @@ fn check_reach(store: &Store, bodies: &[Body], lost: Range<usize>) {
         let read = store.get_state_at_record("body", body.id);
         if lost.contains(&n) {
             let error = read.unwrap_err().to_string();
-            assert!(error.contains("takes bytes from record ") && error.contains("which can't be read"), "body {n}: {error}");
+            assert!(error.contains("takes bytes from ") && error.contains("which can't be read"), "body {n}: {error}");
         } else {
             assert!(read.unwrap() == body.value, "body {n}");
         }
@@ -341,6 +343,56 @@ fn a_log_that_lost_its_end_gives_every_body_before_the_cut() {
     check_reach(&store, &bodies, 0..0);
     write_turns(&store, &path, left..left + 100, &mut bodies);
     check_reach(&store, &bodies, 0..0);
+}
+
+/// Bodies 100 to 399 have an image that the store has as a blob, and bodies 110
+/// to 119 one that it doesn't have. The image leaves with its message, and one
+/// that is damaged is lost to the bodies up to the next that copies nothing.
+#[test]
+fn an_image_is_named_where_the_store_has_it_as_a_blob() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = store_of_bodies(&path);
+    let image = |seed: u32| -> Vec<u8> {
+        let mixed = |i: u32| (i + seed * 1_000_003).wrapping_mul(0x9E37_79B1);
+        (0..30_000).map(|i| ((mixed(i) ^ (mixed(i) >> 15)).wrapping_mul(0x85EB_CA77) >> 24) as u8).collect()
+    };
+    let block = |content: &[u8]| {
+        format!(r#"{{"type":"image","source":{{"type":"base64","data":"{}"}}}}"#, STANDARD.encode(content))
+    };
+    let hash = store.store_blob(&image(1), "image/png").unwrap();
+    let mut bodies = Vec::new();
+    for n in 0..600 {
+        store.update_state("messages", StateOperation::Append(message(n).into_bytes())).unwrap();
+        let mut messages = Vec::new();
+        messages.extend((100..400).contains(&n).then(|| block(&image(1))));
+        messages.extend((110..120).contains(&n).then(|| block(&image(2))));
+        messages.extend((n.saturating_sub(20)..n + 1).map(message));
+        bodies.push(store_body(&store, &path, body(&messages)));
+    }
+    let whole: Vec<usize> = (100..600).filter(|n| bodies[*n].took > 40_000).collect();
+    assert_eq!(whole, [110], "only the image that is no blob is stored as text");
+    let alone = alone(&bodies);
+    assert!(alone.iter().any(|n| (120..400).contains(n)), "one that copies nothing has the image: {alone:?}");
+    let end = *alone.iter().find(|n| **n >= 400).unwrap();
+    check_reach(&store, &bodies, 0..0);
+    drop(store);
+
+    // There and back.
+    let [copied, again] = ["whole", "again"].map(|name| dir.path().join(name));
+    convert(&path, &copied, Form::Whole).unwrap();
+    convert(&path, &again, Form::Patches(Limits::default())).unwrap();
+    for path in [&path, &copied, &again] {
+        check_reach(&open(path), &bodies, 0..0);
+    }
+
+    let hex = hash.to_hex();
+    let file = path.join("blobs").join(&hex[..2]).join(&hex);
+    let mut bytes = fs::read(&file).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&file, bytes).unwrap();
+    check_reach(&open(&path), &bodies, 100..end);
 }
 
 #[test]

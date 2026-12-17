@@ -884,7 +884,8 @@ impl BlobStorage {
 
     /// Delete a blob (for garbage collection). A chunk that a chunked blob
     /// names is a blob of its own: deleting it leaves that blob unreadable
-    /// until the same content is stored again.
+    /// until the same content is stored again. So does deleting one that a
+    /// patch in the log names (`PatchStep::Blob`), for each value made with it.
     pub fn delete(&self, hash: &Hash) -> Result<bool> {
         self.cache.lock().pop(hash);
         self.known.lock().remove(hash);

@@ -9,6 +9,7 @@
 //! read whole values. The store that is copied is only read.
 
 use crate::atomic_file::sync_directory_at;
+use crate::blobs::BlobStorage;
 use crate::branches::BranchManager;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
@@ -164,9 +165,23 @@ fn claim(to: &Path) -> Result<Lock> {
     Ok(lock)
 }
 
+/// Have `logs` read the blobs of `store`. The copy gets its own only at the
+/// end, and they are the same.
+fn read_blobs(store: &Path, logs: [&RecordLog; 2]) -> Result<()> {
+    let path = store.join("blobs");
+    if path.exists() {
+        let blobs = Arc::new(BlobStorage::new(path, 1)?);
+        for log in logs {
+            log.read_blobs_from(Arc::clone(&blobs));
+        }
+    }
+    Ok(())
+}
+
 fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result<(Converted, Moved)> {
     let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
     let copy = Arc::new(RecordLog::open_with_sync_interval(to.join("records.log"), u64::MAX)?);
+    read_blobs(from, [&source, &copy])?;
     let sealed = matches!(form, Form::Patches(_));
     if copy.size() > 0 && copy.is_sealed(copy.size()) != sealed {
         return Err(StoreError::InvalidOperation(format!(
@@ -282,6 +297,7 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
 fn compare(from: &Path, to: &Path) -> Result<()> {
     let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
     let copy = Arc::new(RecordLog::open_to_read(&to.join("records.log"))?);
+    read_blobs(from, [&source, &copy])?;
     let mut copies = copy.iter();
     let (mut old, mut new) = (Values::new(&source), Values::new(&copy));
     let mut back = Moved::new();

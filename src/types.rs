@@ -280,8 +280,9 @@ pub enum StateStrategy {
     List,
 
     /// `Patch`, whose steps may also name bytes that earlier records brought
-    /// to the log (`PatchStep::From`). For values made of what was just
-    /// logged, as a request's body is made of messages.
+    /// to the log (`PatchStep::From`) or that a blob holds
+    /// (`PatchStep::Blob`). For values made of what was just logged, as a
+    /// request's body is made of messages and their images.
     PatchFromLog,
 }
 
@@ -443,6 +444,9 @@ pub enum PatchStep {
     /// new item of an `Edit`, or the payload of a record that is no state
     /// update.
     From { record: RecordId, item: u32, at: u64, len: u64 },
+    /// `len` bytes from `at` on of the base64 of a blob, in the standard
+    /// alphabet with padding.
+    Blob { hash: Hash, at: u64, len: u64 },
 }
 
 impl StateOperation {
