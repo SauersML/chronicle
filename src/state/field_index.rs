@@ -511,6 +511,14 @@ impl FieldIndexManager {
         }
     }
 
+    /// Drop every index on `branch_id` of a state whose id starts with
+    /// `prefix` (those states ended).
+    pub fn drop_prefix(&mut self, branch_id: BranchId, prefix: &str) {
+        if let Some(states) = self.indexes.get_mut(&branch_id) {
+            states.retain(|state_id, _| !state_id.starts_with(prefix));
+        }
+    }
+
     /// Drop every index held for `branch_id` (the branch was deleted).
     pub fn drop_branch(&mut self, branch_id: BranchId) {
         self.indexes.remove(&branch_id);

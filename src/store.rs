@@ -4,7 +4,9 @@ use crate::blobs::BlobStorage;
 use crate::branches::BranchManager;
 use crate::error::{Result, StoreError};
 use crate::records::{RecordIndex, RecordLog, RecoveryReport};
-use crate::state::{ItemCount, StateManager, StateSelection};
+use crate::state::{
+    EndingItem, ItemCount, StateManager, StateSelection, ENDED_STATES, ENDED_STATES_STRATEGY, ENDING_RECORD,
+};
 use crate::subscriptions::{SubscriptionConfig, SubscriptionHandle, SubscriptionId, SubscriptionManager};
 use crate::types::{
     Blob, Branch, BranchId, Hash, Record, RecordId, RecordInput, Sequence, SnapshotFailure,
@@ -108,8 +110,14 @@ const STORE_VERSION_FEATURES: u8 = 2;
 /// in the MANIFEST before the first one is written.
 const FEATURE_APPEND_MANY: u64 = 1 << 0;
 
+/// Format feature: the log holds the heads of ended states, which `state.bin`
+/// no longer does (see `state::ended`). Set in the MANIFEST before the first
+/// ending is listed: a build without it would find those states empty.
+/// `1 << 1` is left to another change.
+const FEATURE_ENDED_STATES: u64 = 1 << 2;
+
 /// Every format feature this build reads.
-const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY;
+const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY | FEATURE_ENDED_STATES;
 
 /// The length of a MANIFEST's header, the magic and the version byte, which
 /// every MANIFEST holds.
@@ -577,7 +585,7 @@ impl Store {
                     first_undecodable.get_or_insert(offset);
                     return Ok(());
                 };
-                replayed_features |= Self::features_of(&update.operation);
+                replayed_features |= Self::features_of(&update.state_id, &update.operation);
 
                 // Earlier releases saved a branch only at sync, so a crash can
                 // leave updates on a branch that branches.bin doesn't hold.
@@ -587,6 +595,9 @@ impl Store {
                     on_missing_branches += 1;
                     return Ok(());
                 }
+                // The write this replays took an ended state back first.
+                state.wake(record.branch, &update.state_id)?;
+
                 // A state can have updates and no registration: a consumer
                 // may update a state it never registered, and an earlier
                 // release that crashed after registering a state and before
@@ -606,7 +617,13 @@ impl Store {
                         update.state_id, offset, update.prev_update_offset, previous
                     )));
                 }
-                state.record_update(record.branch, &update.state_id, offset, &update.operation)
+                state.record_update(record.branch, &update.state_id, offset, &update.operation)?;
+                match &update.operation {
+                    StateOperation::Append(item) if update.state_id == ENDED_STATES => {
+                        state.drop_ended(record.branch, EndingItem::decode(item)?.offset)
+                    }
+                    _ => Ok(()),
+                }
             },
         )?;
 
@@ -1087,7 +1104,7 @@ impl Store {
     ) -> Result<()> {
         let mut write = self.write_lock.lock();
         self.retry_metadata_checkpoint(&mut write)?;
-        let previous = self.state.get_strategy(state_id);
+        let previous = self.state.strategy(state_id)?;
         self.state.update_state_strategy(state_id, strategy)?;
         write.checkpoint_required = true;
         self.sync_locked(&mut write)
@@ -1158,7 +1175,82 @@ impl Store {
         state_id: &str,
         operation: StateOperation,
     ) -> Result<Record> {
+        Self::check_callers_state(state_id)?;
         self.update_state_internal(branch_id, state_id, operation, false, None)
+    }
+
+    /// End the states on the current branch whose id starts with `prefix`:
+    /// see `end_states_on`.
+    pub fn end_states(&self, prefix: &str) -> Result<usize> {
+        self.end_states_on(self.branches.current_id(), prefix)
+    }
+
+    /// End the states of a branch whose id starts with `prefix`, for a
+    /// consumer that is done with them, and return how many ended.
+    ///
+    /// `state.bin` is written whole at every checkpoint and holds each state's
+    /// head. Ended states leave it, and the log keeps their heads instead, so
+    /// a store that makes states without end (a few for each subagent, say)
+    /// doesn't pay for all of them at each `sync`, registration or open.
+    ///
+    /// Nothing else changes. An ended state has the same value and history as
+    /// before, here and on branches made from here, and it can still be read
+    /// at any earlier moment. A write goes on from where it was and holds the
+    /// state in `state.bin` again, until the next ending. Three things look
+    /// only at the states that haven't ended: the listing of states, the
+    /// snapshot and compaction calls that aren't given an id or only report,
+    /// and field indexes, which are dropped here and which
+    /// `register_state_field_index` builds again.
+    ///
+    /// The first ending marks the store as one that releases without this
+    /// call refuse to open.
+    pub fn end_states_on(&self, branch_id: BranchId, prefix: &str) -> Result<usize> {
+        if prefix.is_empty() {
+            return Err(StoreError::InvalidOperation("end_states needs a prefix that isn't empty".into()));
+        }
+        self.branch_by_id(branch_id)?;
+        self.state.drop_field_indexes(branch_id, prefix);
+        let ending = self.state.ending(branch_id, prefix)?;
+        if ending.states.is_empty() {
+            return Ok(0);
+        }
+
+        // Another writer may come between these steps. A state it writes has
+        // a newer head than the one recorded here, so it stays in the index,
+        // where lookups go first. A crash between them leaves every state in
+        // the index too.
+        let record = self.append_on(branch_id, RecordInput::json(ENDING_RECORD, &ending)?)?;
+        let offset = self
+            .index
+            .get_offset(branch_id, record.sequence)
+            .ok_or_else(|| StoreError::BranchNotFound(format!("branch id {} (deleted?)", branch_id.0)))?;
+        if self.state.get_strategy(ENDED_STATES).is_none() {
+            let registered = self.register_state(StateRegistration {
+                id: ENDED_STATES.into(),
+                strategy: ENDED_STATES_STRATEGY,
+                initial_value: None,
+            });
+            match registered {
+                Ok(()) | Err(StoreError::StateExists(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.update_state_with_builder(branch_id, ENDED_STATES, false, None, |_, sequence| {
+            let item = EndingItem { prefix: prefix.to_string(), sequence: sequence.0, offset };
+            Ok(StateOperation::Append(serde_json::to_vec(&item)?))
+        })?;
+        self.state.drop_ended(branch_id, offset)?;
+        Ok(ending.states.len())
+    }
+
+    /// Refuse a caller's write to the list that the store keeps for itself.
+    fn check_callers_state(state_id: &str) -> Result<()> {
+        if state_id == ENDED_STATES {
+            return Err(StoreError::InvalidOperation(format!(
+                "state '{ENDED_STATES}' is the store's own list of ended states, which end_states writes"
+            )));
+        }
+        Ok(())
     }
 
     /// Internal update_state with option to skip auto-snapshot.
@@ -1176,7 +1268,7 @@ impl Store {
     ) -> Result<Record> {
         if matches!(operation, StateOperation::Edit { .. })
             && matches!(
-                self.state.get_strategy(state_id),
+                self.state.strategy(state_id)?,
                 Some(crate::types::StateStrategy::AppendLog { .. })
             )
         {
@@ -1236,6 +1328,7 @@ impl Store {
         id_field: &str,
         sequence_field: &str,
     ) -> Result<Record> {
+        Self::check_callers_state(state_id)?;
         self.update_state_with_builder(branch_id, state_id, false, None, move |id, seq| {
             let bytes = stamp_identity(item, id_field, sequence_field, id, seq)?;
             Ok(StateOperation::Append(bytes))
@@ -1405,6 +1498,7 @@ impl Store {
                     .into(),
             ));
         }
+        Self::check_callers_state(state_id)?;
         // A head the store hasn't checked has its items counted here,
         // before the write lock, as the count reads the state's whole value
         // and every other writer of the store would wait on the lock while
@@ -1493,6 +1587,8 @@ impl Store {
         self.retry_metadata_checkpoint(&mut write)?;
 
         let branch = self.branch_by_id(branch_id)?;
+        // An ended state goes on from its last head.
+        self.state.wake(branch.id, state_id)?;
         let prev_update_offset = self.state.get_head(branch.id, state_id).map(|h| h.head_offset);
         let next_seq = branch.head.next();
         // `peek_next_id` is only valid while `write_lock` is held — nothing
@@ -1576,7 +1672,7 @@ impl Store {
         // goes into the log only once the MANIFEST names that feature, so
         // such a build refuses the store at open instead of part way
         // through it. If the MANIFEST can't be rewritten, nothing is written.
-        self.require_features(&mut write, Self::features_of(&operation))?;
+        self.require_features(&mut write, Self::features_of(state_id, &operation))?;
 
         // Create the state update record payload
         let update = StateUpdateRecord {
@@ -1717,7 +1813,7 @@ impl Store {
         at_sequence: Sequence,
     ) -> Result<Option<Vec<u8>>> {
         self.branch_by_id(branch_id)?;
-        let head = match self.state.get_head(branch_id, state_id) {
+        let head = match self.state.head(branch_id, state_id)? {
             Some(h) => h,
             None => return Ok(None),
         };
@@ -1787,12 +1883,12 @@ impl Store {
         at_sequence: Sequence,
         known_full: Option<(u64, usize)>,
     ) -> Result<Option<crate::state::StateChainHead>> {
-        let head = match self.state.get_head(branch_id, state_id) {
+        let head = match self.state.head(branch_id, state_id)? {
             Some(h) => h,
             None => return Ok(None),
         };
 
-        let strategy = self.state.get_strategy(state_id);
+        let strategy = self.state.strategy(state_id)?;
         let schedules_snapshots = !matches!(
             strategy,
             None | Some(crate::types::StateStrategy::Snapshot)
@@ -1993,7 +2089,7 @@ impl Store {
     /// estimate between full snapshots.
     pub fn get_state_len_on(&self, branch_id: BranchId, state_id: &str) -> Result<Option<usize>> {
         self.branch_by_id(branch_id)?;
-        match self.state.get_strategy(state_id) {
+        match self.state.strategy(state_id)? {
             Some(crate::types::StateStrategy::AppendLog { .. }) => {
                 let count = match self.state.checked_item_count(branch_id, state_id)? {
                     ItemCount::Moved => {
@@ -2013,7 +2109,7 @@ impl Store {
                     }
                 }
             }
-            _ => Ok(self.state.get_head(branch_id, state_id).map(|head| head.item_count)),
+            _ => Ok(self.state.head(branch_id, state_id)?.map(|head| head.item_count)),
         }
     }
 
@@ -2035,7 +2131,7 @@ impl Store {
     /// sequence it does not move when other states are written.
     pub fn state_head_offset_on(&self, branch_id: BranchId, state_id: &str) -> Result<Option<u64>> {
         self.branch_by_id(branch_id)?;
-        Ok(self.state.get_head(branch_id, state_id).map(|head| head.head_offset))
+        Ok(self.state.head(branch_id, state_id)?.map(|head| head.head_offset))
     }
 
     /// Get a slice of an AppendLog state.
@@ -2173,7 +2269,7 @@ impl Store {
         count: usize,
     ) -> Result<Option<Vec<u8>>> {
         self.branch_by_id(branch_id)?;
-        let head = match self.state.get_head(branch_id, state_id) {
+        let head = match self.state.head(branch_id, state_id)? {
             Some(h) => h,
             None => return Ok(None),
         };
@@ -2267,7 +2363,7 @@ impl Store {
         state_id: &str,
     ) -> Result<Option<StateItemIterator>> {
         self.branch_by_id(branch_id)?;
-        let head = match self.state.get_head(branch_id, state_id) {
+        let head = match self.state.head(branch_id, state_id)? {
             Some(h) => h,
             None => return Ok(None),
         };
@@ -2356,7 +2452,7 @@ impl Store {
 
     /// `compact_state` against the given branch.
     pub fn compact_state_on(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Record>> {
-        let read_at = self.state.get_head(branch_id, state_id).map(|h| h.head_offset);
+        let read_at = self.state.head(branch_id, state_id)?.map(|h| h.head_offset);
         let current = match self.get_state_on(branch_id, state_id)? {
             Some(s) => s,
             None => return Ok(None),
@@ -3033,7 +3129,7 @@ impl Store {
 
     /// `tree_snapshot` against the given branch.
     pub fn tree_snapshot_on(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Record>> {
-        let read_at = self.state.get_head(branch_id, state_id).map(|h| h.head_offset);
+        let read_at = self.state.head(branch_id, state_id)?.map(|h| h.head_offset);
         let current = match self.get_state_on(branch_id, state_id)? {
             Some(s) => s,
             None => return Ok(None),
@@ -3103,12 +3199,22 @@ impl Store {
             self.branches.current_branch()
         };
 
+        // A branch that takes only some states doesn't take the list of
+        // ended ones, so it holds those it takes in the index.
+        let ended = match selection {
+            Some(selection) => self.state.ended_selected(parent.id, selection)?,
+            None => Vec::new(),
+        };
+
         let parent_name = parent.name.clone();
         let new_branch = self.branches.create_branch(name, Some(&parent_name))?;
 
         // Copy state chain heads from parent to child
         self.state
             .copy_heads_for_branch(parent.id, new_branch.id, selection);
+        for ended in ended {
+            self.state.take_back(new_branch.id, ended);
+        }
 
         // Persist copied state heads before publishing the branch identity.
         write.checkpoint_required = true;
@@ -3223,8 +3329,15 @@ impl Store {
         // Rebuild the heads before creating the branch, so a chain error
         // cannot leave a half-populated branch behind.
         let mut heads = Vec::new();
-        for (state_id, parent_head) in self.state.selected_heads(parent.id, selection) {
-            let strategy = self.state.get_strategy(&state_id);
+        // A state that ended after `at` hadn't then, so the new branch holds
+        // it. One that had ended by then is on the list as it was at `at`.
+        let ended = match selection {
+            Some(selection) => self.state.ended_selected(parent.id, selection)?,
+            None => self.state.ended_after(parent.id, at)?,
+        };
+        let ended = ended.into_iter().filter_map(|ended| Some((ended.id, ended.head?)));
+        for (state_id, parent_head) in self.state.selected_heads(parent.id, selection).into_iter().chain(ended) {
+            let strategy = self.state.strategy(&state_id)?;
             let is_tree = matches!(strategy, Some(crate::types::StateStrategy::Tree { .. }));
             let (head, reused) = match at_offset {
                 Some(offset) if !is_tree && parent_head.head_offset <= offset => {
@@ -3255,7 +3368,7 @@ impl Store {
                 }
             };
             if let Some(head) = head {
-                heads.push((state_id, head, reused));
+                heads.push((state_id, strategy, head, reused));
             }
         }
 
@@ -3263,7 +3376,8 @@ impl Store {
 
         // Point the new branch's state heads at the parent's chain at the branch point.
         // No new records are written - the branch shares the existing chain up to this point.
-        for (state_id, head, reused) in heads {
+        for (state_id, strategy, head, reused) in heads {
+            self.state.hold_strategy(&state_id, strategy);
             if reused {
                 self.state
                     .insert_parents_head_for_branch(parent.id, new_branch.id, &state_id, head);
@@ -3519,7 +3633,7 @@ impl Store {
             StoreError::Io(error) => StoreError::Io(std::io::Error::new(
                 error.kind(),
                 format!(
-                    "the batch was not recorded, because of an error marking {} for batched appends: {error}",
+                    "the write was not recorded, because of an error marking {} for the format features it needs: {error}",
                     self.config.path.join("MANIFEST").display()
                 ),
             )),
@@ -3530,12 +3644,10 @@ impl Store {
     }
 
     /// The format features a store must name to hold `operation`.
-    fn features_of(operation: &StateOperation) -> u64 {
-        if operation.contains_append_many() {
-            FEATURE_APPEND_MANY
-        } else {
-            0
-        }
+    fn features_of(state_id: &str, operation: &StateOperation) -> u64 {
+        let batched = if operation.contains_append_many() { FEATURE_APPEND_MANY } else { 0 };
+        let ending = if state_id == ENDED_STATES { FEATURE_ENDED_STATES } else { 0 };
+        batched | ending
     }
 
     /// Finish a failed metadata checkpoint, or retry a failed fsync of the

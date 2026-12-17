@@ -1787,6 +1787,20 @@ impl JsStore {
         Ok(store.auto_snapshot_enabled())
     }
 
+    /// End the states whose id starts with `prefix`, once nothing will write
+    /// them again, and return how many ended. They leave `state.bin`, which
+    /// every sync writes whole, and keep their values and history: reads,
+    /// earlier moments and branches answer as before. A later write goes on
+    /// from where the state was. `listStates` no longer lists an ended state,
+    /// and its field indexes are dropped until they are registered again.
+    /// Releases without this method refuse to open the store afterwards.
+    #[napi]
+    pub fn end_states(&self, prefix: String) -> Result<i64> {
+        let (store, branch) = self.target()?;
+        let ended = store.end_states_on(branch, &prefix).map_err(to_napi_error)?;
+        Ok(ended as i64)
+    }
+
     /// Compact a state by creating a full snapshot.
     #[napi]
     pub fn compact_state(&self, state_id: String) -> Result<Option<JsRecord>> {

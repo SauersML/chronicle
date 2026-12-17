@@ -231,7 +231,7 @@ pub struct Blob {
 }
 
 /// How state is stored and reconstructed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateStrategy {
     /// Store full value on each change.
     Snapshot,

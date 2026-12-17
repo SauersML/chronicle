@@ -5,18 +5,20 @@
 //! stores recently reconstructed states for fast repeated access.
 
 use super::cache::{SharedCache, StateBytes, StateItems};
+use super::ended::{EndedState, Ending, EndingList, ENDED_STATES};
 use super::tracked::Tracked;
 use super::{FieldIndexKind, FieldIndexManager};
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::types::{
-    BranchId, StateOperation, StateRegistration, StateStrategy, StateUpdateRecord, TreeOp,
+    BranchId, Sequence, StateOperation, StateRegistration, StateStrategy, StateUpdateRecord, TreeOp,
     TreeState,
 };
+use lru::LruCache;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::num::NonZeroUsize;
@@ -32,6 +34,10 @@ const STATE_INDEX_VERSION: u8 = 2; // Bumped for new format
 
 /// Default cache size (number of states).
 const DEFAULT_CACHE_SIZE: usize = 1000;
+
+/// How many branches' lists of ended states, and how many endings, are kept
+/// decoded.
+const ENDED_CACHE_SIZE: usize = 64;
 
 const COUNT_CHECKS_MAGIC: &[u8; 4] = b"SCC\0";
 
@@ -249,6 +255,16 @@ impl BranchHeads {
         self.by_branch.entry(branch).or_default().insert(state_id, head)
     }
 
+    /// Remove the head for `(branch, state_id)`.
+    pub fn remove(&mut self, branch: BranchId, state_id: &str) -> Option<StateChainHead> {
+        self.by_branch.get_mut(&branch)?.remove(state_id)
+    }
+
+    /// Whether any branch has a head for `state_id`.
+    pub fn holds(&self, state_id: &str) -> bool {
+        self.by_branch.values().any(|heads| heads.contains_key(state_id))
+    }
+
     /// All heads of one branch, ordered by state id.
     pub fn branch(&self, branch: BranchId) -> Option<&BTreeMap<String, StateChainHead>> {
         self.by_branch.get(&branch)
@@ -336,6 +352,14 @@ pub struct StateSelection {
 }
 
 impl StateSelection {
+    /// Whether the selection names `state_id`.
+    pub fn selects(&self, state_id: &str) -> bool {
+        self.state_ids.iter().any(|id| id == state_id)
+            || self.state_prefixes.iter().any(|prefix| state_id.starts_with(prefix.as_str()))
+    }
+}
+
+impl StateSelection {
     /// Whether `state_id` is covered by this selection.
     pub fn matches(&self, state_id: &str) -> bool {
         self.state_ids.iter().any(|id| id == state_id)
@@ -383,6 +407,11 @@ pub struct StateManager {
     /// LRU cache for decoded Tree states. Populated lazily by
     /// `get_tree_state`; same key scheme and head_offset validity as above.
     tree_cache: RwLock<SharedCache<TreeState>>,
+
+    /// Each branch's list of ended states, decoded, and the endings read
+    /// last, by the offset of their record (see `state::ended`).
+    ending_lists: RwLock<SharedCache<EndingList>>,
+    endings: parking_lot::Mutex<LruCache<u64, Arc<Ending>>>,
 
     /// Reference to record log for disk-based chain traversal.
     log: Option<Arc<RecordLog>>,
@@ -464,6 +493,7 @@ impl StateManager {
     pub fn with_cache_size(path: impl AsRef<Path>, cache_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let cache_size = NonZeroUsize::new(cache_size.max(1)).unwrap();
+        let ended_cache_size = NonZeroUsize::new(ENDED_CACHE_SIZE).unwrap();
         let field_index_path = field_index_path_for(&path);
 
         Ok(Self {
@@ -473,6 +503,8 @@ impl StateManager {
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
+            ending_lists: RwLock::new(SharedCache::new(ended_cache_size)),
+            endings: parking_lot::Mutex::new(LruCache::new(ended_cache_size)),
             log: None,
             field_indexes: Tracked::new(FieldIndexManager::new()),
             field_index_path,
@@ -499,6 +531,7 @@ impl StateManager {
     pub fn load_with_cache_size(path: impl AsRef<Path>, cache_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let cache_size = NonZeroUsize::new(cache_size.max(1)).unwrap();
+        let ended_cache_size = NonZeroUsize::new(ENDED_CACHE_SIZE).unwrap();
         let field_index_path = field_index_path_for(&path);
 
         let manager = Self {
@@ -508,6 +541,8 @@ impl StateManager {
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
+            ending_lists: RwLock::new(SharedCache::new(ended_cache_size)),
+            endings: parking_lot::Mutex::new(LruCache::new(ended_cache_size)),
             log: None,
             field_indexes: Tracked::new(FieldIndexManager::new()),
             field_index_path,
@@ -576,13 +611,12 @@ impl StateManager {
 
     /// Register a new state with its strategy.
     pub fn register_state(&self, registration: StateRegistration) -> Result<()> {
-        let mut index = self.index.write();
-
-        if index.strategies.contains_key(&registration.id) {
+        if self.strategy(&registration.id)?.is_some() {
             return Err(StoreError::StateExists(registration.id));
         }
 
-        index
+        self.index
+            .write()
             .strategies
             .insert(registration.id.clone(), registration.strategy);
 
@@ -612,18 +646,16 @@ impl StateManager {
     /// semantics for records already on disk. Cadence fields are free to
     /// change; they only steer FUTURE snapshot scheduling.
     pub fn update_state_strategy(&self, id: &str, strategy: StateStrategy) -> Result<()> {
-        let mut index = self.index.write();
-        let existing = index
-            .strategies
-            .get(id)
+        let existing = self
+            .strategy(id)?
             .ok_or_else(|| StoreError::StateNotRegistered(id.to_string()))?;
-        if std::mem::discriminant(existing) != std::mem::discriminant(&strategy) {
+        if std::mem::discriminant(&existing) != std::mem::discriminant(&strategy) {
             return Err(StoreError::InvalidOperation(format!(
                 "update_state_strategy('{}'): cannot change strategy kind ({:?} -> {:?})",
                 id, existing, strategy
             )));
         }
-        index.strategies.insert(id.to_string(), strategy);
+        self.index.write().strategies.insert(id.to_string(), strategy);
         Ok(())
     }
 
@@ -1007,11 +1039,25 @@ impl StateManager {
     /// head's count and its check does both under the index's write lock,
     /// so the pair is one moment's: read apart, a count landing between the
     /// two reads would vouch for a count the copied head doesn't hold.
-    fn head_and_check(&self, branch_id: BranchId, state_id: &str) -> Option<(StateChainHead, Option<CountCheck>)> {
-        let index = self.index.read();
-        let head = index.heads.get(branch_id, state_id)?.clone();
-        let check = self.count_check(branch_id, state_id, head.head_offset);
-        Some((head, check))
+    ///
+    /// An ended state's head and check are as its ending recorded them.
+    fn head_and_check(
+        &self,
+        branch_id: BranchId,
+        state_id: &str,
+    ) -> Result<Option<(StateChainHead, Option<CountCheck>)>> {
+        {
+            let index = self.index.read();
+            if let Some(head) = index.heads.get(branch_id, state_id) {
+                let check = self.count_check(branch_id, state_id, head.head_offset);
+                return Ok(Some((head.clone(), check)));
+            }
+        }
+        Ok(self.ended_state(branch_id, state_id)?.and_then(|ended| {
+            let head = ended.head?;
+            let check = ended.counted.map(|exact| CountCheck { at: head.head_offset, exact });
+            Some((head, check))
+        }))
     }
 
     fn set_count_check(&self, branch_id: BranchId, state_id: &str, check: Option<CountCheck>) {
@@ -1078,7 +1124,7 @@ impl StateManager {
     /// newer head's: nothing is kept, the moved head keeps its own count, and
     /// the answer is `Moved`, for the caller to count again under the lock.
     pub(crate) fn checked_item_count(&self, branch_id: BranchId, state_id: &str) -> Result<ItemCount> {
-        let Some((head, check)) = self.head_and_check(branch_id, state_id) else {
+        let Some((head, check)) = self.head_and_check(branch_id, state_id)? else {
             return Ok(ItemCount::NoHead);
         };
         #[cfg(test)]
@@ -1109,7 +1155,19 @@ impl StateManager {
                 );
                 Ok(ItemCount::Counted(count))
             }
-            _ => Ok(ItemCount::Moved),
+            Some(_) => Ok(ItemCount::Moved),
+            // No head in the index: the state has ended, and its head stays
+            // as the ending recorded it, so there is nowhere to keep the
+            // count. The value it was taken from stays cached.
+            None => {
+                drop(index);
+                match self.head(branch_id, state_id)? {
+                    Some(current) if current.head_offset == head.head_offset => {
+                        Ok(ItemCount::Counted(count))
+                    }
+                    _ => Ok(ItemCount::Moved),
+                }
+            }
         }
     }
 
@@ -1131,13 +1189,10 @@ impl StateManager {
         branch_id: BranchId,
         state_id: &str,
     ) -> Result<Option<Arc<StateBytes>>> {
-        let index = self.index.read();
-
-        let head = match index.heads.get(branch_id, state_id) {
-            Some(h) => h.clone(),
+        let head = match self.head(branch_id, state_id)? {
+            Some(h) => h,
             None => return Ok(None),
         };
-        drop(index);
 
         let cache_key = format!("{}:{}", branch_id.0, state_id);
 
@@ -1306,12 +1361,10 @@ impl StateManager {
     /// The body of `get_state_items`, which keeps apart a state with no
     /// value and one whose value isn't an array.
     fn lookup_state_items(&self, branch_id: BranchId, state_id: &str) -> Result<ItemsLookup> {
-        let index = self.index.read();
-        let head = match index.heads.get(branch_id, state_id) {
-            Some(h) => h.clone(),
+        let head = match self.head(branch_id, state_id)? {
+            Some(h) => h,
             None => return Ok(ItemsLookup::NoValue),
         };
-        drop(index);
 
         let cache_key = format!("{}:{}", branch_id.0, state_id);
 
@@ -1364,10 +1417,7 @@ impl StateManager {
         // means the value is that head's. Otherwise they are returned
         // uncached, as the newer version this read saw.
         let unmoved = self
-            .index
-            .read()
-            .heads
-            .get(branch_id, state_id)
+            .head(branch_id, state_id)?
             .is_some_and(|current| current.head_offset == head.head_offset);
         if unmoved {
             self.items_cache
@@ -1429,15 +1479,15 @@ impl StateManager {
         state_id: &str,
         index: usize,
     ) -> Result<Option<Vec<u8>>> {
-        let Some((mut head, mut check)) = self.head_and_check(branch_id, state_id) else {
+        let Some((mut head, mut check)) = self.head_and_check(branch_id, state_id)? else {
             return Ok(None);
         };
         let mut fast_path = true;
-        if check.is_none() && matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. })) {
+        if check.is_none() && matches!(self.strategy(state_id)?, Some(StateStrategy::AppendLog { .. })) {
             match self.checked_item_count(branch_id, state_id)? {
                 ItemCount::NoHead => return Ok(None),
                 ItemCount::Counted(_) => {
-                    let Some((counted, counted_check)) = self.head_and_check(branch_id, state_id) else {
+                    let Some((counted, counted_check)) = self.head_and_check(branch_id, state_id)? else {
                         return Ok(None);
                     };
                     fast_path = counted_check.is_some();
@@ -1504,7 +1554,7 @@ impl StateManager {
         if ordinals.is_empty() {
             return Ok(Vec::new());
         }
-        let Some((head, check)) = self.head_and_check(branch_id, state_id) else {
+        let Some((head, check)) = self.head_and_check(branch_id, state_id)? else {
             return Ok(vec![None; ordinals.len()]);
         };
         let exact = check.is_some_and(|check| check.exact);
@@ -1582,12 +1632,10 @@ impl StateManager {
         branch_id: BranchId,
         state_id: &str,
     ) -> Result<Option<Arc<TreeState>>> {
-        let index = self.index.read();
-        let head = match index.heads.get(branch_id, state_id) {
-            Some(h) => h.clone(),
+        let head = match self.head(branch_id, state_id)? {
+            Some(h) => h,
             None => return Ok(None),
         };
-        drop(index);
 
         let cache_key = format!("{}:{}", branch_id.0, state_id);
 
@@ -1614,10 +1662,7 @@ impl StateManager {
         // again, so the tree is filed under the head read above only if the
         // head hasn't moved since, which makes it that head's tree.
         let unmoved = self
-            .index
-            .read()
-            .heads
-            .get(branch_id, state_id)
+            .head(branch_id, state_id)?
             .is_some_and(|current| current.head_offset == head.head_offset);
         if unmoved {
             self.tree_cache
@@ -1640,14 +1685,204 @@ impl StateManager {
         crate::state::materialize_operations_tagged(operations)
     }
 
-    /// Get the chain head for a state.
+    /// The head the index holds for a state on a branch. `None` for an ended
+    /// state, which `head` finds.
     pub fn get_head(&self, branch_id: BranchId, state_id: &str) -> Option<StateChainHead> {
         self.index.read().heads.get(branch_id, state_id).cloned()
     }
 
-    /// Get the strategy for a state.
+    /// The strategy the index holds for a state. `None` for an ended state,
+    /// which `strategy` finds.
     pub fn get_strategy(&self, state_id: &str) -> Option<StateStrategy> {
         self.index.read().strategies.get(state_id).cloned()
+    }
+
+    /// The head of a state on a branch, whether the index holds it or the
+    /// state has ended.
+    pub(crate) fn head(&self, branch_id: BranchId, state_id: &str) -> Result<Option<StateChainHead>> {
+        if let Some(head) = self.get_head(branch_id, state_id) {
+            return Ok(Some(head));
+        }
+        Ok(self.ended_state(branch_id, state_id)?.and_then(|ended| ended.head))
+    }
+
+    /// The strategy of a state, whether the index holds it or the state has
+    /// ended, on any branch: a strategy belongs to the state, not to a branch.
+    pub(crate) fn strategy(&self, state_id: &str) -> Result<Option<StateStrategy>> {
+        if let Some(strategy) = self.get_strategy(state_id) {
+            return Ok(Some(strategy));
+        }
+        let mut branches: Vec<BranchId> = {
+            let index = self.index.read();
+            let lists = index.heads.by_branch.iter().filter(|(_, heads)| heads.contains_key(ENDED_STATES));
+            lists.map(|(branch, _)| *branch).collect()
+        };
+        branches.sort_unstable();
+        for branch_id in branches {
+            if let Some(strategy) = self.ended_state(branch_id, state_id)?.and_then(|ended| ended.strategy) {
+                return Ok(Some(strategy));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What the newest ending on `branch_id` that holds `state_id` says of it.
+    fn ended_state(&self, branch_id: BranchId, state_id: &str) -> Result<Option<EndedState>> {
+        let Some(list) = self.ending_list(branch_id)? else {
+            return Ok(None);
+        };
+        for offset in list.naming(state_id) {
+            if let Some(ended) = self.ending_at(offset)?.get(state_id) {
+                return Ok(Some(ended.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn ending_list(&self, branch_id: BranchId) -> Result<Option<Arc<EndingList>>> {
+        let Some(head) = self.get_head(branch_id, ENDED_STATES) else {
+            return Ok(None);
+        };
+        let cache_key = format!("{}:{}", branch_id.0, ENDED_STATES);
+        if let Some(list) = self.ending_lists.write().get(&cache_key, head.head_offset) {
+            return Ok(Some(list));
+        }
+        let Some(items) = self.get_state_items(branch_id, ENDED_STATES)? else {
+            return Ok(None);
+        };
+        let list = Arc::new(EndingList::from_items(&items)?);
+        // As in `lookup_state_items`: filed under the head read above only if
+        // the head hasn't moved since, which makes these that head's items.
+        let unmoved = self
+            .get_head(branch_id, ENDED_STATES)
+            .is_some_and(|current| current.head_offset == head.head_offset);
+        if unmoved {
+            self.ending_lists.write().put(cache_key, head.head_offset, Arc::clone(&list));
+        }
+        Ok(Some(list))
+    }
+
+    fn ending_at(&self, offset: u64) -> Result<Arc<Ending>> {
+        if let Some(ending) = self.endings.lock().get(&offset) {
+            return Ok(Arc::clone(ending));
+        }
+        let record = self.log.as_ref().ok_or(StoreError::NotInitialized)?.read_at(offset)?;
+        let ending: Ending = serde_json::from_slice(&record.payload).map_err(|error| {
+            StoreError::Corruption(format!("the record of ended states at log offset {offset} doesn't decode: {error}"))
+        })?;
+        let ending = Arc::new(ending);
+        self.endings.lock().put(offset, Arc::clone(&ending));
+        Ok(ending)
+    }
+
+    /// Take an ended state back into the index, for a write to go on from.
+    /// Nothing happens for a state that the index holds, or that never ended.
+    pub(crate) fn wake(&self, branch_id: BranchId, state_id: &str) -> Result<()> {
+        if self.get_head(branch_id, state_id).is_none() {
+            if let Some(ended) = self.ended_state(branch_id, state_id)? {
+                self.take_back(branch_id, ended);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hold an ended state in the index again, for `branch_id`.
+    pub(crate) fn take_back(&self, branch_id: BranchId, ended: EndedState) {
+        self.hold_strategy(&ended.id, ended.strategy);
+        let Some(head) = ended.head else { return };
+        let mut index = self.index.write();
+        let check = ended.counted.map(|exact| CountCheck { at: head.head_offset, exact });
+        self.set_count_check(branch_id, &ended.id, check);
+        index.heads.insert((branch_id, ended.id), head);
+    }
+
+    /// Hold a state's strategy in the index, unless it already holds one.
+    pub(crate) fn hold_strategy(&self, state_id: &str, strategy: Option<StateStrategy>) {
+        if let (Some(strategy), None) = (strategy, self.get_strategy(state_id)) {
+            self.index.write().strategies.insert(state_id.to_string(), strategy);
+        }
+    }
+
+    /// What an ending of the states under `prefix` on `branch_id` records:
+    /// those whose head the index holds for the branch, and those that it
+    /// holds a strategy for and no head on any branch.
+    pub(crate) fn ending(&self, branch_id: BranchId, prefix: &str) -> Result<Ending> {
+        let ids: BTreeSet<String> = {
+            let index = self.index.read();
+            let selection = StateSelection { state_ids: Vec::new(), state_prefixes: vec![prefix.to_string()] };
+            let heads = index.heads.branch(branch_id);
+            let heads = heads.into_iter().flat_map(|heads| Self::select_heads(heads, &selection)).map(|(id, _)| id);
+            let unwritten = index.strategies.keys().filter(|id| id.starts_with(prefix) && !index.heads.holds(id));
+            heads.chain(unwritten).filter(|id| *id != ENDED_STATES).cloned().collect()
+        };
+        let mut states = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (head, check) = self.head_and_check(branch_id, &id)?.unzip();
+            let counted = check.flatten().map(|check| check.exact);
+            states.push(EndedState { strategy: self.strategy(&id)?, head, counted, id });
+        }
+        Ok(Ending { prefix: prefix.to_string(), states })
+    }
+
+    /// Drop from the index what the ending recorded at `offset` holds, now
+    /// that the branch's list names it. A state written since then stays, and
+    /// a strategy stays while any branch has a head for it.
+    pub(crate) fn drop_ended(&self, branch_id: BranchId, offset: u64) -> Result<()> {
+        let ending = self.ending_at(offset)?;
+        let mut index = self.index.write();
+        for ended in &ending.states {
+            let held = index.heads.get(branch_id, &ended.id).map(|head| head.head_offset);
+            if held.is_some() && held == ended.head.as_ref().map(|head| head.head_offset) {
+                index.heads.remove(branch_id, &ended.id);
+                self.set_count_check(branch_id, &ended.id, None);
+            }
+            if index.strategies.get(&ended.id) == ended.strategy.as_ref() && !index.heads.holds(&ended.id) {
+                index.strategies.remove(&ended.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the field indexes of the states under `prefix` on `branch_id`.
+    pub(crate) fn drop_field_indexes(&self, branch_id: BranchId, prefix: &str) {
+        self.field_indexes.write().drop_prefix(branch_id, prefix);
+    }
+
+    /// The ended states of `branch_id` that `selection` names, for a branch
+    /// that takes only those states. None if it takes the list itself.
+    pub(crate) fn ended_selected(&self, branch_id: BranchId, selection: &StateSelection) -> Result<Vec<EndedState>> {
+        match self.ending_list(branch_id)? {
+            Some(list) if !selection.selects(ENDED_STATES) => {
+                self.newest_ended(branch_id, list.touching(selection), |id| selection.selects(id))
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The states of `branch_id` that ended after `at`.
+    pub(crate) fn ended_after(&self, branch_id: BranchId, at: Sequence) -> Result<Vec<EndedState>> {
+        match self.ending_list(branch_id)? {
+            Some(list) => self.newest_ended(branch_id, list.after(at.0), |_| true),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The states with a head in the endings at `offsets`, newest first, each
+    /// as the first of them says, without those that the index holds.
+    fn newest_ended(
+        &self,
+        branch_id: BranchId,
+        offsets: Vec<u64>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Vec<EndedState>> {
+        let mut found = BTreeMap::new();
+        for offset in offsets {
+            for ended in self.ending_at(offset)?.states.iter().filter(|ended| wanted(&ended.id)) {
+                found.entry(ended.id.clone()).or_insert_with(|| ended.clone());
+            }
+        }
+        found.retain(|id, ended| ended.head.is_some() && self.get_head(branch_id, id).is_none());
+        Ok(found.into_values().collect())
     }
 
     /// Check what kind of snapshot a state needs (if any).
@@ -1940,7 +2175,7 @@ impl StateManager {
         field_path: &str,
         kind: FieldIndexKind,
     ) -> Result<()> {
-        let head_offset = self.get_head(branch_id, state_id).map(|h| h.head_offset);
+        let head_offset = self.head(branch_id, state_id)?.map(|h| h.head_offset);
 
         if self
             .field_indexes
@@ -2177,12 +2412,10 @@ impl StateManager {
     /// This traverses the chain to count how many records would be eliminated
     /// by creating a full snapshot at the current head.
     pub fn count_chain_operations(&self, branch_id: BranchId, state_id: &str) -> Result<Option<ChainStats>> {
-        let index = self.index.read();
-        let head = match index.heads.get(branch_id, state_id) {
-            Some(h) => h.clone(),
+        let head = match self.head(branch_id, state_id)? {
+            Some(h) => h,
             None => return Ok(None),
         };
-        drop(index);
 
         let log = self
             .log
