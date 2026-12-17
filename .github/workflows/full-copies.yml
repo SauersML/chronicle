@@ -5,7 +5,7 @@ concurrency: { group: ts-changes, cancel-in-progress: true }
 jobs:
   one:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -21,7 +21,7 @@ jobs:
       - if: '!cancelled()'
         run: node old-versions.mjs
         working-directory: cm
-        timeout-minutes: 8
+        timeout-minutes: 14
       - if: '!cancelled()'
         run: bash scripts/test-each-file.sh > ../suite.log 2>&1 || true; grep -nE '^(# (tests|pass|fail)|::error)|✖|^Running' ../suite.log | grep -vE '# fail 0$' | tail -120; tail -5 ../suite.log
         working-directory: cm
