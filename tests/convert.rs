@@ -375,8 +375,8 @@ fn a_last_record_that_lost_its_payload_is_not_copied() {
         for zeros in [30, 0] {
             fs::write(&path, [&log[..], &[0; 30][..zeros]].concat()).unwrap();
             let before = bytes(&from);
-            for form in [PATCHES, Form::Whole] {
-                let to = dir.path().join(format!("{kind} {zeros} {form:?}"));
+            for (name, form) in [("patches", PATCHES), ("whole", Form::Whole)] {
+                let to = dir.path().join(format!("{kind} {zeros} {name}"));
                 let error = convert(&from, &to, form).unwrap_err().to_string();
                 assert!(zeros > 0 || error.contains("open the store, which cuts it off"), "{error}");
                 assert!(open(&to).is_err(), "a copy that stopped isn't a store");
@@ -391,6 +391,46 @@ fn a_last_record_that_lost_its_payload_is_not_copied() {
         for path in [&from, &copy] {
             assert!(moments == every_moment(path));
         }
+    }
+}
+
+/// What a sync left in the log alone stands behind the end of `branches.bin`,
+/// and a copy gets one without it.
+#[test]
+fn a_store_that_lost_saved_records_is_opened_before_it_is_copied() {
+    let dir = TempDir::new().unwrap();
+    let [first, from] = ["first", "from"].map(|name| dir.path().join(name));
+    let store = open(&first).unwrap();
+    fill(&store);
+    store.checkpoint().unwrap();
+    let ends = [1, 2].map(|n| {
+        store.append(RecordInput::raw("message", vec![n])).unwrap();
+        store.sync().unwrap();
+        fs::metadata(first.join("records.log")).unwrap().len()
+    });
+    // As a kill leaves it.
+    fs::create_dir_all(from.join("blobs")).unwrap();
+    for file in ["MANIFEST", "state.bin", "state.journal", "branches.bin", "records.log"] {
+        fs::copy(first.join(file), from.join(file)).unwrap();
+    }
+    convert(&from, &dir.path().join("nothing is missing"), PATCHES).unwrap();
+
+    let log = fs::OpenOptions::new().write(true).open(from.join("records.log")).unwrap();
+    log.set_len(ends[0]).unwrap();
+    let before = bytes(&from);
+    let copies = [("patches", PATCHES), ("whole", Form::Whole)].map(|(name, form)| (dir.path().join(name), form));
+    for (to, form) in &copies {
+        let error = convert(&from, to, *form).unwrap_err().to_string();
+        assert!(error.contains("open the store, which says what is missing"), "{error}");
+        assert!(open(to).is_err(), "a copy that stopped isn't a store");
+    }
+    assert!(before == bytes(&from), "the store is only read");
+
+    assert!(open(&from).unwrap().recovery().unwrap().missing.is_some());
+    let moments = every_moment(&from);
+    for (to, form) in &copies {
+        assert_eq!(convert(&from, to, *form).unwrap().records, 0);
+        assert!(moments == every_moment(to));
     }
 }
 

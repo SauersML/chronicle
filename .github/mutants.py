@@ -65,6 +65,8 @@ MUTANTS = [
     ("the front of a last record is copied", "src/convert.rs", "&& reads.peek().is_none()", "&& false", *ZEROED_COPY),
     ("the front of a last raw record is copied", "src/convert.rs",
      "&& source.is_front(offset)?", "&& record.encoding != PayloadEncoding::Raw", *ZEROED_COPY),
+    ("a store that lost saved records is copied", "src/convert.rs", "held.newest > newest", "false",
+     "a_store_that_lost_saved_records_is_opened_before_it_is_copied", "convert"),
 ]
 
 bad = 0

@@ -69,14 +69,15 @@ pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     known_features(from)?;
     let states = every_state(from)?;
     let _to = claim(to)?;
-    copy_log(from, to, form, &states).map(|(done, _)| done)
+    copy_log(from, to, form, &states).map(|(done, ..)| done)
 }
 
 /// Make `to` a store with everything that `from` holds, which no process may
 /// have open. Files under `blobs/` are linked where they can be. `to` has no
 /// MANIFEST until it is complete and every record in it was compared with the
 /// one it was made from, so nothing opens it before. A run that stopped goes
-/// on where it was.
+/// on where it was. Where the log lacks records that a sync had saved, it stops,
+/// as only an open of `from` says what they were.
 pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     let _from = lock(from)?;
     let features = known_features(from)?;
@@ -90,7 +91,15 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     kept.refuse_mixed_files(branches.needed())?;
     let states = every_state(from)?;
     let _to = claim(to)?;
-    let (done, moved) = copy_log(from, to, form, &states)?;
+    let (done, moved, newest) = copy_log(from, to, form, &states)?;
+    if let Some(held) = branches.held().filter(|held| held.newest > newest) {
+        return Err(StoreError::Corruption(format!(
+            "{} ends with record {newest}, but a sync had saved it as far as record {}: open the store, which says \
+             what is missing, and copy it then",
+            from.join("records.log").display(),
+            held.newest
+        )));
+    }
     compare(from, to)?;
     let states = match form {
         Form::Patches(_) => kept,
@@ -164,7 +173,8 @@ fn claim(to: &Path) -> Result<Lock> {
     Ok(lock)
 }
 
-fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result<(Converted, Moved)> {
+/// What was copied, where to, and the highest ID in `from`'s log.
+fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result<(Converted, Moved, u64)> {
     let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
     let copy = Arc::new(RecordLog::open_with_sync_interval(to.join("records.log"), u64::MAX)?);
     let sealed = matches!(form, Form::Patches(_));
@@ -273,7 +283,8 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
     }
     copy.sync()?;
     done.log_after = copy.size();
-    Ok((done, moved))
+    let newest = old.places.lock().keys().map(|id| id.0).max().unwrap_or(0);
+    Ok((done, moved, newest))
 }
 
 /// Fail unless `to` holds exactly the records of `from`, in order, each byte
