@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { Life, SLOTS, apply, digest, onlyDigits, readFractions } from './life.mjs';
+import { JOURNAL, Life, SLOTS, apply, digest, onlyDigits, readFractions } from './life.mjs';
 
 const STATES = Object.keys(SLOTS);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 24);
@@ -246,7 +246,7 @@ export function acknowledged(lines) {
 /** The check, and beside it a second witness that reads no state: by how much the newest record number of all branches lies below the promised one. */
 export async function check(params) {
   const seen = {}, result = await checked(params, seen);
-  return seen.behind > 0 ? { ...result, behind: seen.behind } : result;
+  return { ...result, ...(seen.behind > 0 && { behind: seen.behind }), ...(seen.entriesGone && { entriesGone: seen.entriesGone }) };
 }
 async function checked({ module, store: path, config, acks, lines = readFileSync(acks, 'utf8').split('\n').filter(Boolean), history = 12, power = false }, seen) {
   const JsStore = load(module);
@@ -275,14 +275,24 @@ async function checked({ module, store: path, config, acks, lines = readFileSync
     const bodies = new Map();
     const same = () => names.length === Object.keys(life.branches).length && names.every(name => life.branches[name] && STATES.every(state => life.digest(state, name) === found[name][state]));
     let match = null, near = null;
+    const entries = [];
     if (said.synced < 0 && same()) match = -1;
     for (let op; life.i < said.begun && (op = life.next());) {
       if (wanted.has(life.i)) past.push({ i: life.i, seq: said.seqs.get(life.i), branch: life.on, want: life.digests() });
       if (op.kind === 'body' && (said.bodies.has(life.i) || life.i === said.begun)) bodies.set(life.i, op.make());
+      if (op.kind === 'record' && life.i <= said.synced) entries.push({ i: life.i, n: op.n, want: digest(Buffer.from(op.text)) });
       if (life.i >= said.synced && same()) match = life.i;
       if (life.i === said.synced) near = names.flatMap(name => STATES.filter(state => life.branches[name] && life.digest(state, name) !== found[name][state]).map(state => `${state} on ${name}`));
     }
+    // Journal entries show in no state, so each promised one is looked for by itself.
+    if (entries.length) {
+      const there = new Map(store.getRecordIdsByType(JOURNAL).map(id => JSON.parse(store.getRecord(id).payload)).map(one => [one.n, digest(Buffer.from(one.text))]));
+      const other = entries.find(one => there.has(one.n) && there.get(one.n) !== one.want);
+      if (other) return { bad: `the journal entry of operation ${other.i} reads as other bytes` };
+      seen.entriesGone = entries.filter(one => !there.has(one.n)).length;
+    }
     if (match === null) return { bad: `it shows no moment from the last sync (${said.synced}) to the operation in flight (${said.begun}, ${said.kind}). Other than at the last sync: ${near?.slice(0, 6).join(', ')}; branches ${names.join(' ')}` };
+    if (seen.entriesGone) return { bad: `${seen.entriesGone} journal entries are missing that were written before the last sync (${said.synced}), and every state is right` };
     // What a build puts off saving it must build again from the log, the field indexes included.
     let indexes = null;
     if (config.crowd && match >= 20) for (const name of [names.at(-1), 'main']) {

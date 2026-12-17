@@ -426,11 +426,13 @@ async function throwing(builds, folded, rows, more) {
   const started = async (path, build) => {
     const copy = copyOf(path, 'started');
     const after = await look(copy, gone, { host: false, build });
-    const lists = JSON.stringify([...everything(copy)].filter(([id]) => LISTS.test(id)).sort());
+    const marks = [...everything(copy)].filter(([id]) => LISTS.test(id) && !id.endsWith('mergeQueue')).sort();
     const store = JsStore.open({ path: copy }), raw = {};
     try { for (const { id } of store.listStates()) if (LISTS.test(id)) raw[id.split(':').at(-1)] = id.endsWith('chunks') ? readable(store.getStateJson(id) ?? []) : store.getStateJson(id); } finally { store.close(); }
+    // The waiting merges have to be the same ones. In which order they wait is said apart: it decides only which one is made first.
+    const waiting = (raw.mergeQueue ?? []).map(one => JSON.stringify(one)), lists = JSON.stringify([marks, [...waiting].sort()]);
     const done = await look(copy, gone, { host: false, build, settle: true });
-    return { after, lists, raw, faults: [...after.faults, ...done.faults] };
+    return { after, lists, waiting, raw, faults: [...after.faults, ...done.faults] };
   };
 
   const whole = await run(-1);
@@ -452,12 +454,12 @@ async function throwing(builds, folded, rows, more) {
         say(same(one.kept, whole.kept) ? 'ok, throws: the next let-go already finished it' : 'throws: the next start finishes it', where);
       }
       for (const [i, [who, build]] of builds.entries()) {
-        const { after, lists, raw, faults: found } = await started(one.path, build);
+        const { after, lists, waiting, raw, faults: found } = await started(one.path, build);
         const here = `${where}, then started by ${who}`;
         if (found.length) say('BAD the memories disagree', `${here}: ${found.slice(0, 3).join('; ')}`);
         if (after.rows !== ends[i].after.rows) say('BAD rows are missing', `${here}: ${after.rows} of ${ends[i].after.rows}`);
         if (after.removed !== gone.length || lists !== ends[i].lists) say('BAD other lists than when nothing throws', `${here}: ${after.removed} of ${gone.length} rows out, ${after.memories.summaries.length} of ${ends[i].after.memories.summaries.length} summaries, ${after.memories.chunks.length} of ${ends[i].after.memories.chunks.length} records. ${differences(raw, ends[i].raw)}`);
-        else say('ok, throws: the same lists as when nothing throws', here);
+        else say(same(waiting, ends[i].waiting) ? 'ok, throws: the same lists as when nothing throws' : 'ok, throws: the same lists, but the waiting merges stand in another order', here);
       }
     } catch (error) { say('BAD the store does not open or fold', `${where}: ${error.message.slice(0, 300)}`); }
   };

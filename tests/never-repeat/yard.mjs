@@ -4,7 +4,7 @@
 //                       [--from <package> [--convert '<command>']]
 //   node yard.mjs damage --build <package> --name <text> --age month --dir <folder> [--hurts 60] [--looks 100] [--set '{...}']
 //   node yard.mjs kills --build <package> --name <text> --dir <folder> [--kills 1000] [--rounds write,open,steps,power,convert]
-//                       [--wide] [--beside <package>] [--body whole|chunked] [--broken late|nosync|nologsync|lonelog] [--from <package> [--convert '<command>']]
+//                       [--wide] [--journal] [--beside <package>] [--body whole|chunked] [--broken late|nosync|nologsync|lonelog] [--from <package> [--convert '<command>']]
 // `--wide` makes the files beside the log larger than 1 MiB. `--beside` opens a copy of each killed store too, and it is BAD if
 // only --build refuses it. With one round alone, all of --kills go to it.
 // `--from` lives the life with an older package and then converts: `--convert` gets the store's path as its last word. Without
@@ -181,7 +181,8 @@ async function damage() {
 
 // ---- kills ----
 const tally = {}, bad = [], where = {};
-let silent = 0, missed = 0, proven = 0;
+let silent = 0, missed = 0;
+const proven = { message: 0, entry: 0 };
 const count = (round, outcome) => { (tally[round] ??= {})[outcome] = (tally[round][outcome] ?? 0) + 1; };
 const note = (round, result, detail) => {
   if (result.bad || result.failed) { const opened = !/^it does not open/.test(result.bad ?? 'it does not open'); count(round, 'BAD'); if (opened) silent++; bad.push(`${round} ${detail}: ${result.bad ?? result.failed}`); if (bad.length <= 12 || (opened && silent <= 6)) say(`BAD ${bad.at(-1)}`.slice(0, 900)); return false; }
@@ -192,7 +193,7 @@ const note = (round, result, detail) => {
   if (result.inflight) count(round, 'of these, the body in flight went in again');
   return !result.unborn;
 };
-const tiny = (seed, more = {}) => settings('day', 'tiny', { seed, body: o.body, ...(o.body === 'chunked' && { bodyBytes: 250_000 }), ...(o.wide && { crowd: 9000 }), ...JSON.parse(o.set), ...more });
+const tiny = (seed, more = {}) => settings('day', 'tiny', { seed, body: o.body, ...(o.body === 'chunked' && { bodyBytes: 250_000 }), ...(o.wide && { crowd: 9000 }), ...(o.journal && { journal: { perTurn: 3 } }), ...JSON.parse(o.set), ...more });
 /** A life in which bodies come in many new pieces and syncs are rare, so that the thread that stores bodies is the one that gets killed. Only with `--rounds pieces` alone. */
 const piecesLife = seed => tiny(seed, { body: 'chunked', bodyBytes: 150_000, messageScale: 6, syncEvery: 10, sideEvery: 1000 });
 /** Start a step, and end it `after` ms after it says go, or not at all. Gives back how it ended. */
@@ -390,8 +391,8 @@ async function kills() {
   if (lost) say(`of the ${lost} BAD, ${silent} opened, and something synced was missing or wrong; the others refuse to open`);
   // Leaving out the syncs of the log alone has one meaning: a promised write is missing in a store that opens. Any other red proves nothing here.
   if (o.broken === 'lonelog') {
-    const good = proven > 0 && !missed;
-    say(good ? `CONTROL as it should be: ${proven} times a promised write was missing in a store that opens, and the check noticed each time` : `CONTROL FAILED: noticed ${proven} times, missed ${missed} times that a promised write was gone in a store that opens`);
+    const good = proven.message > 0 && (!o.journal || proven.entry > 0) && !missed;
+    say(good ? `CONTROL as it should be: in a store that opens, a promised message was missing ${proven.message} times and a promised journal entry ${proven.entry} times, and the check noticed every loss` : `CONTROL FAILED: noticed a missing message ${proven.message} times, a missing journal entry ${proven.entry} times, and missed ${missed} losses`);
     process.exitCode = good ? 0 : 1;
     return;
   }
@@ -455,7 +456,11 @@ async function power(images, plain) {
       if (gone) {
         const refuses = /^it does not open/.test(result.bad ?? ''), noticed = refuses || result.bad || result.failed;
         count('power', `PROMISED BYTES GONE from the log${lone ? ' after a sync of the log alone' : ''}: ${refuses ? 'it refuses to open' : noticed ? 'it opens, and the check noticed' : 'it opens, and the check MISSED it'}`);
-        if (lone && noticed && !refuses && result.bad) proven++;
+        // The two promises a host relies on: a message, which is a state change, and a journal entry, which no state shows.
+        const message = /^it shows no moment.*messages on /.test(result.bad ?? ''), entry = Boolean(result.entriesGone);
+        if (lone && message) proven.message++;
+        if (lone && entry) proven.entry++;
+        if (message || entry) count('power', `of the opened ones, missing: ${[message && 'a promised message', entry && 'a promised journal entry'].filter(Boolean).join(' and ')}${/every state is right$/.test(result.bad) ? ' alone' : ''}`);
         if (!refuses) count('power', result.behind ? 'of the opened ones, the newest record number is below the promised one' : 'of the opened ones, NO lower record number');
         if (!noticed) { missed++; say(`MISSED power ${detail}`); }
       }

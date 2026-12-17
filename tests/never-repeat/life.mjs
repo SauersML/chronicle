@@ -20,6 +20,8 @@ export const SLOTS = {
   framework: { strategy: 'snapshot' },
   resolutions: { strategy: 'snapshot' },
 };
+/** The type of the plain records: a host keeps journals and receipts in them, which no state shows. Messages are state changes. */
+export const JOURNAL = 'made-up/journal';
 export const INDEXES = [['messages', '/at', 'number'], ['messages', '/from', 'string']];
 
 const FULL = {
@@ -94,6 +96,9 @@ export class Life {
     this.number = 0;
     this.turnsLived = 0;
     this.steps = this.live();
+    // The journal draws its own chances, so that a life without one stays the life it was.
+    this.j = random(`journal/${config.seed}`);
+    this.entriesMade = 0;
     this.i = -1;
   }
 
@@ -133,6 +138,8 @@ export class Life {
   message(from, size) {
     const { r, config: { messageScale } } = this;
     const roll = r.next();
+    // A host's list also holds a few very large messages.
+    if (this.config.journal && this.j.next() < 0.06) size ??= 100_000 + this.j.int(500_000);
     const bytes = size ?? Math.ceil(messageScale * (roll < 0.7 ? 200 + r.int(800) : roll < 0.95 ? 1000 + r.int(3000) : 4000 + r.int(12_000)));
     const n = this.number++;
     const key = this.config.crowd ? `"key":"${this.key(n)}",` : '';
@@ -183,7 +190,9 @@ export class Life {
     if (side) { this.on = side; yield { kind: 'switch', name: side, fresh: 0 }; }
     const step = function* (life, item) { life.seen(item); yield life.append('messages', item); };
     yield* step(this, this.message('person'));
+    if (config.journal && this.j.next() < 0.4) yield { kind: 'sync', fresh: 0 };
     if (!side && config.body !== 'none') yield this.request();
+    if (config.journal) yield* this.journal(config.journal.perTurn);
     for (let n = 0; n < Math.max(config.thinking.every, config.receipts.every); n++) {
       if (n < config.thinking.every) yield this.table('thinking');
       if (n < config.receipts.every) yield this.table('receipts');
@@ -202,6 +211,18 @@ export class Life {
     if (side || (t + 1) % (config.syncEvery ?? 1) === 0) yield { kind: 'sync', fresh: 0 };
     if (side) { this.on = 'main'; yield { kind: 'switch', name: 'main', fresh: 0 }; }
     this.turnsLived++;
+  }
+
+  /** Journal entries as a host writes them: after a sync, before one, between two, or with none. Most are small, a few very large. */
+  *journal(many) {
+    const { j } = this;
+    for (let k = 0; k < many; k++) {
+      const how = j.next(), roll = j.next();
+      const size = roll < 0.75 ? 150 + j.int(1850) : roll < 0.96 ? 5000 + j.int(55_000) : 200_000 + j.int(800_000);
+      if (how < 0.4) yield { kind: 'sync', fresh: 0 };
+      yield { kind: 'record', n: this.entriesMade++, text: text(j, size), fresh: size };
+      if (how >= 0.25 && how < 0.65) yield { kind: 'sync', fresh: 0 };
+    }
   }
 
   /** A host that syncs once a second syncs within a turn too: after its first writes, and at its end. */
@@ -283,6 +304,7 @@ export async function apply(store, op) {
     case 'set': case 'rewrite': case 'leap': store.setState(op.state, op.make()); return null;
     case 'body': return op.chunked ? store.storeBlobAsync(op.make(), 'application/json', { chunked: true }) : store.storeBlob(op.make(), 'application/json');
     case 'sync': store.sync(); return null;
+    case 'record': store.appendJson(JOURNAL, { n: op.n, text: op.text }); return null;
     case 'switch': store.switchBranch(op.name); return null;
     case 'fork': store.createBranch(op.name, op.from); return null;
     case 'register': store.registerState(op.slot); return null;
