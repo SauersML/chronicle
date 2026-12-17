@@ -1,35 +1,58 @@
-//! A list in a long log, read by a process that starts with an empty disk cache.
-//! `cold_list build DIR CHANGES BESIDE` writes a list of 500 large and 1,500 small entries, then CHANGES small edits with
-//! BESIDE bytes of other records between two of them. `cold_list read DIR` opens it and reads the list.
-use chronicle::{RecordInput, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig};
-use serde_json::{json, Value};
+//! A list of 17,500 entries of 15 kB on average in a long log: what its changes and copies write, and its first read from an
+//! empty disk cache. `cold_list build DIR edits|appends CHANGES BESIDE`, then `cold_list read DIR`.
+//! BESIDE is how many bytes other records put into the log between two changes.
+use chronicle::{RecordInput, StateOperation, StateRegistration, StateStrategy, StateUpdateRecord, Store, StoreConfig, Sequence};
+use serde_json::json;
 use std::time::Instant;
+
+const ENTRIES: usize = 17_500;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let config = StoreConfig { path: args[2].clone().into(), blob_cache_size: 1, create_if_missing: true };
     if args[1] == "build" {
-        let (changes, beside): (usize, usize) = (args[3].parse().unwrap(), args[4].parse().unwrap());
+        let (changes, beside): (usize, usize) = (args[4].parse().unwrap(), args[5].parse().unwrap());
         let store = Store::create(config).unwrap();
         let strategy = StateStrategy::AppendLog { delta_snapshot_every: 50, full_snapshot_every: 10 };
         store.register_state(StateRegistration { id: "l".into(), strategy, initial_value: None }).unwrap();
-        let text = "lorem ipsum dolor sit amet, ".repeat(12_000);
-        let list: Vec<Value> = (0..2_000).map(|n| json!({"n": n, "text": text[..if n < 500 { 300_000 } else { 200 }]})).collect();
-        store.update_state("l", StateOperation::Snapshot(serde_json::to_vec(&list).unwrap())).unwrap();
-        let start = std::fs::metadata(format!("{}/records.log", args[2])).unwrap().len();
+        let text = "lorem ipsum dolor sit amet, ".repeat(1_100);
+        // Every second entry is small (about 500 bytes), the others about 29.5 kB.
+        let entry = |n: usize, len: usize| serde_json::to_vec(&json!({"n": n, "text": text[..len]})).unwrap();
+        let mut list = vec![b'['];
+        for n in 0..ENTRIES {
+            if n > 0 { list.push(b','); }
+            list.extend(entry(n, if n % 2 == 0 { 480 } else { 29_460 }));
+        }
+        list.push(b']');
+        store.update_state("l", StateOperation::Snapshot(list)).unwrap();
+        let from = store.current_branch().head.0;
+        let mut slowest = 0;
         for i in 0..changes {
-            if beside > 0 {
-                store.append(RecordInput::raw("other", vec![i as u8; beside])).unwrap();
-            }
-            let new_value = serde_json::to_vec(&json!({"n": 500 + i * 7 % 1_500, "text": text[..150 + i % 100]})).unwrap();
-            store.update_state("l", StateOperation::Edit { index: 500 + i * 7 % 1_500, new_value }).unwrap();
+            if beside > 0 { store.append(RecordInput::raw("other", vec![i as u8; beside])).unwrap(); }
+            let op = if args[3] == "edits" {
+                let index = i * 7 % (ENTRIES / 2) * 2;
+                StateOperation::Edit { index, new_value: entry(index, 430 + i % 100) }
+            } else {
+                StateOperation::Append(entry(ENTRIES + i, 14_960))
+            };
+            let t = Instant::now();
+            store.update_state("l", op).unwrap();
+            slowest = slowest.max(t.elapsed().as_millis());
         }
         store.sync().unwrap();
-        let end = std::fs::metadata(format!("{}/records.log", args[2])).unwrap().len();
-        println!("built: list 150 MB, {changes} small changes, {beside} bytes beside each; the log grew by {} MB", (end - start) / 1_000_000);
+        let (mut change, mut between, mut full, mut copies) = (0, 0, 0, 0);
+        for r in store.iter_from(Sequence(from + 1)) {
+            let r = r.unwrap().1;
+            if r.record_type != "state_update" { continue; }
+            match StateUpdateRecord::decode(&r).unwrap().operation {
+                StateOperation::Snapshot(_) => { full += r.payload.len(); copies += 1; }
+                StateOperation::DeltaSnapshot(_) => between += r.payload.len(),
+                _ => change += r.payload.len(),
+            }
+        }
+        println!("  changes {} MB | in-between copies {} MB | {copies} full copies {} MB | slowest write {slowest} ms", change / 1_000_000, between / 1_000_000, full / 1_000_000);
     } else {
-        // Open reads the log whole on this build, which fills the disk cache. The time that counts is the list's read
-        // after the cache has been emptied again, by the script between the two lines this prints.
+        // The open reads the log and fills the disk cache; the script empties it again between the two lines.
         let store = Store::open(config).unwrap();
         println!("opened");
         let mut line = String::new();
