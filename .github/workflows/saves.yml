@@ -1,10 +1,10 @@
-name: an hour with a list of 450 MB
+name: the memory runs side by side, a short check of the starter
 on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
 jobs:
-  check: # the same script on Linux, a minute long, so a mistake shows while the Mac is still waited for
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -13,38 +13,17 @@ jobs:
         with: { name: bindings-x86_64-unknown-linux-gnu, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
       - run: |
           bun add @animalabs/chronicle@0.6.0; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
-          mkdir a b; for d in a b; do cp saves.mjs package.json $d; cp -R node_modules $d; done
-          cp "$NEW" a/node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node
-          TEXT=1150 PRE=990 bun saves.mjs build $RUNNER_TEMP/s; ls -l $RUNNER_TEMP/s; cp -R $RUNNER_TEMP/s $RUNNER_TEMP/new; cp -R $RUNNER_TEMP/s $RUNNER_TEMP/old
-          (cd a; SECS=150 BUILD=new OUT=$PWD/../new.txt bun saves.mjs hour $RUNNER_TEMP/new) & (cd b; SECS=150 BUILD=0.6.0 OUT=$PWD/../old.txt bun saves.mjs hour $RUNNER_TEMP/old) & wait
-          bun saves.mjs judge new.txt old.txt
-  hour:
-    runs-on: macos-26
-    timeout-minutes: 110
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.4.4 }
-      - uses: actions/download-artifact@v4
-        with: { name: bindings-aarch64-apple-darwin, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
-      - run: |
-          sw_vers -productVersion; sysctl -n hw.memsize hw.ncpu
-          bun add @animalabs/chronicle@0.6.0; NEW=$(find with99 -name '*darwin-arm64*.node' | head -1)
-          mkdir a b; for d in a b; do cp saves.mjs package.json $d; cp -R node_modules $d; done
-          cp "$NEW" a/node_modules/@animalabs/chronicle/chronicle.darwin-arm64.node; shasum -a 256 [ab]/node_modules/@animalabs/chronicle/chronicle.darwin-arm64.node
-          export BUN_JSC_forceRAMSize=68719476736 MallocLargeCache=0
-          TEXT=1150 PRE=400 bun saves.mjs build $RUNNER_TEMP/s; ls -l $RUNNER_TEMP/s; cp -c -R $RUNNER_TEMP/s $RUNNER_TEMP/new; cp -c -R $RUNNER_TEMP/s $RUNNER_TEMP/old
-          export SECS=3600
-          (cd a; BUILD=new OUT=$PWD/../new.txt nohup bun saves.mjs hour $RUNNER_TEMP/new > ../new.log 2>&1 &) ; (cd b; BUILD=0.6.0 OUT=$PWD/../old.txt nohup bun saves.mjs hour $RUNNER_TEMP/old > ../old.log 2>&1 &)
-          sleep 1200; bun saves.mjs judge new.txt old.txt | tee so-far.txt
-      - uses: actions/upload-artifact@v4 # can be read while the job still runs
-        with: { name: after-20-minutes, path: '*.txt' }
-      - run: sleep 1200; bun saves.mjs judge new.txt old.txt | tee so-far.txt
-      - uses: actions/upload-artifact@v4
-        with: { name: after-40-minutes, path: '*.txt' }
-      - run: |
-          for i in $(seq 100); do sleep 15; [ $(grep -c '"done":true' new.txt) = 1 ] && [ $(grep -c '"done":true' old.txt) = 1 ] && break; done
-          tail -2 new.log old.log; sysctl vm.swapusage; bun saves.mjs judge new.txt old.txt | tee so-far.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: at-the-end, path: '*.txt' }
+          mkdir -p t/new t/old; for d in t/new t/old; do cp saves.mjs package.json $d; cp -R node_modules $d; done
+          cp "$NEW" t/new/node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node
+      - name: all of it, short
+        run: QUICK=1 LIMIT=6 MIN_FREE=5 python3 -I side.py t copy2 copy3 hour; cat t/out-*/copy2.rule.txt; ls -R t/out-* | head -60; df -h . | tail -1
+      - name: the limit stops one program and the others go on
+        run: |
+          ! QUICK=1 LIMIT=1 MIN_FREE=5 python3 -I side.py t copy2 hour
+      - name: the STOP file ends everything
+        run: |
+          (sleep 45; touch t/STOP) & ! QUICK=1 LIMIT=6 MIN_FREE=5 python3 -I side.py t copy2 hour; ps aux | grep -c '[s]aves.mjs' || true
+      - name: ending the starter ends its programs
+        run: |
+          python3 -c "import os; os.remove('t/STOP')"
+          QUICK=1 LIMIT=6 MIN_FREE=5 python3 -I side.py t copy2 hour & P=$!; sleep 45; kill -TERM $P; wait $P || true; ps aux | grep -c '[s]aves.mjs' || true
