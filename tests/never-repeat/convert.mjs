@@ -1,5 +1,5 @@
 // Stop the converter at every point where it changes the disk, and look at what is left.
-//   node convert.mjs --bin <folder with convert, aged, stopped> --images <images.mjs> --dir <folder> [--only kills,late,left,half,first,lost,beside,full,power] [--old <the same folder of an older build>] [--far <folder on another file system>] [--turns 40] [--full <mounted folder of a small file system>]
+//   node convert.mjs --bin <folder with convert, aged, stopped> --images <images.mjs> --dir <folder> [--only kills,late,left,half,first,short,lost,beside,full,power] [--old <the same folder of an older build>] [--far <folder on another file system>] [--turns 40] [--full <mounted folder of a small file system>]
 // A killed process leaves the same folder anywhere between two calls that change the disk. So one run is recorded, and then the
 // converter is killed as it asks for each such call, by its name and its number: strace counts every name for itself.
 import { spawn, spawnSync } from 'node:child_process';
@@ -8,7 +8,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
 import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { inOrder, kind, walk } from './truth.mjs';
+import { held, inOrder, kind, walk } from './truth.mjs';
 
 const { values: o } = parseArgs({ options: { bin: { type: 'string' }, dir: { type: 'string' }, far: { type: 'string' }, full: { type: 'string' }, old: { type: 'string' }, images: { type: 'string' }, only: { type: 'string', default: 'kills,late,left,half,lost,beside,full,power' }, turns: { type: 'string', default: '40' }, workers: { type: 'string', default: '4' }, most: { type: 'string', default: '100000' } } });
 if (!o.bin || !o.dir) throw new Error('say --bin and --dir');
@@ -113,6 +113,8 @@ async function points(command, args) {
 let rooms = 0;
 const each = async (list, work) => { let next = 0; await Promise.all(Array.from({ length: Number(o.workers) }, async () => { while (next < list.length && bad.length < 60) { const n = next++, room = join(DIR, `room-${rooms++}`); mkdirSync(room); await work(list[n], n, room); wipe(room); } })); };
 const report = name => { if (!Object.keys(tally).length) wrong(`${name}: NOTHING was checked`); say(`${name}: ${Object.entries(tally).map(([what, n]) => `${what} ${n}`).join('; ')}`); for (const key of Object.keys(tally)) delete tally[key]; };
+
+process.on('SIGTERM', () => { wrong('the time limit came first, so this is only what was checked until then'); report('stopped early'); process.exit(1); });
 
 /** A made-up store: aged writes the states, and the blobs are files of the shapes that matter: empty, small, large, many. */
 async function make() {
@@ -360,6 +362,38 @@ async function first() {
   report('the first new record of an old store is torn');
 }
 
+/**
+ * The log has lost its last records, and branches.bin still says that it held them. The converter has to stop: its copy would say nothing of that.
+ * The open says what is missing, or refuses if a state change is among it. After an open the converter goes through.
+ */
+async function short(form, store) {
+  let named = 0;
+  await each([1, 2, 3, 4, 5].flatMap(many => [false, true].map(front => [many, front])), async ([many, front], n, room) => {
+    const from = join(room, 'from'), to = join(room, 'to'), seen = join(room, 'seen'), log = join(from, 'records.log'), where = `${form}, the log lost its last ${many} records${front ? ' but for the front of one' : ''}`;
+    cpSync(store, from, { recursive: true });
+    const wrote = await run(bin('stopped'), ['noted', from]), says = held(from), all = walk(readFileSync(log));
+    if (wrote.code !== 0) throw new Error(`${where}: ${wrote.out.slice(0, 300)}`);
+    if (!says?.whole) { count('branches.bin says nothing of the log'); return; }
+    if (says.more || says.records !== all.length) { wrong(`${where}: before the loss branches.bin says ${says.records} records up to number ${says.newest}, and the log has ${all.length}`); return; }
+    named++;
+    truncateSync(log, all.at(-many).at + (front ? 30 : 0));
+    const source = files(from), got = await run(bin('convert'), [...convert(form), from, to]), moved = differs(files(from), source);
+    if (moved.length) wrong(`${where}: the source changed: ${moved.join(', ')}`);
+    if (got.code === 0) { wrong(`${where}: the converter says done`); return; }
+    count(`the converter says: ${got.out.split('\n').at(-1).replace(/\/\S+/g, 'PATH').replace(/\d+/g, 'N').slice(0, 190)}`);
+    if (existsSync(to)) { const copy = `${to}-seen`; cpSync(to, copy, { recursive: true }); if ((await run(bin('stopped'), ['open', copy])).code === 0) wrong(`${where}: the converter stops, and the folder opens`); }
+    const opened = await run(bin('stopped'), ['open', from]);
+    if (opened.code !== 0) { count('a state change is missing, and the store refuses'); if (many < 4) wrong(`${where}: only plain records are missing, and the store refuses: ${opened.out.slice(0, 250)}`); return; }
+    if (many >= 4) wrong(`${where}: a state change is missing, and the store opens`);
+    cpSync(from, seen, { recursive: true });
+    const again = await run(bin('convert'), [...convert(form), from, to]);
+    if (again.code !== 0) { wrong(`${where}: opened, and the converter still stops: ${again.out.slice(-300)}`); return; }
+    if (await reads(to) !== await reads(seen)) wrong(`${where}: opened and converted, and it reads otherwise`); else count('opened, converted, and it reads like the store');
+  });
+  report(`${form}, the log lost its end, and branches.bin says so`);
+  if (!named) say(`NO RESULT, ${form}: this build's branches.bin says nothing of the log`);
+}
+
 /** The first pass has more than the disk kept: a power cut takes the end of the store, and the writer goes on with the same numbers. */
 async function lost(form, store) {
   await each(Array.from({ length: 60 }), async (_, n, room) => {
@@ -545,6 +579,7 @@ if (only.includes('late')) { await late('patches', store); await late('whole', c
 if (only.includes('left')) { await left('patches', store); await left('whole', converted); }
 if (only.includes('half')) { await half('patches', store); await half('whole', converted); }
 if (only.includes('first') && o.old) await first();
+if (only.includes('short')) { await short('patches', store); await short('whole', converted); }
 if (only.includes('lost')) { await lost('patches', store); await lost('whole', converted); }
 if (only.includes('beside')) { await beside('patches', store); await beside('whole', converted); }
 if (only.includes('full') && o.full) { await full('patches', store); await full('whole', converted); }

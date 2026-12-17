@@ -6,6 +6,7 @@
 //! stopped branch DIR                    make a branch, which the log doesn't show
 //! stopped write DIR MS [TAG]            go on writing small changes for that long, and sync now and then
 //! stopped mix DIR TURNS                 plain records between the changes of states, some with the very bytes of a value
+//! stopped noted DIR                     sync twice, then a state change and three plain records with one sync, and end without closing
 //! stopped patched DIR                   keep one more state as patches, which has no value yet
 //! stopped last DIR journal|state|raw|filled|empty    sync, write one more record of that kind (raw: behind an empty one), and end without closing
 //! stopped records DIR                   a digest of every made-up plain record, with all that it holds
@@ -61,6 +62,18 @@ fn main() {
             }
             store.sync().unwrap();
         }
+        ["noted", dir] => {
+            let store = Store::open(config(dir, false)).unwrap_or_else(|e| fail(e));
+            store.update_state("small", StateOperation::Set(b"{\"saved\":true}".to_vec())).unwrap();
+            store.sync().unwrap();
+            store.sync().unwrap();
+            store.update_state("small", StateOperation::Set(b"{\"saved\":false}".to_vec())).unwrap();
+            for n in 0..3 {
+                store.append(RecordInput::json("made-up/journal", &serde_json::json!({ "noted": n })).unwrap()).unwrap();
+            }
+            store.sync().unwrap();
+            std::process::exit(0); // Nothing is closed, so nothing more is saved.
+        }
         ["patched", dir] => {
             let store = Store::open(config(dir, false)).unwrap_or_else(|e| fail(e));
             store.register_state(StateRegistration { id: "as patches".into(), strategy: StateStrategy::Patch, initial_value: None }).unwrap();
@@ -111,6 +124,6 @@ fn main() {
             }
             println!("{n} turns");
         }
-        _ => panic!("stopped open DIR | create DIR | copy patches|whole FROM TO | branch DIR | write DIR MS [TAG] | mix DIR TURNS | patched DIR | last DIR KIND | records DIR"),
+        _ => panic!("stopped open DIR | create DIR | copy patches|whole FROM TO | branch DIR | write DIR MS [TAG] | mix DIR TURNS | noted DIR | patched DIR | last DIR KIND | records DIR"),
     }
 }
