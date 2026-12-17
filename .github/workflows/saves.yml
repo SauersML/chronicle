@@ -1,12 +1,10 @@
-name: memory at a full copy of the list
+name: an hour with a list of 450 MB
 on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
 jobs:
-  check:
-    if: false
-    # the same script on Linux first, so a mistake shows before the long wait for a Mac
+  check: # the same script on Linux, a minute long, so a mistake shows while the Mac is still waited for
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -14,21 +12,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: bindings-x86_64-unknown-linux-gnu, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
       - run: |
-          bun add @animalabs/chronicle@0.6.0
-          P=node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node; cp $P plain.node; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
-          export SECS=40; PRE=905 bun saves.mjs build $RUNNER_TEMP/due; PRE=920 bun saves.mjs build $RUNNER_TEMP/done
-          for b in with99 plain; do
-            if [ $b = plain ]; then cp plain.node $P; else cp "$NEW" $P; fi
-            for s in due done; do
-              W=no; if [ $s = due ]; then W=yes; fi
-              cp -R $RUNNER_TEMP/$s $RUNNER_TEMP/$b-$s; WANT=$W BUILD="linux $b $s" bun saves.mjs copy $RUNNER_TEMP/$b-$s
-            done
-            cp -R $RUNNER_TEMP/due $RUNNER_TEMP/$b-nosync; SYNC=no WANT=yes BUILD="linux $b due nosync" bun saves.mjs copy $RUNNER_TEMP/$b-nosync
-          done
-  copy: # Linux passed on the same script in run 49996122747
-    strategy: { fail-fast: false, matrix: { machine: [2] } }
+          bun add @animalabs/chronicle@0.6.0; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
+          mkdir a b; for d in a b; do cp saves.mjs package.json $d; cp -R node_modules $d; done
+          cp "$NEW" a/node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node
+          TEXT=1150 PRE=990 bun saves.mjs build $RUNNER_TEMP/s; ls -l $RUNNER_TEMP/s; cp -R $RUNNER_TEMP/s $RUNNER_TEMP/new; cp -R $RUNNER_TEMP/s $RUNNER_TEMP/old
+          (cd a; SECS=150 BUILD=new OUT=$PWD/../new.txt bun saves.mjs hour $RUNNER_TEMP/new) & (cd b; SECS=150 BUILD=0.6.0 OUT=$PWD/../old.txt bun saves.mjs hour $RUNNER_TEMP/old) & wait
+          bun saves.mjs judge new.txt old.txt
+  hour:
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -36,18 +28,23 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: bindings-aarch64-apple-darwin, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
       - run: |
-          sw_vers -productVersion; sysctl -n hw.memsize
-          bun add @animalabs/chronicle@0.6.0
-          P=node_modules/@animalabs/chronicle/chronicle.darwin-arm64.node; cp $P plain.node; NEW=$(find with99 -name '*darwin-arm64*.node' | head -1); shasum -a 256 plain.node "$NEW"
-          export BUN_JSC_forceRAMSize=68719476736
-          PRE=860 bun saves.mjs build $RUNNER_TEMP/due; PRE=920 bun saves.mjs build $RUNNER_TEMP/done; ls -l $RUNNER_TEMP/due $RUNNER_TEMP/done
-          one() { # build, store, 'asis', 'cache0' or 'nosync'
-            if [ $1 = plain ]; then cp plain.node $P; else cp "$NEW" $P; fi
-            W=no; if [ $2 = due ]; then W=yes; fi
-            cp -c -R $RUNNER_TEMP/$2 $RUNNER_TEMP/$1-$2-$3
-            if [ $3 = cache0 ]; then export MallocLargeCache=0; else unset MallocLargeCache; fi
-            if [ $3 = nosync ]; then export SYNC=no; else unset SYNC; fi
-            SECS=240 WANT=$W BUILD="$1 $2 $3" bun saves.mjs copy $RUNNER_TEMP/$1-$2-$3 || echo "FAILED $1 $2 $3"
-          }
-          for b in with99 plain with99 plain; do one $b due nosync; mv $RUNNER_TEMP/$b-due-nosync $RUNNER_TEMP/$b-$RANDOM; done
-          for c in asis cache0; do for s in due done; do for b in with99 plain; do one $b $s $c; done; done; done
+          sw_vers -productVersion; sysctl -n hw.memsize hw.ncpu
+          bun add @animalabs/chronicle@0.6.0; NEW=$(find with99 -name '*darwin-arm64*.node' | head -1)
+          mkdir a b; for d in a b; do cp saves.mjs package.json $d; cp -R node_modules $d; done
+          cp "$NEW" a/node_modules/@animalabs/chronicle/chronicle.darwin-arm64.node; shasum -a 256 [ab]/node_modules/@animalabs/chronicle/chronicle.darwin-arm64.node
+          export BUN_JSC_forceRAMSize=68719476736 MallocLargeCache=0
+          TEXT=1150 PRE=400 bun saves.mjs build $RUNNER_TEMP/s; ls -l $RUNNER_TEMP/s; cp -c -R $RUNNER_TEMP/s $RUNNER_TEMP/new; cp -c -R $RUNNER_TEMP/s $RUNNER_TEMP/old
+          export SECS=3600
+          (cd a; BUILD=new OUT=$PWD/../new.txt nohup bun saves.mjs hour $RUNNER_TEMP/new > ../new.log 2>&1 &) ; (cd b; BUILD=0.6.0 OUT=$PWD/../old.txt nohup bun saves.mjs hour $RUNNER_TEMP/old > ../old.log 2>&1 &)
+          sleep 1200; bun saves.mjs judge new.txt old.txt | tee so-far.txt
+      - uses: actions/upload-artifact@v4 # can be read while the job still runs
+        with: { name: after-20-minutes, path: '*.txt' }
+      - run: sleep 1200; bun saves.mjs judge new.txt old.txt | tee so-far.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: after-40-minutes, path: '*.txt' }
+      - run: |
+          for i in $(seq 100); do sleep 15; [ $(grep -c '"done":true' new.txt) = 1 ] && [ $(grep -c '"done":true' old.txt) = 1 ] && break; done
+          tail -2 new.log old.log; sysctl vm.swapusage; bun saves.mjs judge new.txt old.txt | tee so-far.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: at-the-end, path: '*.txt' }
