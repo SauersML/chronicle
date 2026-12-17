@@ -684,8 +684,30 @@ impl RecordLog {
     /// possibly-torn or garbage bytes: a corrupt `payload_len` of `0xFFFFFFFF`
     /// would otherwise request a 4 GiB allocation and OOM-kill the process
     /// mid-recovery (fatal inside a memory-cgroup'd container).
-    fn read_record_bounded(file: &mut File, remaining: u64) -> Result<Record> {
-        Self::read_record_inner(file, Some(remaining))
+    ///
+    /// Reads the record at `start` of a log that is `file_size` long, and
+    /// rejects the front of one that zeros follow. A power cut can bring back
+    /// what wasn't synced as zeros. Such a front reads as whole: its payload's
+    /// length is 0 then, and its checksum, which covers the payload alone,
+    /// fits. An empty raw record stays, since it can have been synced, while an
+    /// empty payload in JSON or MessagePack couldn't be read anyway. A front
+    /// stays where another record follows, as in a log an earlier release has
+    /// written on.
+    fn read_record_bounded(file: &mut File, start: u64, file_size: u64) -> Result<Record> {
+        file.seek(SeekFrom::Start(start))?;
+        let record = Self::read_record_inner(file, Some(file_size - start))?;
+        if record.encoding != PayloadEncoding::Raw && record.payload.is_empty() {
+            let end = file.stream_position()?;
+            let mut next = [0u8; 1];
+            if end < file_size {
+                file.read_exact(&mut next)?;
+                file.seek(SeekFrom::Start(end))?;
+            }
+            if next == [0] {
+                return Err(StoreError::InvalidFormat("the front of a record that ends in zeros".into()));
+            }
+        }
+        Ok(record)
     }
 
     /// Shared record decoder. When `bound` is `Some(remaining)`, any length
@@ -846,9 +868,7 @@ impl RecordLog {
         let mut branch_max_seq: HashMap<BranchId, Sequence> = HashMap::new();
 
         while valid_len < file_size {
-            file.seek(SeekFrom::Start(valid_len))?;
-            let remaining = file_size - valid_len;
-            match Self::read_record_bounded(file, remaining) {
+            match Self::read_record_bounded(file, valid_len, file_size) {
                 Ok(record) => {
                     max_id = max_id.max(record.id.0);
                     let entry = branch_max_seq
@@ -937,8 +957,7 @@ impl RecordLog {
                 for i in 0..=buf.len() - magic_len {
                     if &buf[i..i + magic_len] == LOG_MAGIC {
                         let candidate = pos + i as u64;
-                        file.seek(SeekFrom::Start(candidate))?;
-                        match Self::read_record_bounded(file, file_size - candidate) {
+                        match Self::read_record_bounded(file, candidate, file_size) {
                             Ok(rec) => {
                                 if rec.id.0 > max_id {
                                     return Ok(true);
