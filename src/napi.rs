@@ -276,6 +276,10 @@ pub struct JsStoreStats {
     pub state_slot_count: i64,
     pub total_size_bytes: i64,
     pub blob_size_bytes: i64,
+    /// Where in `records.log` the open began to check it, 0 if it checked it
+    /// all. `records.idx` covers what comes before; delete that file before an
+    /// open to have the whole log checked.
+    pub log_checked_from: i64,
 }
 
 /// What the most recent `open` had to recover, surfaced to JavaScript:
@@ -729,7 +733,7 @@ impl JsStore {
             }
             // Sync before closing
             store
-                .sync()
+                .checkpoint()
                 .map_err(|error| match error {
                     StoreError::DurabilityLost(text) => StoreError::DurabilityLost(format!(
                         "{text}. That advice doesn't apply here: close() has closed this handle, \
@@ -1095,6 +1099,20 @@ impl JsStore {
             .map_err(|_| coded(ErrorCode::InvalidOperation, "Invalid hash"))?;
         let blob = store.get_blob(&hash).map_err(to_napi_error)?;
         Ok(blob.map(|b| Buffer::from(b.content)))
+    }
+
+    /// How many bytes `getBlob` returns for this hash, or null for a blob
+    /// that isn't stored, without reading them: only the header of the blob's
+    /// file is read. It throws when the header can't be read, or when the file
+    /// of a blob stored whole is too short for the length it names. Other
+    /// damage shows only when `getBlob` reads the blob.
+    #[napi]
+    pub fn get_blob_len(&self, hash: String) -> Result<Option<i64>> {
+        let store = self.get_store()?;
+        let hash = crate::Hash::from_hex(&hash)
+            .map_err(|_| coded(ErrorCode::InvalidOperation, "Invalid hash"))?;
+        let len = store.blob_len(&hash).map_err(to_napi_error)?;
+        Ok(len.map(|len| len as i64))
     }
 
     // --- Branches ---
@@ -1829,6 +1847,7 @@ impl JsStore {
             state_slot_count: stats.state_slot_count as i64,
             total_size_bytes: stats.total_size_bytes as i64,
             blob_size_bytes: stats.blob_size_bytes as i64,
+            log_checked_from: stats.log_checked_from as i64,
         })
     }
 
@@ -2046,6 +2065,10 @@ impl JsStore {
     }
 
     /// Flush pending record/state contents and publish metadata checkpoints.
+    /// Large checkpoints (over 1 MiB) wait until the log has grown by their
+    /// size or by 10,000 state updates, and until then an open replays the
+    /// updates from the log.
+    /// `close()` always publishes them.
     /// A failure to save field indexes is only logged, since they are derived.
     /// Once an fsync of the record log has failed, this call's own or a
     /// periodic one, records written since the last good fsync may not have
@@ -2443,29 +2466,24 @@ impl JsStore {
 
     // --- State Field Indexes ---
 
-    /// Register (or refresh) a secondary index on a JSON field of every item
-    /// in a state slot (state slots are JSON arrays, e.g. context-manager's
-    /// `messages` slot). `field` is a JSON-pointer path (e.g. `/timestamp` or
-    /// `/metadata/external/channelId`). `kind` is `"number"` or `"string"`.
+    /// Let this branch search a JSON field of every item in a list state, such
+    /// as context-manager's `messages`. `field` is a JSON pointer (e.g.
+    /// `/timestamp` or `/metadata/external/channelId`). `kind` is `"number"`
+    /// or `"string"`.
     ///
-    /// Idempotent — a no-op if an index for this `(stateId, field)` is
-    /// already registered, fresh (same branch, same slot head), and of the
-    /// same kind. Incrementally maintained thereafter as the slot mutates
-    /// (append, edit, redact, set/snapshot) on the branch it was registered
-    /// on, and persisted alongside the store.
+    /// Registering reads nothing, and doesn't throw for what the state holds.
+    /// Registering a field again as the same kind changes nothing, and as
+    /// another kind replaces it. The field's first search reads the list. While
+    /// the list stays in the state cache, a later one reads only the parts of
+    /// it that writes changed since.
     ///
-    /// Indexes are per branch (the current branch; on a view, the pinned
-    /// branch). Writes on other branches to the same `stateId` neither
-    /// update nor drop this index, and a branch that has not registered the
-    /// index has none: queries there return `null` until it registers its
-    /// own. Registering on a branch whose slot is unchanged since it forked
-    /// copies the parent's index instead of rebuilding it; either way each
-    /// branch's index costs memory proportional to the slot's length.
+    /// Registrations are per branch (the current branch; on a view, the
+    /// pinned branch), and a new branch starts with none. Branches share the
+    /// memory of the parts of the list they share in the state cache.
     ///
-    /// Unlike `registerState`, this doesn't checkpoint before returning: an
-    /// index is derived from its state, so a crash before the next `sync()`
-    /// loses only the index. Queries then return `null`, the cue to call
-    /// this again.
+    /// Unlike `registerState`, this doesn't checkpoint before returning, so a
+    /// crash before the next `sync()` loses the registration. Queries then
+    /// return `null`, the cue to call this again.
     #[napi]
     pub fn register_state_field_index(
         &self,
@@ -2497,11 +2515,11 @@ impl JsStore {
     /// ordinals (array indices), not content — fetch items separately via
     /// `getStateItemJson`/`getStateSlice`.
     ///
-    /// Returns `null` if no such `"number"` index is currently registered
-    /// on this branch (never registered there, registered as `"string"`
-    /// instead, or dropped by a parse failure) — distinct from `[]`, an index
-    /// that exists but has no matches in range. Treat `null` as "call
-    /// `registerStateFieldIndex` again", not as "empty range".
+    /// Returns `null` if this branch hasn't registered the field as a
+    /// `"number"`, which `registerStateFieldIndex` mends, or if the state's
+    /// value isn't a list of JSON items, which it doesn't. That is distinct
+    /// from `[]`, which says that nothing matched. Throws if a bound is NaN or
+    /// the log can't be read.
     #[napi]
     pub fn query_state_index_range(
         &self,
@@ -2510,23 +2528,24 @@ impl JsStore {
         opts: JsIndexRangeQuery,
     ) -> Result<Option<Vec<u32>>> {
         let (store, branch) = self.target()?;
-        Ok(store.query_state_index_range_on(
-            branch,
-            &state_id,
-            &field,
-            opts.gte,
-            opts.lte,
-            opts.limit.map(|l| l as usize),
-            opts.offset.map(|o| o as usize),
-            opts.reverse.unwrap_or(false),
-        ))
+        store
+            .query_state_index_range_on(
+                branch,
+                &state_id,
+                &field,
+                opts.gte,
+                opts.lte,
+                opts.limit.map(|l| l as usize),
+                opts.offset.map(|o| o as usize),
+                opts.reverse.unwrap_or(false),
+            )
+            .map_err(to_napi_error)
     }
 
     /// Query ordinals of a registered string field index equal to `value`.
     /// Returns matching ordinals only.
     ///
-    /// Returns `null` if no such `"string"` index is currently registered —
-    /// see `queryStateIndexRange`'s doc for the `null` vs `[]` distinction.
+    /// Returns `null` as `queryStateIndexRange` does, here for a `"string"`.
     #[napi]
     pub fn query_state_index_eq(
         &self,
@@ -2536,20 +2555,21 @@ impl JsStore {
         opts: JsIndexEqQuery,
     ) -> Result<Option<Vec<u32>>> {
         let (store, branch) = self.target()?;
-        Ok(store.query_state_index_eq_on(
-            branch,
-            &state_id,
-            &field,
-            &value,
-            opts.limit.map(|l| l as usize),
-            opts.offset.map(|o| o as usize),
-        ))
+        store
+            .query_state_index_eq_on(
+                branch,
+                &state_id,
+                &field,
+                &value,
+                opts.limit.map(|l| l as usize),
+                opts.offset.map(|o| o as usize),
+            )
+            .map_err(to_napi_error)
     }
 
     /// Distinct values and ordinal counts for a registered string field
-    /// index — O(index size), no content decoding.
-    ///
-    /// Returns `null` if no such `"string"` index is currently registered.
+    /// index. Returns `null` as `queryStateIndexRange` does, here for a
+    /// `"string"`.
     #[napi]
     pub fn get_state_index_value_counts(
         &self,
@@ -2557,13 +2577,14 @@ impl JsStore {
         field: String,
     ) -> Result<Option<Vec<JsValueCount>>> {
         let (store, branch) = self.target()?;
-        Ok(store
+        let counts = store
             .get_state_index_value_counts_on(branch, &state_id, &field)
-            .map(|counts| {
-                counts
-                    .into_iter()
-                    .map(|(value, count)| JsValueCount { value, count })
-                    .collect()
-            }))
+            .map_err(to_napi_error)?;
+        Ok(counts.map(|counts| {
+            counts
+                .into_iter()
+                .map(|(value, count)| JsValueCount { value, count })
+                .collect()
+        }))
     }
 }

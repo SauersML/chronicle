@@ -115,6 +115,22 @@ fn the_front_of_a_record_before_zeros_is_no_record() {
     assert!(matches!(refused, Err(StoreError::Corruption(_))), "a saved state change is gone: {refused:?}");
 }
 
+/// A release without that check can have opened the store, so that the saved
+/// record index covers the front.
+#[test]
+fn a_zeroed_front_that_the_saved_index_covers_goes_too() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    store.append(RecordInput::raw("message", vec![1; 2 << 20])).unwrap();
+    // Byte for byte what zeros right behind a JSON record's encoding leave.
+    let front = RecordInput { encoding: PayloadEncoding::Json, ..RecordInput::raw("message", Vec::new()) };
+    store.append(front).unwrap();
+    drop(store);
+    assert!(std::fs::metadata(path.join("records.idx")).unwrap().len() > 0, "the index is saved");
+    assert_eq!(Store::open(config(&path)).unwrap().current_branch().head.0, 1);
+}
+
 #[test]
 fn torn_tail_record_is_recovered_on_open() {
     let dir = TempDir::new().unwrap();

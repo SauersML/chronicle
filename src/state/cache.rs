@@ -13,15 +13,21 @@
 //! key but finds a live value at its head offset takes a reference to it
 //! instead of walking the log again: no re-materialization and no copy.
 //!
-//! [`StateItems`] is the per-item form of an array-shaped state. It is a
-//! persistent vector (fixed-size chunks of reference-counted items), so a
-//! branch that appends to, edits or redacts an inherited array derives its
-//! new value from the cached one by copying a few pointers, and the two
-//! versions keep sharing every item and every untouched chunk.
+//! [`StateItems`] is the per-item form of an array-shaped state. For an item
+//! read from the log it keeps where the log holds it, not its bytes, so a
+//! list costs memory by its length and not by its size. It is a persistent
+//! vector (fixed-size chunks), so a branch that appends to, edits or redacts
+//! an inherited array derives its new value from the cached one by copying a
+//! few entries, and the two versions keep sharing every untouched chunk.
 
+use super::field_index::{ChunkValues, FieldIndexKind, FieldValues};
+use crate::error::{Result, StoreError};
+use crate::records::RecordLog;
 use lru::LruCache;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock, Weak};
 
 struct Entry<T> {
@@ -185,47 +191,134 @@ pub(super) struct StateBytes {
 }
 
 /// Number of items per chunk of a [`StateItems`]. Deriving a new version
-/// copies at most one chunk of pointers per touched position plus one pointer
-/// per chunk, so this bounds the per-write cost (about 16 KiB) while keeping
+/// copies at most one chunk of entries per touched position plus one pointer
+/// per chunk, so this bounds the per-write cost (about 24 KiB) while keeping
 /// the chunk list short (one pointer per 1024 items).
-const CHUNK: usize = 1024;
+pub(super) const CHUNK: usize = 1024;
 
-/// The items of an array-shaped (AppendLog) state, each as its raw JSON
+/// The most bytes one read of the log takes for several items. Writers wait
+/// for a read.
+const MAX_READ: u64 = 4 << 20;
+
+/// The most bytes between two items that one read takes both across. Items
+/// appended one at a time have the rest of their records between them.
+const MAX_GAP: u64 = 16 << 10;
+
+/// One item of a [`StateItems`].
+#[derive(Clone, Debug)]
+pub(super) enum Item {
+    /// The log file holds its `len` bytes at `offset`, and they had this
+    /// CRC-32 when the record was read. Nothing rewrites a record.
+    Logged { offset: u64, len: u32, crc: u32 },
+    Held(Arc<[u8]>),
+}
+
+impl Item {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Item::Logged { len, .. } => *len as usize,
+            Item::Held(bytes) => bytes.len(),
+        }
+    }
+}
+
+/// The JSON value `item` in serde_json's own spelling, or `None` if it isn't
+/// one.
+pub(super) fn reserialized(item: &[u8]) -> Option<Vec<u8>> {
+    let value: serde_json::Value = serde_json::from_slice(item).ok()?;
+    serde_json::to_vec(&value).ok()
+}
+
+#[derive(Debug, Default)]
+struct Chunk {
+    items: Vec<Item>,
+    /// The values searches read from these items, by field. They go when the
+    /// items change, and a copy of the chunk, made to be changed, has none.
+    fields: Mutex<Vec<(String, FieldIndexKind, Arc<FieldValues>)>>,
+}
+
+impl Clone for Chunk {
+    fn clone(&self) -> Self {
+        Chunk { items: self.items.clone(), fields: Mutex::default() }
+    }
+}
+
+impl Chunk {
+    fn items_mut(self: &mut Arc<Self>) -> &mut Vec<Item> {
+        let chunk = Arc::make_mut(self);
+        chunk.fields.get_mut().clear();
+        &mut chunk.items
+    }
+
+    /// A field's values in these items, whose bytes `read` gives.
+    fn field_values(
+        &self,
+        pointer: &str,
+        kind: FieldIndexKind,
+        read: impl FnOnce(&mut Vec<u8>) -> Result<Vec<Range<usize>>>,
+    ) -> Result<Arc<FieldValues>> {
+        let mut fields = self.fields.lock();
+        if let Some((_, _, values)) = fields.iter().find(|(p, k, _)| p == pointer && *k == kind) {
+            return Ok(Arc::clone(values));
+        }
+        let mut text = Vec::new();
+        let items = read(&mut text)?;
+        let items = items.into_iter().map(|at| &text[at]);
+        let values = Arc::new(FieldValues::read(items, pointer, kind));
+        fields.push((pointer.to_string(), kind, Arc::clone(&values)));
+        Ok(values)
+    }
+}
+
+/// The items of an array-shaped (AppendLog) state, each given as its raw JSON
 /// bytes.
 ///
 /// Returned by [`StateManager::get_state_items`](super::StateManager::get_state_items)
-/// behind an `Arc`. Indexing and iteration yield `&[u8]`.
+/// behind an `Arc`. An item is read from the log when it is asked for, unless
+/// it was written since the list was read or the log spells it otherwise.
 ///
-/// Internally a persistent vector: items are reference-counted and grouped
-/// in chunks that are themselves reference-counted, so the version of an
-/// array after an append/edit/redact shares all untouched items and chunks
-/// with the version before it — and with every other branch holding either.
-#[derive(Clone, Debug, Default)]
+/// Internally a persistent vector: items are grouped in chunks that are
+/// reference-counted, so the version of an array after an append/edit/redact
+/// shares all untouched chunks with the version it was derived from, and
+/// cloning is O(chunks).
+#[derive(Clone, Default)]
 pub struct StateItems {
     /// Every chunk but the last holds exactly `CHUNK` items; the last holds
     /// `1..=CHUNK`. No empty chunks.
-    chunks: Vec<Arc<Vec<Arc<[u8]>>>>,
+    chunks: Vec<Arc<Chunk>>,
     len: usize,
+    /// The log that `Item::Logged` items are in.
+    log: Option<Arc<RecordLog>>,
     /// See [`StateBytes::canonical`].
-    canonical: bool,
+    pub(super) canonical: bool,
+    /// Whether `to_json` of all items gives the value's own bytes: always for
+    /// a canonical value, and for another one written without spaces between
+    /// its items.
+    pub(super) joins_exactly: bool,
     /// The canonical form of a value that is not known to be canonical,
     /// computed on first need (see `into_canonical`) and then shared by
     /// everyone holding this value. Always empty on a canonical value.
     canonical_form: OnceLock<Option<Arc<StateItems>>>,
 }
 
+impl std::fmt::Debug for StateItems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateItems").field("len", &self.len).finish_non_exhaustive()
+    }
+}
+
 impl StateItems {
     pub(super) fn from_items<'a>(items: impl Iterator<Item = &'a [u8]>, canonical: bool) -> Self {
-        let mut out = StateItems {
-            chunks: Vec::new(),
-            len: 0,
-            canonical,
-            canonical_form: OnceLock::new(),
-        };
+        let mut out = StateItems { canonical, joins_exactly: canonical, ..Self::default() };
         for item in items {
-            out.push(Arc::from(item));
+            out.push(Item::Held(Arc::from(item)));
         }
         out
+    }
+
+    /// No items yet, for ones that `log` holds.
+    pub(super) fn in_log(log: &Arc<RecordLog>) -> Self {
+        StateItems { log: Some(Arc::clone(log)), ..Self::default() }
     }
 
     /// Number of items.
@@ -239,35 +332,89 @@ impl StateItems {
     }
 
     /// Raw JSON bytes of the item at `index`.
-    pub fn get(&self, index: usize) -> Option<&[u8]> {
+    pub fn get(&self, index: usize) -> Result<Option<Vec<u8>>> {
         if index >= self.len {
-            return None;
+            return Ok(None);
         }
-        Some(&self.chunks[index / CHUNK][index % CHUNK])
+        let mut item = Vec::new();
+        self.read_into(index, index + 1, &mut item)?;
+        Ok(Some(item))
     }
 
-    /// All items in order.
-    pub fn iter(&self) -> impl Iterator<Item = &[u8]> + '_ {
-        self.chunks
-            .iter()
-            .flat_map(|chunk| chunk.iter().map(|item| &**item))
+    /// Items `start..end`, clamped to the length, as a JSON array.
+    pub fn to_json(&self, start: usize, end: usize) -> Result<Vec<u8>> {
+        let mut json = vec![b'['];
+        self.read_into(start, end, &mut json)?;
+        json.push(b']');
+        Ok(json)
     }
 
-    /// The items in `start..end` (clamped to the length), in order.
-    pub fn range(&self, start: usize, end: usize) -> impl Iterator<Item = &[u8]> + '_ {
+    fn entries(&self, start: usize, end: usize) -> impl Iterator<Item = &Item> + '_ {
         let end = end.min(self.len);
-        let start = start.min(end);
-        (start..end).map(move |i| &*self.chunks[i / CHUNK][i % CHUNK])
+        (start.min(end)..end).map(move |i| &self.chunks[i / CHUNK].items[i % CHUNK])
     }
 
-    pub(super) fn is_canonical(&self) -> bool {
-        self.canonical
+    /// Append items `start..end`, clamped to the length, to `text` with commas
+    /// between them. Returns where each one is in it.
+    fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
+        text.reserve(self.entries(start, end).map(|item| item.len() + 1).sum());
+        let mut spans = Vec::with_capacity(end.min(self.len).saturating_sub(start));
+        // The part of the log read last, and where it starts there.
+        let mut read: Vec<u8> = Vec::new();
+        let mut read_at = 0;
+        for (i, item) in self.entries(start, end).enumerate() {
+            if i > 0 {
+                text.push(b',');
+            }
+            let from = text.len();
+            match item {
+                Item::Held(bytes) => text.extend_from_slice(bytes),
+                Item::Logged { offset, len, crc } => {
+                    let end_of_item = offset + u64::from(*len);
+                    if *offset < read_at || end_of_item > read_at + read.len() as u64 {
+                        let mut read_end = end_of_item;
+                        for next in self.entries(start + i + 1, end) {
+                            let Item::Logged { offset: next, len, .. } = next else { continue };
+                            let next_end = next + u64::from(*len);
+                            let near = *next >= read_end && next - read_end <= MAX_GAP;
+                            if !near || next_end - offset > MAX_READ {
+                                break;
+                            }
+                            read_end = next_end;
+                        }
+                        read_at = *offset;
+                        read.resize((read_end - offset) as usize, 0);
+                        let log = self.log.as_ref().ok_or(StoreError::NotInitialized)?;
+                        log.read_range(*offset, &mut read)?;
+                    }
+                    let bytes = &read[(offset - read_at) as usize..][..*len as usize];
+                    let got = crc32fast::hash(bytes);
+                    if got != *crc {
+                        return Err(StoreError::ChecksumMismatch { expected: *crc, got, offset: None });
+                    }
+                    text.extend_from_slice(bytes);
+                }
+            }
+            spans.push(from..text.len());
+        }
+        Ok(spans)
+    }
+
+    /// A field's values in these items (see `field_index`), read from the
+    /// chunks that no search has read them from.
+    pub(super) fn field_values(&self, pointer: &str, kind: FieldIndexKind) -> Result<ChunkValues> {
+        let chunks = self.chunks.iter().enumerate();
+        chunks
+            .map(|(i, chunk)| {
+                chunk.field_values(pointer, kind, |text| self.read_into(i * CHUNK, (i + 1) * CHUNK, text))
+            })
+            .collect()
     }
 
     /// This value with every item in canonical form — the form a
     /// re-materialization after the next write would give each item — as the
     /// base to derive that next value from. `None` if an item is not valid
-    /// JSON (materialization would fail too).
+    /// JSON (materialization would fail too) or can't be read.
     ///
     /// A value already known canonical is returned as is. Otherwise each
     /// item is decoded and re-serialized once, and the result is remembered
@@ -289,55 +436,54 @@ impl StateItems {
 
     fn canonicalize(&self) -> Option<StateItems> {
         let mut chunks = Vec::with_capacity(self.chunks.len());
-        for chunk in &self.chunks {
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            let mut text = Vec::new();
+            let spans = self.read_into(i * CHUNK, (i + 1) * CHUNK, &mut text).ok()?;
             let mut unchanged = true;
-            let mut items = Vec::with_capacity(chunk.len());
-            for item in chunk.iter() {
-                let value: serde_json::Value = serde_json::from_slice(item).ok()?;
-                let bytes = serde_json::to_vec(&value).ok()?;
-                if bytes.as_slice() == &**item {
-                    items.push(Arc::clone(item));
+            let mut items = Vec::with_capacity(chunk.items.len());
+            for (item, span) in chunk.items.iter().zip(spans) {
+                let bytes = reserialized(&text[span.clone()])?;
+                if bytes == text[span] {
+                    items.push(item.clone());
                 } else {
                     unchanged = false;
-                    items.push(Arc::from(bytes));
+                    items.push(Item::Held(Arc::from(bytes)));
                 }
             }
             chunks.push(if unchanged {
                 Arc::clone(chunk)
             } else {
-                Arc::new(items)
+                Arc::new(Chunk { items, fields: Mutex::default() })
             });
         }
         Some(StateItems {
             chunks,
             len: self.len,
+            log: self.log.clone(),
             canonical: true,
+            joins_exactly: true,
             canonical_form: OnceLock::new(),
         })
     }
 
-    fn pointers(&self, start: usize) -> impl Iterator<Item = &Arc<[u8]>> + '_ {
-        (start..self.len).map(move |i| &self.chunks[i / CHUNK][i % CHUNK])
-    }
-
-    pub(super) fn push(&mut self, item: Arc<[u8]>) {
+    pub(super) fn push(&mut self, item: Item) {
         match self.chunks.last_mut() {
-            Some(last) if last.len() < CHUNK => Arc::make_mut(last).push(item),
+            Some(last) if last.items.len() < CHUNK => last.items_mut().push(item),
             _ => {
-                let mut chunk = Vec::with_capacity(16);
-                chunk.push(item);
-                self.chunks.push(Arc::new(chunk));
+                let mut items = Vec::with_capacity(16);
+                items.push(item);
+                self.chunks.push(Arc::new(Chunk { items, fields: Mutex::default() }));
             }
         }
         self.len += 1;
     }
 
     /// Replace the item at `index`. Returns `false` if out of range.
-    pub(super) fn set(&mut self, index: usize, item: Arc<[u8]>) -> bool {
+    pub(super) fn set(&mut self, index: usize, item: Item) -> bool {
         if index >= self.len {
             return false;
         }
-        Arc::make_mut(&mut self.chunks[index / CHUNK])[index % CHUNK] = item;
+        self.chunks[index / CHUNK].items_mut()[index % CHUNK] = item;
         true
     }
 
@@ -350,31 +496,23 @@ impl StateItems {
             return;
         }
         // Chunks wholly before `start` are kept (and stay shared); the rest
-        // is re-chunked from the surviving item pointers.
+        // is re-chunked from the surviving items.
         let keep_chunks = start / CHUNK;
         let kept = keep_chunks * CHUNK;
-        let tail: Vec<Arc<[u8]>> = self
-            .pointers(kept)
+        let tail: Vec<Item> = self
+            .entries(kept, self.len)
             .enumerate()
             .filter(|(i, _)| {
                 let index = kept + i;
                 index < start || index >= end
             })
-            .map(|(_, item)| Arc::clone(item))
+            .map(|(_, item)| item.clone())
             .collect();
         self.chunks.truncate(keep_chunks);
         self.len = kept;
         for item in tail {
             self.push(item);
         }
-    }
-}
-
-impl std::ops::Index<usize> for StateItems {
-    type Output = [u8];
-
-    fn index(&self, index: usize) -> &[u8] {
-        self.get(index).expect("StateItems index out of bounds")
     }
 }
 
@@ -386,12 +524,21 @@ mod tests {
         NonZeroUsize::new(n).unwrap()
     }
 
-    fn item(n: usize) -> Arc<[u8]> {
-        Arc::from(format!("{n}").as_bytes())
+    fn item(n: usize) -> Item {
+        Item::Held(Arc::from(format!("{n}").as_bytes()))
+    }
+
+    fn at(items: &StateItems, index: usize) -> Vec<u8> {
+        items.get(index).unwrap().unwrap()
+    }
+
+    /// Whether two entries are the same bytes in memory.
+    fn same(a: &Item, b: &Item) -> bool {
+        matches!((a, b), (Item::Held(a), Item::Held(b)) if Arc::ptr_eq(a, b))
     }
 
     fn contents(items: &StateItems) -> Vec<String> {
-        items.iter().map(|b| String::from_utf8(b.to_vec()).unwrap()).collect()
+        (0..items.len()).map(|i| String::from_utf8(at(items, i)).unwrap()).collect()
     }
 
     #[test]
@@ -538,16 +685,14 @@ mod tests {
         assert!(model.len() > 3 * CHUNK, "script must span several chunks");
         assert_eq!(contents(&items), model);
         for (i, expected) in model.iter().enumerate().step_by(97) {
-            assert_eq!(&items[i], expected.as_bytes());
+            assert_eq!(at(&items, i), expected.as_bytes());
         }
-        assert_eq!(items.get(model.len()), None);
+        assert_eq!(items.get(model.len()).unwrap(), None);
         assert!(!items.set(model.len(), item(0)));
-        assert_eq!(
-            items.range(CHUNK - 2, CHUNK + 3).map(|b| b.to_vec()).collect::<Vec<_>>(),
-            model[CHUNK - 2..CHUNK + 3].iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>()
-        );
-        assert_eq!(items.range(model.len() - 1, usize::MAX).count(), 1);
-        assert_eq!(items.range(usize::MAX, 3).count(), 0);
+        let json = |start, end| String::from_utf8(items.to_json(start, end).unwrap()).unwrap();
+        assert_eq!(json(CHUNK - 2, CHUNK + 3), format!("[{}]", model[CHUNK - 2..CHUNK + 3].join(",")));
+        assert_eq!(json(model.len() - 1, usize::MAX), format!("[{}]", model.last().unwrap()));
+        assert_eq!(json(usize::MAX, 3), "[]");
 
         // Snapshots taken along the way were not disturbed by later writes.
         for (version, expected) in &versions {
@@ -573,10 +718,10 @@ mod tests {
         for i in [1, 4] {
             assert!(!Arc::ptr_eq(&base.chunks[i], &child.chunks[i]));
         }
-        assert!(Arc::ptr_eq(&base.chunks[1][0], &child.chunks[1][0]));
+        assert!(same(&base.chunks[1].items[0], &child.chunks[1].items[0]));
         assert_eq!(base.len() + 1, child.len());
-        assert_eq!(&base[CHUNK + 5], format!("{}", CHUNK + 5).as_bytes());
-        assert_eq!(&child[CHUNK + 5], b"888888");
+        assert_eq!(at(&base, CHUNK + 5), format!("{}", CHUNK + 5).as_bytes());
+        assert_eq!(at(&child, CHUNK + 5), b"888888");
 
         // A redact keeps the chunks before it shared.
         let mut redacted = base.clone();
@@ -584,6 +729,35 @@ mod tests {
         assert!(Arc::ptr_eq(&base.chunks[0], &redacted.chunks[0]));
         assert!(Arc::ptr_eq(&base.chunks[1], &redacted.chunks[1]));
         assert_eq!(redacted.len(), base.len() - 3);
+    }
+
+    #[test]
+    fn a_write_drops_the_field_values_of_the_chunks_it_changed() {
+        let values = |items: &StateItems| items.field_values("", FieldIndexKind::Number).unwrap();
+        let mut items = StateItems::from_items(std::iter::empty(), true);
+        for i in 0..(CHUNK * 3 + 10) {
+            items.push(item(i));
+        }
+        let before = values(&items);
+        // The first write changes a chunk nothing else holds, the second one
+        // that the version before it still shares.
+        items.push(item(7));
+        let parent = items.clone();
+        items.set(CHUNK + 5, item(7));
+        let after = values(&items);
+        for (i, kept) in [true, false, true, false].into_iter().enumerate() {
+            assert_eq!(Arc::ptr_eq(&before[i], &after[i]), kept, "chunk {i}");
+        }
+        let sevens = |items: &StateItems| {
+            super::super::field_index::in_range(&values(items), Some(7.0), Some(7.0), false)
+        };
+        let last = CHUNK as u32 * 3 + 10;
+        assert_eq!(sevens(&items), [7, CHUNK as u32 + 5, last]);
+        assert_eq!(sevens(&parent), [7, last]);
+        items.remove_range(0, 8);
+        assert_eq!(sevens(&items), [CHUNK as u32 - 3, last - 8]);
+        // A field read as one kind isn't served as the other.
+        assert!(matches!(*items.field_values("", FieldIndexKind::String).unwrap()[0], FieldValues::Strings(ref s) if s.is_empty()));
     }
 
     #[test]
@@ -596,12 +770,12 @@ mod tests {
             many.push(if i < CHUNK * 2 { raw[(i % 2) * 2] } else { raw[i % 4] });
         }
         let value = Arc::new(StateItems::from_items(many.iter().copied(), false));
-        assert!(!value.is_canonical());
+        assert!(!value.canonical);
 
         let first = Arc::clone(&value).into_canonical().unwrap();
         let second = Arc::clone(&value).into_canonical().unwrap();
         assert!(Arc::ptr_eq(&first, &second), "one canonical base for everyone deriving from this value");
-        assert!(first.is_canonical());
+        assert!(first.canonical);
         assert_eq!(first.len(), value.len());
 
         // Wholly canonical chunks are the same chunks; canonical items in a
@@ -609,11 +783,11 @@ mod tests {
         assert!(Arc::ptr_eq(&value.chunks[0], &first.chunks[0]));
         assert!(Arc::ptr_eq(&value.chunks[1], &first.chunks[1]));
         assert!(!Arc::ptr_eq(&value.chunks[2], &first.chunks[2]));
-        assert!(Arc::ptr_eq(&value.chunks[2][0], &first.chunks[2][0]));
-        assert_eq!(&first[CHUNK * 2 + 1], b"{\"b\":2,\"a\":1}");
-        assert_eq!(&first[CHUNK * 2 + 3], b"100.0");
+        assert!(same(&value.chunks[2].items[0], &first.chunks[2].items[0]));
+        assert_eq!(at(&first, CHUNK * 2 + 1), b"{\"b\":2,\"a\":1}");
+        assert_eq!(at(&first, CHUNK * 2 + 3), b"100.0");
         // The original is untouched.
-        assert_eq!(&value[CHUNK * 2 + 1], raw[1]);
+        assert_eq!(at(&value, CHUNK * 2 + 1), raw[1]);
 
         // A canonical value is its own canonical form.
         let again = Arc::clone(&first).into_canonical().unwrap();

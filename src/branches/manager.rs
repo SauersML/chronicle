@@ -318,7 +318,7 @@ impl BranchManager {
     ///
     /// For each branch we clamp the head to `max(branch_point, log_max)` where
     /// `log_max` is the highest sequence the log actually holds for that branch
-    /// (from [`RecordLog::max_sequences`]). The `branch_point` floor preserves
+    /// (from the record index). The `branch_point` floor preserves
     /// heads inherited from a parent for branches that have no records of their
     /// own yet.
     ///
@@ -740,6 +740,11 @@ impl BranchManager {
     pub fn save(&self) -> Result<()> {
         let current_id = *self.current.read();
         self.save_selecting(current_id)
+    }
+
+    /// Whether the file is there as this manager last saved it.
+    pub(crate) fn is_saved(&self) -> bool {
+        self.checkpoint.saved_len(&self.path).is_some()
     }
 
     pub(crate) fn save_selecting(&self, current_id: BranchId) -> Result<()> {
