@@ -543,7 +543,9 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let [plain, names, patches, back, straight] =
             ["plain", "names", "patches", "back", "straight"].map(|name| dir.path().join(name));
-        let states = [("body", StateStrategy::PatchFromLog), ("list", LIST), ("table", StateStrategy::Snapshot)];
+        // Not `PatchFromLog`, as `rewrite` below gives a record another ID,
+        // which no step of the store's own may name.
+        let states = [("body", StateStrategy::Patch), ("list", LIST), ("table", StateStrategy::Snapshot)];
         let text = |n: u64| {
             // Turned, as the last digits of the product are the same for every `n`.
             let word = |k: u64| (n * 64 + k).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(32);
