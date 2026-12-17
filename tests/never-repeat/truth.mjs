@@ -1,0 +1,60 @@
+// What a damaged store has really lost: worked out from the log as it was written, without a build and without the tool under test.
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { crc32 } from 'node:zlib';
+
+/** MessagePack as branches.bin uses it: whole numbers, text, lists, maps, nil, true and false. */
+function unpack(data, spot = { at: 0 }) {
+  const kind = data[spot.at++], number = size => { let n = 0; for (let i = 0; i < size; i++) n = n * 256 + data[spot.at++]; return n; };
+  const many = (low, mask, wide) => (kind & ~mask & 0xff) === low ? kind & mask : wide[kind] ? number(wide[kind]) : null;
+  if (kind < 0x80) return kind;
+  if (kind === 0xc0) return null;
+  if (kind === 0xc2 || kind === 0xc3) return kind === 0xc3;
+  if (kind >= 0xcc && kind <= 0xcf) return number(1 << (kind & 3));
+  const text = many(0xa0, 0x1f, { 0xd9: 1, 0xda: 2, 0xdb: 4 });
+  if (text !== null) { spot.at += text; return data.toString('utf8', spot.at - text, spot.at); }
+  const list = many(0x90, 0x0f, { 0xdc: 2, 0xdd: 4 });
+  if (list !== null) return Array.from({ length: list }, () => unpack(data, spot));
+  const pairs = many(0x80, 0x0f, { 0xde: 2, 0xdf: 4 });
+  if (pairs !== null) return Array.from({ length: pairs }, () => [unpack(data, spot), unpack(data, spot)]);
+  throw new Error(`branches.bin holds the kind ${kind.toString(16)}`);
+}
+/** What branches.bin counts: each branch's newest number, and where it left its parent. Null without the file. */
+export function counted(store) {
+  const path = join(store, 'branches.bin');
+  return existsSync(path) ? new Map(unpack(readFileSync(path).subarray(21))[0].map(([id, one]) => [id, { name: one[1], head: one[2], base: one[4] ?? 0 }])) : null;
+}
+/** The whole records from the front up to the first that isn't one, by the rule of the releases: the frame, and the checksum of the content. */
+export function walk(log) {
+  const all = [];
+  let from = 0;
+  while (from + 40 <= log.length && log.toString('latin1', from, from + 5) === 'REC\0\x01') {
+    const named = from + 40 + log.readUInt16LE(from + 38);
+    if (named + 5 > log.length || log[named] > 2) break;
+    const length = log.readUInt32LE(named + 1);
+    let end = named + 5 + length;
+    for (let list = 0; list < 2 && end !== null; list++) end = end + 2 <= log.length ? end + 2 + 8 * log.readUInt16LE(end) : null;
+    if (end === null || end + 4 > log.length || crc32(log.subarray(named + 5, named + 5 + length)) !== log.readUInt32LE(end)) break;
+    all.push({ at: from, named, end: end + 4, id: Number(log.readBigUInt64LE(from + 6)), sequence: Number(log.readBigUInt64LE(from + 14)), branch: Number(log.readBigUInt64LE(from + 22)), empty: !length, shell: !length && log[named] < 2 });
+    from = end + 4;
+  }
+  return all;
+}
+/** Which of these records of the log as written are gone from what is left: not reached any more, or only their empty front is there. */
+export function gone(records, written, left) {
+  const now = new Map(walk(left).map(one => [one.at, one]));
+  return records.filter(one => { const there = now.get(one.at); return !there || (there.end !== one.end || there.shell !== one.shell) || (there.shell && !one.shell); });
+}
+/** An empty record at the very end can have been meant like that or be the front of another one. Then a tool may say that it doesn't know. */
+export function unclear(left) { const last = walk(left).at(-1); return Boolean(last?.empty) && (!last.shell || last.end === left.length); }
+/** Every file of a store, as it is. */
+export const print = store => readdirSync(store, { recursive: true }).sort().map(name => { const path = join(store, name), is = statSync(path); return `${name} ${is.mtimeMs} ${is.size} ${is.isFile() ? createHash('sha1').update(readFileSync(path)).digest('hex') : ''}`; }).join('\n');
+/** Asks the tool, and sees to it that it left everything alone. */
+export function ask(tool, store) {
+  const before = print(store), one = spawnSync('python3', ['-I', tool, store], { encoding: 'utf8' }), text = one.stdout.trim().replaceAll(store, 'STORE');
+  const says = one.status === 0 && text.startsWith('NOTHING MISSING') ? 0 : one.status === 1 && /^(\d+ )?RECORDS MISSING/.test(text) ? 1 : one.status === 2 && text.startsWith("DON'T KNOW") ? 2 : `exit code ${one.status} with ${JSON.stringify((text || one.stderr.trim().split('\n').at(-1)).slice(0, 200))}`;
+  return { says, number: Number(/^(\d+) RECORDS MISSING/.exec(text)?.[1] ?? NaN), text: text.replaceAll('\n', ' / ').slice(0, 500), changed: print(store) !== before };
+}
+export const ANSWERS = ['NOTHING MISSING', 'MISSING', "DON'T KNOW"];

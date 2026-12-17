@@ -6,34 +6,65 @@ permissions:
   contents: read
   actions: read
 jobs:
-  letgo:
+  yard:
     name: ${{ matrix.target.name }}
-    runs-on: ${{ matrix.target.os }}
-    timeout-minutes: 150
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        target: [{"name": "0.25.1 port at f208d00 on 0.6.0 with fewer saves, every write", "repo": "anima-research/context-manager", "cm": "f208d00b40be77862a06ec98458cc75e14802d05", "host": true, "args": "--steps --back=cm-back --by-entry", "tests": "--steps --back=cm-back --by-entry", "chronicle": "0.6.0", "bun": "1.4.4", "os": "ubuntu-latest", "run": 49674578954, "backrun": 49674578954, "back": "v0.25.1"}, {"name": "0.25.1 port at f208d00 on 0.6.0 with fewer saves, every write, one record unreadable", "repo": "anima-research/context-manager", "cm": "f208d00b40be77862a06ec98458cc75e14802d05", "host": true, "args": "--steps --back=cm-back --by-entry --unreadable=middle", "tests": "--steps --back=cm-back --by-entry --unreadable=middle", "chronicle": "0.6.0", "bun": "1.4.4", "os": "ubuntu-latest", "run": 49674578954, "backrun": 49674578954, "back": "v0.25.1"}, {"name": "0.25.1 port at f208d00 on 0.6.0 with fewer saves, removals, small, one record unreadable", "repo": "anima-research/context-manager", "cm": "f208d00b40be77862a06ec98458cc75e14802d05", "host": true, "args": "--only=small --unreadable=middle", "tests": "--only=small --unreadable=middle", "chronicle": "0.6.0", "bun": "1.4.4", "os": "ubuntu-latest", "run": 49674578954, "backrun": 49674578954}, {"name": "0.25.1 port at f208d00 on plain 0.6.0, every write", "repo": "anima-research/context-manager", "cm": "f208d00b40be77862a06ec98458cc75e14802d05", "host": true, "args": "--steps --back=cm-back --by-entry", "tests": "--steps --back=cm-back --by-entry", "chronicle": "0.6.0", "bun": "1.4.4", "os": "ubuntu-latest", "back": "v0.25.1"}, {"name": "0.25.1 port at f208d00 on plain 0.6.0, every write, one record unreadable", "repo": "anima-research/context-manager", "cm": "f208d00b40be77862a06ec98458cc75e14802d05", "host": true, "args": "--steps --back=cm-back --by-entry --unreadable=middle", "tests": "--steps --back=cm-back --by-entry --unreadable=middle", "chronicle": "0.6.0", "bun": "1.4.4", "os": "ubuntu-latest", "back": "v0.25.1"}, {"name": "0.25.1 port at f208d00 on plain 0.6.0, removals, small, one record unreadable", "repo": "anima-research/context-manager", "cm": "f208d00b40be77862a06ec98458cc75e14802d05", "host": true, "args": "--only=small --unreadable=middle", "tests": "--only=small --unreadable=middle", "chronicle": "0.6.0", "bun": "1.4.4", "os": "ubuntu-latest"}, {"name": "0.25.1 port at f208d00 on plain 0.6.0, merges", "repo": "anima-research/context-manager", "cm": "f208d00b40be77862a06ec98458cc75e14802d05", "host": true, "args": "--merges", "tests": "--merges", "chronicle": "0.6.0", "bun": "1.4.4", "os": "ubuntu-latest"}, {"name": "0.25.1 port at f208d00 on 0.6.0 with fewer saves, removals, large 1/4", "repo": "anima-research/context-manager", "cm": "f208d00b40be77862a06ec98458cc75e14802d05", "host": true, "args": "--only=large --part=1/4", "tests": "--only=large --part=1/4", "chronicle": "0.6.0", "bun": "1.4.4", "os": "ubuntu-latest", "run": 49674578954, "backrun": 49674578954}]
+        target: [{"name": "a look before the first open: real stores, ten kinds of damage, and stores in which promised records are gone", "binary": 49674578954, "tests": "step node tests/never-repeat/look.mjs --tool tests/never-repeat/missing.py --dir \"$RUNNER_TEMP/yard\" --cases 4000 --keep \"$RUNNER_TEMP/kept\" \"0.6.0=$(at 0.6.0)\" \"fewer=$(at fewer)\"\nstep yard kills --build \"$(at fewer)\" --name fewer --kills 180 --rounds power --wide --broken lonelog --journal --look tests/never-repeat/missing.py --keep \"$RUNNER_TEMP/kept\"\nstep yard kills --build \"$(at 0.6.0)\" --name 0.6.0 --kills 120 --rounds power --wide --broken nologsync --journal --look tests/never-repeat/missing.py --keep \"$RUNNER_TEMP/kept\"\nstep yard kills --build \"$(at fewer)\" --name fewer --kills 120 --rounds power --wide --broken nologsync --journal --look tests/never-repeat/missing.py --keep \"$RUNNER_TEMP/kept\"\nsed \"s/256 << 20/4096/\" tests/never-repeat/missing.py > \"$RUNNER_TEMP/far.py\" && grep -c \"TAIL = 4096\" \"$RUNNER_TEMP/far.py\" && echo \"=== as on a log above 256 MB\"\nstep node tests/never-repeat/look.mjs --tool \"$RUNNER_TEMP/far.py\" --dir \"$RUNNER_TEMP/yard\" --cases 1500 \"0.6.0=$(at 0.6.0)\" \"fewer=$(at fewer)\" || true", "builds": ""}, {"name": "a look before the first open: power cuts with nothing promised gone", "binary": 49674578954, "tests": "step yard kills --build \"$(at fewer)\" --name fewer --kills 480 --rounds power --wide  --journal --look tests/never-repeat/missing.py --keep \"$RUNNER_TEMP/kept\" --ends\nstep yard kills --build \"$(at 0.6.0)\" --name 0.6.0 --kills 300 --rounds power --wide  --journal --look tests/never-repeat/missing.py --keep \"$RUNNER_TEMP/kept\" --ends", "builds": ""}]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with: { path: harness, persist-credentials: false }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '24' }
+      - name: Fetch published versions
+        run: |
+          for v in 0.6.0 0.8.1; do
+            mkdir -p "$RUNNER_TEMP/npm/$v" && cd "$RUNNER_TEMP/npm/$v" && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund "@animalabs/chronicle@$v" >/dev/null
+          done
+          which strace || sudo apt-get install -y strace
+          cc -shared -fPIC -o "$RUNNER_TEMP/nosync.so" "$GITHUB_WORKSPACE/tests/never-repeat/nosync.c"
+          df -h / | tail -1; nproc; free -g | head -2
       - uses: actions/download-artifact@v4
-        if: matrix.target.run
-        with: { name: "bindings-${{ startsWith(matrix.target.os, 'macos') && 'aarch64-apple-darwin' || 'x86_64-unknown-linux-gnu' }}", path: bindings, run-id: '${{ matrix.target.run }}', github-token: '${{ github.token }}' }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: matrix.target.back
-        with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.back }}', path: cm-back, persist-credentials: false }
-      - name: Build what a host would go back to
-        if: matrix.target.back
+        if: matrix.target.binary
+        with: { name: bindings-x86_64-unknown-linux-gnu, path: binary, run-id: '${{ matrix.target.binary }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@v4
+        if: matrix.target.kept
+        with: { name: 'kept 0', path: earlier, run-id: '${{ matrix.target.kept }}', github-token: '${{ github.token }}' }
+      - name: The published 0.6.0 with that run's binary
+        if: matrix.target.binary
         run: |
-          cd cm-back && git log -1 --format='%H %s' && npm ci && npm install --no-save --no-audit --no-fund @animalabs/chronicle@${{ matrix.target.chronicle }} && ([ -z '${{ matrix.target.backrun }}' ] || cp ../bindings/*.node node_modules/@animalabs/chronicle/) && npm run build && find node_modules/@animalabs/chronicle -name '*.node' -exec shasum -a 256 {} +
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: matrix.target.cm
-        with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.cm }}', path: cm, persist-credentials: false }
-      - name: Break context-manager
-        if: matrix.target.cm
+          cp -R "$RUNNER_TEMP/npm/0.6.0" "$RUNNER_TEMP/npm/fewer"
+          cp $(find binary -name '*linux-x64*.node') "$RUNNER_TEMP/npm/fewer/node_modules/@animalabs/chronicle/"
+          find "$RUNNER_TEMP/npm/0.6.0" "$RUNNER_TEMP/npm/fewer" -name '*linux-x64-gnu*.node' -exec sha256sum {} +
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        if: matrix.target.builds
+        with: { toolchain: stable }
+      - name: Build branches
+        if: matrix.target.builds
         run: |
-          cd cm && git log -1 --format='%H %s' && npm ci && npm install --no-save --no-audit --no-fund @animalabs/chronicle@${{ matrix.target.chronicle }} && ([ ! -d ../bindings ] || cp ../bindings/*.node node_modules/@animalabs/chronicle/) && npm run build && node -p "require('@animalabs/chronicle/package.json').version" && find node_modules/@animalabs/chronicle -name '*.node' -exec shasum -a 256 {} + && cd .. && ([ -z '${{ matrix.target.bun }}' ] || npm install -g --no-audit --no-fund bun@${{ matrix.target.bun }}) && ${{ matrix.target.bun && 'bun' || 'node' }} harness/tests/crash/cm-removal.mjs cm --host ${{ matrix.target.args }}
+          # each line: name owner/repo commit
+          while read -r name repo sha; do
+            [ -n "$name" ] || continue
+            to="$RUNNER_TEMP/npm/$name/node_modules/@animalabs/chronicle"
+            git init -q "$to" && cd "$to" && git fetch -q --depth 1 "https://github.com/$repo" "$sha" && git checkout -q FETCH_HEAD && git log -1 --format='%H %s'
+            npm ci --no-audit --no-fund >/dev/null && npm run build 2>&1 | tail -3 && ls *.node
+          done <<'LIST'
+          ${{ matrix.target.builds }}
+          LIST
+      - name: Measure
+        run: |
+          export NOSYNC="$RUNNER_TEMP/nosync.so"
+          at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
+          yard() { node --max-old-space-size=4000 tests/never-repeat/yard.mjs "$@" --dir "$RUNNER_TEMP/yard"; }
+          disk() { sudo python3 tests/never-repeat/disk.py --node "$(which node)" --dir "$RUNNER_TEMP/yard" "$@"; }
+          kernel() { sudo apt-get update -q >/dev/null; sudo apt-get install -y "linux-modules-extra-$(uname -r)" dmsetup | tail -2; sudo modprobe dm-log-writes; }
+          step() { "$@" || { echo "=== that step ended red"; red=1; }; }
+          ${{ matrix.target.tests }}
+          exit ${red:-0}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'kept ${{ strategy.job-index }}', path: '${{ runner.temp }}/kept', if-no-files-found: ignore, retention-days: 3 }
