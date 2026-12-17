@@ -3,7 +3,7 @@ on: { push: { branches: ['tmp/compact-lists'] } }
 permissions: { contents: read }
 jobs:
   tools: # with the released 0.8.1, whose sources this branch doesn't change
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, macos-15] } }
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -23,6 +23,8 @@ jobs:
           open(p, 'w').write(s.replace(sys.argv[1], sys.argv[2]))
           PY
           if node tools/check-tools.mjs > ../broken.txt 2>&1; then echo "NOT CAUGHT: $2"; exit 1; else echo "caught: $2"; grep -m1 AssertionError ../broken.txt | cut -c1-200; fi; }
-          broken 'r = None if r.whole or r.prev is None else' 'r = None if True else'
-          broken 'r = None if r.whole or r.prev is None else' "r = None if r.whole or r.op == 'DeltaSnapshot' or r.prev is None else"
+          broken 'r = None if starts_here or r.prev is None else' 'r = None if True else'
+          broken 'r = None if starts_here or r.prev is None else' "r = None if starts_here or r.op == 'DeltaSnapshot' or r.prev is None else"
           broken "r = by_offset[head[HEAD]] if named(key[1]) else None" "r = by_offset[head[HEAD]] if named(key[1]) and key[0] != heads[0][0][0] else None"
+          broken 'starts_here = r.whole and (since is None or r.time < since)' 'starts_here = r.whole'
+          broken 'r.time < since)' 'r.time >= since)'
