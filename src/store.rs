@@ -3913,11 +3913,14 @@ impl Store {
         features
     }
 
-    /// The features that a converted store names.
+    /// The features that a store converted to patches names.
     pub(crate) const CONVERTED: u64 = FEATURE_PATCH | FEATURE_LIST;
 
+    /// The features that a store converted to whole values keeps.
+    pub(crate) const WHOLE: u64 = FEATURE_APPEND_MANY;
+
     /// The features that a store may name to be converted.
-    pub(crate) const CONVERTIBLE: u64 = Self::CONVERTED | FEATURE_APPEND_MANY;
+    pub(crate) const CONVERTIBLE: u64 = Self::CONVERTED | Self::WHOLE | FEATURE_ENDED_STATES;
 
     fn is_patched(&self, state_id: &str) -> bool {
         self.state.get_strategy(state_id).is_some_and(|strategy| strategy.is_patched())

@@ -3,7 +3,8 @@
 
 use chronicle::convert::{convert, copy_records, Form, Limits};
 use chronicle::{
-    BranchId, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig, TreeEntry,
+    BranchId, RecordInput, Sequence, StateManager, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig,
+    TreeEntry,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,14 +81,20 @@ fn fill(store: &Store) {
     store.sync().unwrap();
 }
 
-/// Every state of every branch at every sequence, and how many items it has.
-fn every_moment(path: &Path) -> Vec<(BranchId, &'static str, u64, Option<Vec<u8>>, Option<usize>)> {
+type Moment<'a> = (BranchId, &'a str, u64, Option<Vec<u8>>, Option<usize>);
+
+fn every_moment(path: &Path) -> Vec<Moment<'static>> {
+    moments_of(path, &STATES.map(|(id, _)| id))
+}
+
+/// Each state of every branch at every sequence, and how many items it has.
+fn moments_of<'a>(path: &Path, ids: &[&'a str]) -> Vec<Moment<'a>> {
     let store = open(path).unwrap();
     let mut branches = store.list_branches();
     branches.sort_by_key(|branch| branch.id.0);
     let mut moments = Vec::new();
     for branch in branches {
-        for (id, _) in STATES {
+        for &id in ids {
             let len = store.get_state_len_on(branch.id, id).unwrap();
             for at in 0..=branch.head.0 {
                 moments.push((branch.id, id, at, store.get_state_at_on(branch.id, id, Sequence(at)).unwrap(), len));
@@ -148,6 +155,102 @@ fn a_store_goes_to_patches_and_back_with_every_moment_and_byte() {
         drop(store);
     }
     assert!(every_moment(&whole) == every_moment(&patches));
+}
+
+#[test]
+fn ended_states_get_smaller_too_and_an_old_release_finds_them_again() {
+    const JOB: [(&str, StateStrategy); 5] = [
+        ("table", StateStrategy::Snapshot),
+        ("patched", StateStrategy::Patch),
+        ("list", StateStrategy::List),
+        ("log", LIST),
+        ("idle", StateStrategy::Snapshot),
+    ];
+    let dir = TempDir::new().unwrap();
+    let [first, copy, whole, back, again] =
+        ["first", "copy", "whole", "back", "again"].map(|name| dir.path().join(name));
+    let write = |store: &Store, branch: BranchId, id: &str, n: usize| {
+        let operation = if id.ends_with("list") || id.ends_with("log") {
+            StateOperation::Append(format!(r#"{{"n":{n}}}"#).into_bytes())
+        } else {
+            let mut table = rows(100, 0);
+            table[n] = format!(r#"{{"n":{n}}}"#);
+            StateOperation::Set(json(&table))
+        };
+        store.update_state_on(branch, id, operation).unwrap();
+    };
+
+    let store = open(&first).unwrap();
+    let main = store.current_branch().id;
+    let ids: Vec<String> = (0..5).flat_map(|job| JOB.map(|(name, _)| format!("job/{job}/{name}"))).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut branches = vec![main];
+    for (job, own) in ids.chunks(JOB.len()).enumerate() {
+        for (id, (_, strategy)) in own.iter().zip(JOB) {
+            store.register_state(StateRegistration { id: id.to_string(), strategy, initial_value: None }).unwrap();
+        }
+        for n in 0..8 {
+            for &id in &own[..4] {
+                write(&store, main, id, n);
+            }
+        }
+        // One branch before the job ends, where its states go on, and one after.
+        if job == 2 {
+            branches.push(store.create_branch("before", None).unwrap().id);
+        }
+        assert_eq!(store.end_states(&format!("job/{job}")).unwrap(), 5);
+        if job == 3 {
+            branches.push(store.create_branch("after", None).unwrap().id);
+        }
+    }
+    let [_, before, after] = branches[..] else { unreachable!() };
+    write(&store, before, "job/2/log", 10);
+    write(&store, main, "job/1/table", 11);
+    write(&store, after, "job/0/table", 12);
+    assert_eq!(store.end_states_on(after, "job/0").unwrap(), 1);
+    drop(store);
+    let moments = moments_of(&first, &ids);
+
+    let done = convert(&first, &copy, PATCHES).unwrap();
+    assert!(done.changed > 30, "the tables of ended jobs are patches too: {done:?}");
+    assert!(moments == moments_of(&copy, &ids));
+    let index = |path: &Path| StateManager::load(path.join("state.bin")).unwrap();
+    assert!(index(&copy).get_head(main, "job/0/table").is_none(), "an ended state stays out of state.bin");
+    assert_eq!(fs::read(copy.join("MANIFEST")).unwrap()[4..6], [2, 0b1110]);
+
+    convert(&first, &whole, Form::Whole).unwrap();
+    convert(&copy, &back, Form::Whole).unwrap();
+    assert!(fs::read(whole.join("records.log")).unwrap() == fs::read(back.join("records.log")).unwrap());
+    for path in [&whole, &back] {
+        assert!(moments == moments_of(path, &ids));
+        assert_eq!(fs::read(path.join("MANIFEST")).unwrap()[4], 1, "no feature");
+        // A release that knows no endings looks nowhere else.
+        let index = index(path);
+        for (branch, id, _, value, _) in &moments {
+            assert!(value.is_none() || index.get_head(*branch, id).is_some(), "{id} on {branch:?}");
+        }
+        for (name, strategy) in JOB {
+            let known = match strategy {
+                StateStrategy::Patch => StateStrategy::Snapshot,
+                StateStrategy::List => StateStrategy::AppendLog { delta_snapshot_every: 50, full_snapshot_every: 10 },
+                strategy => strategy,
+            };
+            assert_eq!(index.get_strategy(&format!("job/4/{name}")), Some(known));
+        }
+    }
+
+    // All of them go on alike, and the old form can be converted again.
+    for path in [&first, &copy, &back] {
+        let store = open(path).unwrap();
+        write(&store, main, "job/0/table", 20);
+        write(&store, main, "job/4/log", 21);
+        assert!(store.end_states("job/1").unwrap() > 0);
+    }
+    convert(&back, &again, PATCHES).unwrap();
+    let moments = moments_of(&first, &ids);
+    for path in [&copy, &back, &again] {
+        assert!(moments == moments_of(path, &ids));
+    }
 }
 
 #[test]

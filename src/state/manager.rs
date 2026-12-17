@@ -1651,18 +1651,44 @@ impl StateManager {
         if let Some(strategy) = self.get_strategy(state_id) {
             return Ok(Some(strategy));
         }
-        let mut branches: Vec<BranchId> = {
-            let index = self.index.read();
-            let lists = index.heads.by_branch.iter().filter(|(_, heads)| heads.contains_key(ENDED_STATES));
-            lists.map(|(branch, _)| *branch).collect()
-        };
-        branches.sort_unstable();
-        for branch_id in branches {
+        for branch_id in self.branches_with_endings() {
             if let Some(strategy) = self.ended_state(branch_id, state_id)?.and_then(|ended| ended.strategy) {
                 return Ok(Some(strategy));
             }
         }
         Ok(None)
+    }
+
+    fn branches_with_endings(&self) -> Vec<BranchId> {
+        let index = self.index.read();
+        let lists = index.heads.by_branch.iter().filter(|(_, heads)| heads.contains_key(ENDED_STATES));
+        let mut branches: Vec<BranchId> = lists.map(|(branch, _)| *branch).collect();
+        branches.sort_unstable();
+        branches
+    }
+
+    /// These states with every ended one in the index again, on each branch
+    /// where it ended. `log` opens the store's log, and is only called if a
+    /// state ended.
+    pub(crate) fn with_ended(mut self, log: impl FnOnce() -> Result<Arc<RecordLog>>) -> Result<Self> {
+        let branches = self.branches_with_endings();
+        if branches.is_empty() {
+            return Ok(self);
+        }
+        self.log = Some(log()?);
+        for branch_id in branches {
+            let Some(list) = self.ending_list(branch_id)? else { continue };
+            // The newest ending comes first, and a state it brought back stays.
+            for record in list.after(0) {
+                for ended in &self.ending_in(record)?.states {
+                    if self.get_head(branch_id, &ended.id).is_none() {
+                        self.take_back(branch_id, ended.clone());
+                    }
+                }
+            }
+        }
+        self.log = None;
+        Ok(self)
     }
 
     /// What the newest ending on `branch_id` that holds `state_id` says of it.
@@ -2470,14 +2496,13 @@ impl StateManager {
         Ok(())
     }
 
-    /// Write the `state.bin` at `from` to `to`, for a copy of the log that
-    /// holds the record at each offset at `moved` of it.
+    /// Write these states to the `state.bin` at `to`, for a copy of the log
+    /// that holds the record at each offset at `moved` of it.
     /// With `whole`, for a release that doesn't know `Patch` and `List`.
-    pub(crate) fn save_moved(from: &Path, to: &Path, moved: &HashMap<u64, u64>, whole: bool) -> Result<()> {
-        let mut manager = Self::load(from)?;
-        manager.path = to.to_path_buf();
-        manager.field_index_path = to.with_file_name("state-indexes.bin");
-        for head in manager.index.write().heads.by_branch.values_mut().flat_map(|heads| heads.values_mut()) {
+    pub(crate) fn save_moved(mut self, to: &Path, moved: &HashMap<u64, u64>, whole: bool) -> Result<()> {
+        self.path = to.to_path_buf();
+        self.field_index_path = to.with_file_name("state-indexes.bin");
+        for head in self.index.write().heads.by_branch.values_mut().flat_map(|heads| heads.values_mut()) {
             let offsets = [
                 Some(&mut head.head_offset),
                 head.last_delta_snapshot_offset.as_mut(),
@@ -2489,7 +2514,7 @@ impl StateManager {
                 })?;
             }
         }
-        for strategy in manager.index.write().strategies.values_mut() {
+        for strategy in self.index.write().strategies.values_mut() {
             match strategy {
                 StateStrategy::Patch | StateStrategy::PatchFromLog if whole => *strategy = StateStrategy::Snapshot,
                 // As `register_state` in Node sets it where a host gives no numbers.
@@ -2499,10 +2524,10 @@ impl StateManager {
                 _ => {}
             }
         }
-        for checks in manager.counts.write().values_mut() {
+        for checks in self.counts.write().values_mut() {
             checks.retain(|_, check| moved.get(&check.at).map(|&at| check.at = at).is_some());
         }
-        manager.save()
+        self.save()
     }
 
     /// Encode and publish `state.bin` from the guards `save` holds.

@@ -5,7 +5,8 @@
 //! Every record is kept, with its ID, sequence, branch and time, so every
 //! earlier moment of every state reads as before. Only places in the log
 //! change: each update's link to the one before it, and the heads in
-//! `state.bin`. The store that is copied is only read.
+//! `state.bin`, which holds those of ended states again for the releases that
+//! read whole values. The store that is copied is only read.
 
 use crate::atomic_file::sync_directory_at;
 use crate::error::{Result, StoreError};
@@ -66,8 +67,9 @@ type Moved = HashMap<u64, u64>;
 /// `from`, and `convert` then copies only what it wrote since.
 pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     known_features(from)?;
+    let states = every_state(from)?;
     let _to = claim(to)?;
-    copy_log(from, to, form).map(|(done, _)| done)
+    copy_log(from, to, form, &states).map(|(done, _)| done)
 }
 
 /// Make `to` a store with everything that `from` holds, which no process may
@@ -83,16 +85,21 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
         fs::metadata(&file)
             .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", file.display())))?;
     }
+    let states = every_state(from)?;
     let _to = claim(to)?;
-    let (done, moved) = copy_log(from, to, form)?;
+    let (done, moved) = copy_log(from, to, form, &states)?;
     compare(from, to)?;
-    StateManager::save_moved(&from.join("state.bin"), &to.join("state.bin"), &moved, matches!(form, Form::Whole))?;
+    let states = match form {
+        Form::Patches(_) => StateManager::load(from.join("state.bin"))?,
+        Form::Whole => states,
+    };
+    states.save_moved(&to.join("state.bin"), &moved, matches!(form, Form::Whole))?;
     copy_synced(&from.join("branches.bin"), &to.join("branches.bin"))?;
     link_all(&from.join("blobs"), &to.join("blobs"))?;
     sync_directory_at(to)?;
     let features = match form {
         Form::Patches(_) => features | Store::CONVERTED,
-        Form::Whole => features & !Store::CONVERTED,
+        Form::Whole => features & Store::WHOLE,
     };
     if features == 0 {
         Store::write_manifest(to)?;
@@ -111,6 +118,26 @@ fn known_features(store: &Path) -> Result<u64> {
             "the store uses format features that a copy wouldn't keep (bits {other:#x})"
         ))),
     }
+}
+
+/// The states of `store`, with those that ended.
+fn every_state(store: &Path) -> Result<StateManager> {
+    StateManager::load(store.join("state.bin"))?.with_ended(|| {
+        let log = RecordLog::open_to_read(&store.join("records.log"))?;
+        let mut places = HashMap::new();
+        let mut at = 0;
+        while at < log.size() {
+            let (head, end) = log.head_at(at)?;
+            places.insert(id_in(&head), at);
+            at = end;
+        }
+        log.find_with(move |id| Ok(places.get(&id).copied()));
+        Ok(Arc::new(log))
+    })
+}
+
+fn id_in(head: &[u8; 38]) -> RecordId {
+    RecordId(u64::from_le_bytes(head[6..14].try_into().expect("eight bytes")))
 }
 
 /// Lock a store as `Store::open` does. A copy that nothing opened yet has no
@@ -135,7 +162,7 @@ fn claim(to: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
+fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result<(Converted, Moved)> {
     let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
     let copy = Arc::new(RecordLog::open_with_sync_interval(to.join("records.log"), u64::MAX)?);
     let mut done = Converted { log_before: source.size(), ..Converted::default() };
@@ -150,14 +177,13 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
             return Err(differs(next));
         }
         moved.insert(next, at);
-        let id = RecordId(u64::from_le_bytes(head[6..14].try_into().expect("eight bytes")));
+        let id = id_in(&head);
         old.places.lock().insert(id, next);
         new.places.lock().insert(id, at);
         done.found += 1;
         (next, at) = (end, copy_end);
     }
     // Lists and trees have snapshots of their own.
-    let states = StateManager::load(from.join("state.bin"))?;
     let is_table = |id: &str| {
         states.get_strategy(id).is_some_and(|strategy| strategy.is_patched() || matches!(strategy, StateStrategy::Snapshot))
     };
@@ -447,7 +473,8 @@ mod tests {
             }
             moved.insert(offset, log.append_record(&record).unwrap());
         }
-        StateManager::save_moved(&from.join("state.bin"), &to.join("state.bin"), &moved, whole).unwrap();
+        let states = StateManager::load(from.join("state.bin")).unwrap();
+        states.save_moved(&to.join("state.bin"), &moved, whole).unwrap();
         for name in ["branches.bin", "MANIFEST", "LOCK"] {
             fs::copy(from.join(name), to.join(name)).unwrap();
         }
