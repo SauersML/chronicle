@@ -9,62 +9,39 @@ jobs:
   yard:
     name: ${{ matrix.target.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
-        target: [{"name": "power cuts on a store with names and lists, a first small round", "builds": "joined SauersML/chronicle af194a9c7e2b7afe50c8ecebf187fb2d73daabcc", "tests": "step yard kills --build \"$(at joined)\" --name joined --kills 60 --rounds power --wide --journal --body state --set '{\"strategies\":{\"messages\":\"list\",\"summaries\":\"list\",\"receipts\":\"patch\",\"thinking\":\"patch\",\"framework\":\"patch_from_log\",\"resolutions\":\"patch_from_log\"}}' --broken lonelog\nstep yard kills --build \"$(at joined)\" --name joined --kills 240 --rounds power --wide --journal --body state --set '{\"strategies\":{\"messages\":\"list\",\"summaries\":\"list\",\"receipts\":\"patch\",\"thinking\":\"patch\",\"framework\":\"patch_from_log\",\"resolutions\":\"patch_from_log\"}}' --repairs this --keep \"$RUNNER_TEMP/kept\"\nstep node tests/never-repeat/relay.mjs --build \"$(at joined)\" --name joined --dir \"$RUNNER_TEMP/yard\" --old \"$(at 0.8.1)\""}]
+        target: [{"name": "the converter, a first small round: killed at every step, and a power cut", "tests": "limit=20m step stop --turns 20 --only left\nlimit=20m step stop --turns 20 --only half\nlimit=20m step stop --turns 20 --only first\nlimit=20m step stop --turns 20 --only power\nlimit=20m step stop --turns 20 --only kills --far /mnt/far\nlimit=5m which=before stop --turns 40 --only power > \"$RUNNER_TEMP/before.txt\" 2>&1 || true; grep -m3 -E \"BAD.*(it isn't there|doesn't open)\" \"$RUNNER_TEMP/before.txt\" && echo \"=== CONTROL as it should be: before the repair, power is caught\" || { echo \"=== CONTROL FAILED: power\"; tail -20 \"$RUNNER_TEMP/before.txt\"; red=1; }", "builds": ""}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { persist-credentials: false }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '24' }
-      - name: Fetch published versions
-        run: |
-          for v in 0.6.0 0.8.1; do
-            mkdir -p "$RUNNER_TEMP/npm/$v" && cd "$RUNNER_TEMP/npm/$v" && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund "@animalabs/chronicle@$v" >/dev/null
-          done
-          which strace || sudo apt-get install -y strace
-          cc -shared -fPIC -o "$RUNNER_TEMP/nosync.so" "$GITHUB_WORKSPACE/tests/never-repeat/nosync.c"
-          df -h / | tail -1; nproc; free -g | head -2
-      - uses: actions/download-artifact@v4
-        if: matrix.target.binary
-        with: { name: bindings-x86_64-unknown-linux-gnu, path: binary, run-id: '${{ matrix.target.binary }}', github-token: '${{ github.token }}' }
-      - uses: actions/download-artifact@v4
-        if: matrix.target.kept
-        with: { name: 'kept 0', path: earlier, run-id: '${{ matrix.target.kept }}', github-token: '${{ github.token }}' }
-      - name: The published 0.6.0 with that run's binary
-        if: matrix.target.binary
-        run: |
-          cp -R "$RUNNER_TEMP/npm/0.6.0" "$RUNNER_TEMP/npm/fewer"
-          cp $(find binary -name '*linux-x64*.node') "$RUNNER_TEMP/npm/fewer/node_modules/@animalabs/chronicle/"
-          find "$RUNNER_TEMP/npm/0.6.0" "$RUNNER_TEMP/npm/fewer" -name '*linux-x64-gnu*.node' -exec sha256sum {} +
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-        if: matrix.target.builds
         with: { toolchain: stable }
-      - name: Build branches
-        if: matrix.target.builds
+      - name: Build the converter and the helpers
         run: |
-          # each line: name owner/repo commit
-          while read -r name repo sha; do
-            [ -n "$name" ] || continue
-            to="$RUNNER_TEMP/npm/$name/node_modules/@animalabs/chronicle"
-            git init -q "$to" && cd "$to" && git fetch -q --depth 1 "https://github.com/$repo" "$sha" && git checkout -q FETCH_HEAD && git log -1 --format='%H %s'
-            npm ci --no-audit --no-fund >/dev/null && npm run build 2>&1 | tail -3 && ls *.node
-          done <<'LIST'
-          ${{ matrix.target.builds }}
-          LIST
-      - name: Measure
+          git init -q "$RUNNER_TEMP/converter" && cd "$RUNNER_TEMP/converter"
+          git fetch -q --depth 1 https://github.com/SauersML/chronicle af194a9c7e2b7afe50c8ecebf187fb2d73daabcc && git checkout -q FETCH_HEAD && git log -1 --format='%H %s'
+          cp "$GITHUB_WORKSPACE"/tests/never-repeat/{stopped,ending}.rs examples/
+          cargo build --release --example convert --example aged --example stopped --example ending 2>&1 | tail -15
+          mv target/release/examples "$RUNNER_TEMP/this" && git fetch -q --depth 1 https://github.com/SauersML/chronicle 0c5ff1de39aae344beb644230493518b518915e2 && git checkout -qf FETCH_HEAD
+          cp "$GITHUB_WORKSPACE/tests/never-repeat/stopped.rs" examples/
+          cargo build --release --example convert --example aged --example stopped 2>&1 | tail -3; mv target/release/examples "$RUNNER_TEMP/before"
+          git fetch -q --depth 1 https://github.com/SauersML/chronicle 5002460f3517375d86a37b9cb79550666213f17b && git checkout -qf FETCH_HEAD
+          cp "$GITHUB_WORKSPACE/tests/never-repeat/stopped.rs" examples/
+          cargo build --release --example convert --example aged --example stopped 2>&1 | tail -3; mv target/release/examples "$RUNNER_TEMP/torn"
+          which strace || sudo apt-get install -y strace
+          cc -shared -fPIC -o "$RUNNER_TEMP/nosync.so" "$GITHUB_WORKSPACE/tests/never-repeat/nosync.c" -ldl
+          for at in far small; do sudo mkdir -p "/mnt/$at" && sudo mount -t tmpfs -o "size=2g,uid=$(id -u)" none "/mnt/$at"; done
+          df -h / /mnt/far | cat; nproc
+      - name: Stop it everywhere
         run: |
           export NOSYNC="$RUNNER_TEMP/nosync.so"
-          at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
-          yard() { node --max-old-space-size=4000 tests/never-repeat/yard.mjs "$@" --dir "$RUNNER_TEMP/yard"; }
-          disk() { sudo python3 tests/never-repeat/disk.py --node "$(which node)" --dir "$RUNNER_TEMP/yard" "$@"; }
-          kernel() { sudo apt-get update -q >/dev/null; sudo apt-get install -y "linux-modules-extra-$(uname -r)" dmsetup | tail -2; sudo modprobe dm-log-writes; }
+          stop() { timeout "${limit:-90m}" node tests/never-repeat/convert.mjs --bin "$RUNNER_TEMP/${which:-this}" --old "$RUNNER_TEMP/before" --images tests/never-repeat/images.mjs --dir "$RUNNER_TEMP/stop" "$@"; }
           step() { "$@" || { echo "=== that step ended red"; red=1; }; }
           ${{ matrix.target.tests }}
           exit ${red:-0}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: 'kept ${{ strategy.job-index }}', path: '${{ runner.temp }}/kept', if-no-files-found: ignore, retention-days: 3 }
