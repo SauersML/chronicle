@@ -1,0 +1,25 @@
+# Not for merging: what a request body costs in pieces of several sizes, and as patches in the log. All made up.
+name: ways
+on:
+  push:
+    branches: [pieces]
+    paths: ['.github/ways/**', '.github/workflows/ways.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ways
+  cancel-in-progress: true
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, ref: 0f6526f9f55c378f87eef4466788cd1b6a6dcc1a } # proto/patches
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, path: try }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.12.0' }
+      - run: npm ci
+      - run: npx napi build --platform --release --features napi-bindings
+      - run: cp try/.github/ways/*.mjs . && node ways.mjs

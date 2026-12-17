@@ -4,6 +4,7 @@ name: pieces
 on:
   push:
     branches: [pieces]
+    paths: ['tools/**', 'tests/**', '.github/pieces/**']
 permissions:
   contents: read
 concurrency:
