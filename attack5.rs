@@ -1203,3 +1203,25 @@ fn headers_where_the_new_kind_begins() {
 fn distinct(values: &[u8]) -> BTreeSet<u8> {
     values.iter().copied().collect()
 }
+
+/// A store that has patches, and so perhaps a `state.journal`: the tool has to leave it alone.
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn header_tool_on_patches() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    crate::header::history_after(&path, &mut crate::header::Die(4), 200, &|store| patches(store, "a body in patches"));
+    let store = open(&path);
+    patches_and_messages(&store, &mut crate::header::Die(5), 60);
+    drop(store);
+    let files = || -> BTreeMap<String, Vec<u8>> {
+        let entries = fs::read_dir(&path).unwrap().map(|entry| entry.unwrap()).filter(|entry| entry.path().is_file());
+        entries.map(|entry| (entry.file_name().to_string_lossy().into_owned(), fs::read(entry.path()).unwrap())).collect()
+    };
+    let before = files();
+    let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/compact-set-states.py");
+    let ran = std::process::Command::new("python3").arg(tool).arg(&path).args(["--state", "body", "--apply"]).output().unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout).lines().last().unwrap_or("").to_string();
+    println!("ATTACK tool, a store with patches, files {:?}: ended with {:?}, files unchanged: {}, said: {said}", before.keys(), ran.status.code(), files() == before);
+    assert!(!ran.status.success() && files() == before, "the tool changed a store that it can't read");
+}
