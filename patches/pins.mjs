@@ -1,34 +1,23 @@
-// The reminder test puts its boundary at a sequence of the store, which counts every record. With fewer records written, other messages
-// lie before the same number. This runs that test file with several boundaries, on both builds, and says which are green on both.
-// node pins.mjs WITH WITHOUT   (built context-managers). The first green one from 30 up goes into WITH's built test, for the suite.
+// The reminder test finds its boundary in a run of its own. This runs it with the change and without, three times each, and says where the
+// boundary fell and which kinds of target were reached. node pins.mjs WITH WITHOUT   (built context-managers)
 import { readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 
-const dirs = { with: process.argv[2], without: process.argv[3] };
-const FILE = 'dist/test/witnessed-identity-reminder.test.js';
-const green = {};
-for (const [name, dir] of Object.entries(dirs)) {
-  const text = readFileSync(join(dir, FILE), 'utf8');
-  const line = /^const PIN = 30;$/m;
-  const loop = /^( *)(for \(const \[kind, count\] of Object\.entries\(seen\)\))/m;
-  if (!line.test(text) || !loop.test(text)) throw new Error('the test looks different');
-  const probe = text.replace(line, 'const PIN = Number(process.env.PIN);')
-    .replace(loop, "$1console.log('SEEN', JSON.stringify(seen), 'first messages at', [...r.sequenceOf.values()].slice(0, 14).join(' '));\n$1$2");
+const [withDir, withoutDir] = process.argv.slice(2);
+const text = readFileSync(join(withDir, 'dist/test/witnessed-identity-reminder.test.js'), 'utf8');
+const loop = /^( *)(for \(const \[kind, count\] of Object\.entries\(seen\)\))/m;
+if (!loop.test(text)) throw new Error('the test looks different');
+const probe = text.replace(loop, "$1console.log('SEEN', JSON.stringify(seen), 'boundary', PIN, 'messages at', [...r.sequenceOf.values()].slice(0, 20).join(' '));\n$1$2");
+let red = 0;
+for (const [name, dir] of [['with', withDir], ['without', withoutDir]]) {
   writeFileSync(join(dir, 'dist/test/pins.test.js'), probe);
-  green[name] = [];
-  for (let pin = 20; pin <= 48; pin += 2) {
-    const out = spawnSync('node', ['dist/test/pins.test.js'], { cwd: dir, env: { ...process.env, PIN: String(pin) }, encoding: 'utf8' }).stdout;
+  for (let i = 0; i < 3; i++) {
+    const out = spawnSync('node', ['dist/test/pins.test.js'], { cwd: dir, encoding: 'utf8' }).stdout;
     const fails = Number(/^# fail (\d+)/m.exec(out)?.[1] ?? -1);
-    if (fails === 0) green[name].push(pin);
-    console.log(`${name} ${pin}: ${fails} failed; ${/SEEN .*/.exec(out)?.[0] ?? 'nothing seen'}`);
+    if (fails !== 0) { red++; console.log(out.split('\n').filter((l) => /not ok|error:/.test(l)).join('\n').slice(0, 1500)); }
+    console.log(`${name}: ${fails} failed; ${/SEEN .*/.exec(out)?.[0] ?? 'nothing seen'}`);
   }
   writeFileSync(join(dir, 'dist/test/pins.test.js'), '');
 }
-const both = green.with.filter((pin) => green.without.includes(pin));
-console.log('green with the change:', green.with.join(' '), '| without:', green.without.join(' '), '| both:', both.join(' '));
-const chosen = both.find((pin) => pin >= 30) ?? both.at(-1);
-if (chosen === undefined) { console.log('NO BOUNDARY SUITS BOTH'); process.exit(1); }
-const own = join(dirs.with, FILE);
-writeFileSync(own, readFileSync(own, 'utf8').replace(/^const PIN = 30;$/m, `const PIN = ${chosen};`));
-console.log('CHOSEN', chosen, '(the suite runs with it)');
+process.exit(red ? 1 : 0);

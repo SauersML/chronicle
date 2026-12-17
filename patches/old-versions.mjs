@@ -94,6 +94,8 @@ for (const version of ['0.14.1', '0.15.0', '0.20.1', '0.25.3', '0.28.0', '0.30.1
   } catch (error) { console.log(`${version}: ${String(error?.message ?? error).split('\n')[0].slice(0, 300)}`); }
 }
 
+if (process.env.QUICK) process.exit(0); // what a merge costs is measured already
+
 const last = await load(join(root, 'v0.30.1/node_modules/@animalabs/context-manager')).catch(() => null);
 const [COUNT, MERGES, WIDE] = [14_000, 40, 6];
 for (const [name, cm] of [['0.30.1', last], ['new', now], ['0.30.1', last], ['new', now]]) {

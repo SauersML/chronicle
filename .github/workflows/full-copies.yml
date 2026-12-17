@@ -12,6 +12,8 @@ jobs:
         with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: cm, persist-credentials: false }
       - uses: actions/checkout@v4
         with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: base, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: anima-research/agent-framework, ref: da58b431049ca4a7858497bd790b416b510e64de, path: af, persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
       - if: '!cancelled()'
@@ -35,9 +37,9 @@ jobs:
           for t in parent-from-list external-memory strategy-persistence compression-recall-curve summary-log-consistency stored-json held-lists-not-reread unfold-half-write on-retracted retraction-across-instances; do node dist/test/$t.test.js > ../one.log 2>&1 && echo "green $t" || { red=1; echo "RED $t"; }; grep -E '^# (tests|pass|fail)' ../one.log | tr '\n' ' '; echo; grep -E -A 12 '^ *not ok' ../one.log | cut -c1-240 | head -60; done
           exit $red
       - if: '!cancelled()'
-        name: the boundary of the reminder test
+        name: the reminder test with the change and without
         working-directory: .
-        timeout-minutes: 8
+        timeout-minutes: 4
         run: |
           node patches/pins.mjs cm base
       - if: '!cancelled()'
@@ -50,20 +52,29 @@ jobs:
           grep -nE '^ *not ok|^::error|^ +(error|expected|actual): ' ../suite.log | cut -c1-300 | head -100 || true
           exit ${red:-0}
       - if: '!cancelled()'
-        name: how the log grows with the change
-        working-directory: cm
-        timeout-minutes: 15
+        name: a summary stored twice, across versions
+        working-directory: .
+        timeout-minutes: 8
         run: |
-          cp ../patches/days.mjs . && node days.mjs after .
+          node patches/doubles.mjs cm base 0.15.0 0.25.1 0.30.1
+      - if: '!cancelled()'
+        name: the framework's full suite, with a finished agent's tables ended
+        working-directory: af
+        timeout-minutes: 22
+        run: |
+          git apply ../patches/agent-framework.patch && npm install > /dev/null && npm run build 2>&1 | tail -20
+          node scripts/test-as-ci.mjs > ../af.log 2>&1 && echo "AF GREEN" || { echo "AF RED"; red=1; }
+          grep -E '^# (tests|pass|fail)|^ *not ok|^::error|^ +(error|expected|actual): ' ../af.log | cut -c1-300 | head -80 || true
+          exit ${red:-0}
       - if: '!cancelled()'
         name: older versions read what it writes
         working-directory: cm
-        timeout-minutes: 14
+        timeout-minutes: 5
         run: |
-          cp ../patches/old-versions.mjs . && node old-versions.mjs
+          cp ../patches/old-versions.mjs . && QUICK=1 node old-versions.mjs
       - if: '!cancelled()'
-        name: how the log grows without it
-        working-directory: base
-        timeout-minutes: 20
+        name: how the log grows with the change
+        working-directory: cm
+        timeout-minutes: 22
         run: |
-          cp ../patches/days.mjs . && node days.mjs before .
+          cp ../patches/days.mjs . && node days.mjs after .
