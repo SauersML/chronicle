@@ -7,7 +7,7 @@
 //! change: each update's link to the one before it, and the heads in
 //! `state.bin`. The store that is copied is only read.
 
-use crate::atomic_file::sync_directory_at;
+use crate::atomic_file::{sync_directory_at, sync_directory_of};
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 use serde::de::IgnoredAny;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -64,8 +65,7 @@ type Moved = HashMap<u64, u64>;
 /// `convert` to go on with. It takes no lock, so a process may go on writing
 /// `from`, and `convert` then copies only what it wrote since.
 pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
-    refuse_a_store(to)?;
-    let _to = lock(to)?;
+    let _to = claim(to)?;
     copy_log(from, to, form).map(|(done, _)| done)
 }
 
@@ -77,8 +77,7 @@ pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
 pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     let _from = lock(from)?;
     let features = Store::verify_manifest(from)?;
-    refuse_a_store(to)?;
-    let _to = lock(to)?;
+    let _to = claim(to)?;
     let (done, moved) = copy_log(from, to, form)?;
     compare(from, to)?;
     StateManager::save_moved(&from.join("state.bin"), &to.join("state.bin"), &moved, matches!(form, Form::Whole))?;
@@ -105,12 +104,18 @@ fn lock(store: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn refuse_a_store(to: &Path) -> Result<()> {
-    fs::create_dir_all(to)?;
+/// Lock `to` for a copy, and make it in the folder above where it is missing.
+fn claim(to: &Path) -> Result<File> {
+    match fs::create_dir(to) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
+        _ => sync_directory_of(to)?,
+    }
+    let file = lock(to)?;
+    // Only now, as another run may have finished a store here until then.
     if to.join("MANIFEST").exists() {
         return Err(StoreError::InvalidOperation(format!("{} is a store already", to.display())));
     }
-    Ok(())
+    Ok(file)
 }
 
 fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
