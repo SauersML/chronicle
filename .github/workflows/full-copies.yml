@@ -1,7 +1,7 @@
-name: three changes (throwaway)
+name: parent's name on top of a branch, and numbers (throwaway)
 on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
-concurrency: { group: ts-changes, cancel-in-progress: true }
+concurrency: { group: ts-changes, cancel-in-progress: false }
 jobs:
   one:
     runs-on: ubuntu-latest
@@ -9,42 +9,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: { repository: anima-research/context-manager, ref: 72f5d9ff66aae1577adda15aeb821b7ae22458b5, path: cm, persist-credentials: false }
+        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: cm, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: base, persist-credentials: false }
       - uses: actions/checkout@v4
         with: { repository: anima-research/agent-framework, ref: da58b431049ca4a7858497bd790b416b510e64de, path: af, persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
       - run: git apply ../patches/context-manager.patch && npm ci && npx tsc --noEmit && npm run build
         working-directory: cm
-      - run: for t in parent-from-list summary-log-consistency stored-json; do node dist/test/$t.test.js; done
+      - run: for t in parent-from-list summary-log-consistency stored-json held-lists-not-reread unfold-half-write on-retracted retraction-across-instances; do node dist/test/$t.test.js | grep -vE '^ +(duration_ms|type|---|\.\.\.)'; done
         working-directory: cm
       - if: '!cancelled()'
-        run: node old-versions.mjs
+        name: numbers the released packages store
+        run: |
+          mkdir ../rel && cp ../patches/real-values.mjs ../af/test/helpers/mock-membrane.ts ../rel && cd ../rel
+          echo '{"private":true,"type":"module"}' > package.json
+          npm install --no-audit --no-fund @animalabs/agent-framework@0.37.2 @animalabs/context-manager@0.30.1 @animalabs/chronicle@0.8.1 @animalabs/membrane
+          timeout 600 node --experimental-transform-types --no-warnings real-values.mjs mock-membrane.ts
+        working-directory: cm
+      - if: '!cancelled()'
+        name: since which release
+        run: |
+          for v in 0.1.0 0.2.1 0.2.7 0.3.0 0.4.0 0.5.1 0.6.0 0.7.1 0.8.1; do mkdir ../s-$v; cp ../patches/since.mjs ../s-$v; (cd ../s-$v; echo '{"private":true}' > package.json; npm install --no-audit --no-fund --loglevel=error @animalabs/chronicle@$v > log.txt 2>&1 || tail -3 log.txt; node since.mjs $v); done
+        working-directory: cm
+      - if: '!cancelled()'
+        name: how the log grows
+        run: |
+          (cd ../base && npm ci > /dev/null && npm run build > /dev/null)
+          cp ../patches/days.mjs days.mjs; cp days.mjs ../base
+          (cd ../base && node days.mjs before .); node days.mjs after .
+        working-directory: cm
+        timeout-minutes: 20
+      - if: '!cancelled()'
+        run: cp ../patches/old-versions.mjs . && node old-versions.mjs
         working-directory: cm
         timeout-minutes: 14
       - if: '!cancelled()'
-        run: bash scripts/test-each-file.sh > ../suite.log 2>&1 || true; grep -nE '^(# (tests|pass|fail)|::error)|✖|^Running' ../suite.log | grep -vE '# fail 0$' | tail -120; tail -5 ../suite.log
+        run: bash scripts/test-each-file.sh > ../suite.log 2>&1 || true; grep -nE '^(# (tests|pass|fail)|::error)|✖|^Running|^ *not ok' ../suite.log | grep -vE '# fail 0$' | tail -120; tail -5 ../suite.log
         working-directory: cm
-      - if: '!cancelled()'
-        run: git apply ../patches/agent-framework.patch && npm install && npm run build && npm run pretest && node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/dendrite-registry.test.js dist/test/usage-tracker.test.js 2>&1 | tail -140
-        shell: bash -eo pipefail {0}
-        working-directory: af
-      - if: '!cancelled()'
-        uses: actions/checkout@v4
-        with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
-      - if: '!cancelled()'
-        run: |
-          mkdir ../released && cp ../patches/floats.mjs ../released && cp ../patches/floats.mjs .
-          (cd ../released && echo '{}' > package.json && npm install --no-audit --no-fund @animalabs/chronicle@0.8.1 && node floats.mjs released-0.8.1)
-          npm ci && npx napi build --platform --release --features napi-bindings && node floats.mjs built-as-it-is .
-          git apply ../patches/chronicle.patch && grep -n '^serde_json' Cargo.toml
-          npx napi build --platform --release --features napi-bindings && node floats.mjs built-with-the-switch .
-          node floats.mjs built-with-the-switch-again . | grep reading; (cd ../released && node floats.mjs released-0.8.1-again | grep reading)
-        working-directory: ch
-      - if: '!cancelled()'
-        run: |
-          cargo test --test number_digits 2>&1 | tail -15
-          git diff Cargo.toml > ../switch.diff && git checkout -q Cargo.toml && (cargo test --test number_digits 2>&1 | tail -15 || true); git apply ../switch.diff && grep -n '^serde_json' Cargo.toml
-          cargo test --no-fail-fast 2>&1 | grep -E '^test .*FAILED|^error|panicked|test result|Running'
-        shell: bash -eo pipefail {0}
-        working-directory: ch

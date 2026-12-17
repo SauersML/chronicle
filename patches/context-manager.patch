@@ -151,7 +151,7 @@ index 0a03cbdc..5ffcce84 100644
  export type { OverBudgetDiagnostics, OverBudgetRawPin } from './adaptive/picker.js';
  
 diff --git a/src/strategies/autobiographical.ts b/src/strategies/autobiographical.ts
-index 4fc1046b..34ef5d65 100644
+index 638d28b4..3646fe4f 100644
 --- a/src/strategies/autobiographical.ts
 +++ b/src/strategies/autobiographical.ts
 @@ -56,6 +56,7 @@ import {
@@ -162,7 +162,7 @@ index 4fc1046b..34ef5d65 100644
  import { resolveEffectiveConfig, type ConfigLayer, type EffectiveConfigReport } from '../config-provenance.js';
  import { selectKeeperL1s } from './keeper-selection.js';
  import { answeredCallIndexes, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
-@@ -3892,7 +3893,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+@@ -3900,7 +3901,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
    /**
     * Mark a chunk's record compressed, linking its L1. Resolves the log slot
     * by ID against the persisted array — never by in-memory index (see
@@ -171,16 +171,16 @@ index 4fc1046b..34ef5d65 100644
     */
    protected markChunkRecordCompressed(recordId: string | undefined, summaryId: string): void {
      if (!this.chunkPersistenceEnabled || !recordId) return;
-@@ -4063,7 +4064,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+@@ -4071,7 +4072,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
          return Number.isFinite(n) && n >= max ? n + 1 : max;
        }, 0);
      }
 -    const summaries = this.store.getStateJson(this.summariesStateId);
-+    const summaries = this.readStoredSummaries();
++    const summaries = withParents(this.store.getStateJson(this.summariesStateId));
      const loaded = Array.isArray(summaries) ? (summaries as unknown[]) : [];
      const settled = settleStoredSummaries<SummaryEntry>(loaded, this.chunkRecords);
      // The counter starts past every summary id the store holds, dropped ones
-@@ -4755,10 +4756,22 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+@@ -4763,6 +4764,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
        );
        entry.sourceRange = { first: ids[0]!, last: ids[ids.length - 1]! };
      }
@@ -194,26 +194,35 @@ index 4fc1046b..34ef5d65 100644
      this.summaries.push(entry);
      this.writeHeldState(this.summariesStateId, () => this.store?.appendToStateJson(this.summariesStateId, entry));
    }
- 
-+  /** The store's summaries as they are now, each with its parent (withParents). */
-+  private readStoredSummaries(): unknown {
-+    return withParents(this.store?.getStateJson(this.summariesStateId));
-+  }
-+
+@@ -4782,8 +4790,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+    * every compile.
+    */
    /**
-    * The L1 written for a chunk, by its joined source ids. Another instance
-    * sharing the store may have written it since this one loaded, perhaps
-@@ -4776,7 +4789,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
-   /**
-    * The persisted summary list, for callers that only read it (findExactL1,
-    * persistedCanonicalSummariesById), shared while the slot's head stays
+-   * The persisted summary list, for callers that only read it, shared while the slot's head stays
 -   * where it was: one compression read the whole list several times
-+   * where it was, as stored: without the parents that only the list gives
-+   * (withParents). One compression read the whole list several times
++   * The persisted summary list, for callers that only read it, each with its parent (withParents), shared while
++   * the slot's head stays where it was: one compression read the whole list several times
     * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
-    * Held by a WeakRef, so the copy costs no memory the collector wants.
+    * Only the newest copy is held, until this job ends. (A new WeakRef keeps every copy until then.)
     * Callers must not mutate what it returns.
-@@ -7688,9 +7702,18 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+@@ -4794,14 +4802,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+     if (!store) return undefined;
+     const heads = store as { stateHeadOffset?: (id: string) => number | null };
+     if (typeof heads.stateHeadOffset !== 'function') {
+-      return store.getStateJson(this.summariesStateId);
++      return withParents(store.getStateJson(this.summariesStateId));
+     }
+     const branch = store.currentBranch().id;
+     const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
+     const memo = this._persistedSummariesMemo;
+     if (memo?.store === store && memo.branch === branch && memo.head === head) return memo.value;
+     this._persistedSummariesMemo = null; // before the read, so the old copy can go
+-    const value = store.getStateJson(this.summariesStateId);
++    const value = withParents(store.getStateJson(this.summariesStateId));
+     this._persistedSummariesMemo = { store, branch, head, value };
+     setImmediate(() => { this._persistedSummariesMemo = null; });
+     return value;
+@@ -7703,11 +7711,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
      };
    }
  
@@ -226,31 +235,15 @@ index 4fc1046b..34ef5d65 100644
 +   */
    protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
      this.requireBranchMutation('setMergedInto');
-+    const named = getSummaryParentId(entry);
-     entry.mergedInto = mergedIntoId;
-+    if (named == null && listGivesParent(this.summaries, entry, mergedIntoId)) return;
-     this.writeStoredSummary(entry, 'setMergedInto', 'merge state');
+     // A load during the merge's call replaces the sources it was given: mark the copy held now.
+     const held = this.summaryById(entry.id) ?? entry;
++    const named = getSummaryParentId(held);
+     held.mergedInto = mergedIntoId;
++    if (named == null && listGivesParent(this.summaries, held, mergedIntoId)) return;
+     this.writeStoredSummary(held, 'setMergedInto', 'merge state');
    }
  
-@@ -7846,7 +7869,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
-   private readMergeLineage(view?: MergeOfferView): MergeOfferView['lineage'] {
-     if (!this.store) return undefined;
-     if (view?.lineage !== undefined) return view.lineage;
--    const stored = this.store.getStateJson(this.summariesStateId);
-+    const stored = this.readStoredSummaries();
-     const byId = Array.isArray(stored) ? new Map<string, SummaryEntry | undefined>() : null;
-     if (byId) for (const entry of stored as SummaryEntry[]) {
-       // Do not authorize against one arbitrarily chosen copy.
-@@ -8854,7 +8877,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
-     this.refreshMergeQuarantine();
-     if (this.mergeQuarantine.size === 0) return;
-     // The local archive can predate a sibling's new summaries or parents.
--    const stored = this.store?.getStateJson(this.summariesStateId);
-+    const stored = this.readStoredSummaries();
-     if (this.store && !Array.isArray(stored) && this.summaries.length > 0) return;
-     const summaries = Array.isArray(stored) ? stored as SummaryEntry[] : this.summaries;
-     const byId = new Map(summaries.filter((s) => s && typeof s.id === 'string').map((s) => [s.id, s]));
-@@ -9371,7 +9394,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+@@ -9384,7 +9401,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
     * held it as the store did (heldAsStoredAt) is alike, and isn't read:
     * nothing has written it since. Only a state some other write moved, or
     * one whose revision this instance doesn't know, is read and compared,
@@ -260,25 +253,15 @@ index 4fc1046b..34ef5d65 100644
     * records are compared as the load keeps them (loadedChunkRecords), so a
     * stored record the load leaves out, with no id or no rows, which no
     * write of this instance's puts back, doesn't read as another writer's.
-@@ -9387,7 +9411,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
-         if (!apart && revision !== undefined) this.heldAsStoredAt.set(stateId, revision);
-         return apart;
-       };
--      return differs(this.summariesStateId, this.summaries, (stored) => stored ?? []) ||
-+      return differs(this.summariesStateId, this.summaries, (stored) => withParents(stored ?? [])) ||
-         (this.chunkPersistenceEnabled &&
-           differs(this.chunksStateId, this.chunkRecords, (stored) => loadedChunkRecords<ChunkRecord>(stored)));
-     } catch {
-@@ -10511,7 +10535,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
-   private parentedMergeSources(sources: readonly SummaryEntry[]): string[] {
-     const parented = new Set(sources.filter((source) => getSummaryParentId(source)).map((source) => source.id));
-     const held = parented.size;
--    const stored = this.store?.getStateJson(this.summariesStateId);
-+    const stored = this.readStoredSummaries();
-     let dropped = false;
-     if (Array.isArray(stored)) {
-       const ids = new Set(sources.map((source) => source.id));
-@@ -16542,13 +16566,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+@@ -9409,6 +9427,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+ 
+   /** A stored list as a load takes it up: without a chunk record that has no id or no rows, which it notes (recordsLeftOut). */
+   private asLoaded(stateId: string, stored: unknown): unknown {
++    if (stateId === this.summariesStateId) return withParents(stored ?? []);
+     if (stateId !== this.chunksStateId) return stored ?? [];
+     const records = loadedChunkRecords<ChunkRecord>(stored);
+     this.recordsLeftOut = Array.isArray(stored) && stored.length > records.length;
+@@ -16585,13 +16604,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
        };
        logNewSummaryId = newEntry.id;
  
@@ -642,130 +625,3 @@ index 00000000..1e4db419
 +    }
 +  });
 +});
-diff --git a/old-versions.mjs b/old-versions.mjs
-new file mode 100644
---- /dev/null
-+++ b/old-versions.mjs
-@@ -0,0 +1,122 @@
-+// What earlier versions make of a store whose merges name no parent on their sources, and what a merge writes and costs.
-+// Made-up data only. node old-versions.mjs, after npm run build, from the repository's root.
-+import { execFileSync } from 'node:child_process';
-+import { cpSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
-+import { tmpdir } from 'node:os';
-+import { join, resolve } from 'node:path';
-+import { pathToFileURL } from 'node:url';
-+
-+const S = 'default/autobio:summaries';
-+const root = mkdtempSync(join(tmpdir(), 'cm-old-'));
-+const here = resolve('.');
-+const load = (dir) => import(pathToFileURL(join(dir, 'dist/src/index.js')).href);
-+const chronicle = JSON.parse(execFileSync('node', ['-p', 'JSON.stringify(require("@animalabs/chronicle/package.json").version)'], { cwd: here, encoding: 'utf8' }));
-+const parentOf = (s) => s.parentId ?? s.mergedInto ?? null;
-+const size = (path) => statSync(join(path, 'records.log')).size;
-+
-+async function open(cm, path) {
-+  const strategy = new cm.AutobiographicalStrategy({ autoTickOnNewMessage: false, speculativeProduction: false });
-+  const manager = await cm.ContextManager.open({ path, strategy });
-+  return { strategy, manager, store: manager.getStore() };
-+}
-+
-+/** `count` L1s with a text of `bytes` bytes, then merges of four until one is left; returns the ms the merges took. */
-+async function build(cm, path, count, bytes) {
-+  const { strategy, manager } = await open(cm, path);
-+  const ids = Array.from({ length: 2 * count }, (_, i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
-+  let n = 0;
-+  const push = (level, sourceIds, first, last) => {
-+    const id = `L${level}-${n++}`;
-+    strategy.pushSummary({ id, level, content: `memory ${id} `.padEnd(bytes, 'lorem ipsum '), tokens: bytes >> 2, sourceLevel: level - 1, sourceIds, sourceRange: { first, last }, created: 0 });
-+    return strategy.summaries.at(-1);
-+  };
-+  let row = [];
-+  for (let i = 0; i < count; i++) row.push(push(1, ids.slice(2 * i, 2 * i + 2), ids[2 * i], ids[2 * i + 1]));
-+  manager.sync();
-+  const [started, before] = [performance.now(), size(path)];
-+  let merges = 0;
-+  for (let level = 2; row.length > 1; level++) {
-+    const next = [];
-+    for (let i = 0; i < row.length; i += 4) {
-+      const sources = row.slice(i, i + 4);
-+      const parent = push(level, sources.map((s) => s.id), sources[0].sourceRange.first, sources.at(-1).sourceRange.last);
-+      for (const source of sources) strategy.setMergedInto(source, parent.id);
-+      merges++;
-+      next.push(parent);
-+    }
-+    row = next;
-+  }
-+  const ms = performance.now() - started;
-+  manager.sync();
-+  const wrote = size(path) - before;
-+  const expected = Object.fromEntries(strategy.summaries.map((s) => [s.id, parentOf(s)]));
-+  await manager.close();
-+  return { ms, merges, wrote, expected };
-+}
-+
-+function install(version) {
-+  const dir = join(root, `v${version}`);
-+  mkdirSync(dir);
-+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ private: true, dependencies: { '@animalabs/context-manager': version, '@animalabs/chronicle': chronicle }, overrides: { '@animalabs/chronicle': '$@animalabs/chronicle' } }));
-+  execFileSync('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error'], { cwd: dir, stdio: 'inherit' });
-+  const target = join(dir, 'node_modules/@animalabs/chronicle');
-+  // The native module that works on this machine is the one this repository runs with.
-+  cpSync(join(here, 'node_modules/@animalabs/chronicle'), target, { recursive: true, force: true, dereference: true });
-+  return join(dir, 'node_modules/@animalabs/context-manager');
-+}
-+
-+const now = await load(here);
-+const real = [console.error, console.warn];
-+const quiet = async (fn) => { const lines = []; console.error = console.warn = (...a) => lines.push(a.join(' ')); try { return [await fn(), lines]; } finally { [console.error, console.warn] = real; } };
-+const path = join(root, 'store');
-+const { expected } = await build(now, path, 64, 2000);
-+console.log(`chronicle ${chronicle}; ${Object.keys(expected).length} summaries, ${Object.values(expected).filter(Boolean).length} with a parent`);
-+
-+for (const version of ['0.14.1', '0.15.0', '0.20.1', '0.25.3', '0.28.0', '0.30.1']) {
-+  try {
-+    const old = await load(install(version));
-+    const copy = join(root, `store-${version}`);
-+    cpSync(path, copy, { recursive: true });
-+    const before = size(copy);
-+    const [first, lines] = await quiet(() => open(old, copy));
-+    const got = Object.fromEntries(first.strategy.summaries.map((s) => [s.id, parentOf(s)]));
-+    const wrong = Object.keys(expected).filter((id) => got[id] !== expected[id]);
-+    await first.manager.close();
-+    const wrote = size(copy) - before;
-+    const [again] = await quiet(() => open(old, copy));
-+    await again.manager.close();
-+    const more = size(copy) - before - wrote;
-+    const [back, repaired] = await quiet(() => open(now, copy));
-+    const kept = Object.keys(expected).every((id) => parentOf(back.strategy.summaries.find((s) => s.id === id) ?? {}) === expected[id]);
-+    await back.manager.close();
-+    console.log(`${version}: ${wrong.length} of ${Object.keys(expected).length} with another parent; its first open wrote ${wrote} B, its second ${more} B; back in the new version ${kept ? 'all right' : 'WRONG'}` +
-+      `; ${lines.filter((l) => l.includes('repaired summary state')).length} repair line(s), then ${repaired.filter((l) => l.includes('repaired summary state')).length}`);
-+  } catch (error) { console.log(`${version}: ${String(error?.message ?? error).split('\n')[0].slice(0, 300)}`); }
-+}
-+
-+const last = await load(join(root, 'v0.30.1/node_modules/@animalabs/context-manager')).catch(() => null);
-+const [COUNT, MERGES, WIDE] = [14_000, 40, 6];
-+for (const [name, cm] of [['0.30.1', last], ['new', now], ['0.30.1', last], ['new', now]]) {
-+  if (!cm) { console.log(`${name}: not there`); continue; }
-+  const began = performance.now();
-+  const at = join(root, `cost-${name}-${Math.random()}`);
-+  const { strategy, manager } = await open(cm, at);
-+  const ids = Array.from({ length: COUNT }, (_, i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
-+  const push = (id, level, sourceIds, first, last) => strategy.pushSummary({ id, level, content: `memory ${id} `.padEnd(4000, 'lorem ipsum '), tokens: 1000, sourceLevel: level - 1, sourceIds, sourceRange: { first, last }, created: 0 });
-+  for (let i = 0; i < COUNT; i++) push(`L1-${i}`, 1, [ids[i]], ids[i], ids[i]);
-+  console.log(`${name}: built after ${((performance.now() - began) / 1e3).toFixed(0)} s`);
-+  manager.sync();
-+  const [before, times] = [size(at), []];
-+  for (let m = 0; m < MERGES; m++) {
-+    const sources = strategy.summaries.slice(m * WIDE, (m + 1) * WIDE);
-+    const started = performance.now();
-+    push(`L2-${COUNT + m}`, 2, sources.map((s) => s.id), sources[0].sourceRange.first, sources.at(-1).sourceRange.last);
-+    for (const source of sources) strategy.setMergedInto(source, `L2-${COUNT + m}`);
-+    times.push(performance.now() - started);
-+  }
-+  manager.sync();
-+  const wrote = size(at) - before;
-+  await manager.close();
-+  times.sort((a, b) => a - b);
-+  console.log(`${name}: one merge of ${WIDE} beside ${COUNT} summaries of 4 kB: median ${times[MERGES / 2].toFixed(1)} ms, slowest ${times.at(-1).toFixed(1)} ms, wrote ${(wrote / MERGES / 1e3).toFixed(1)} kB`);
-+}
