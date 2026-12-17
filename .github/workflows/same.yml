@@ -17,12 +17,12 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: mine }
       - uses: actions/checkout@v4
-        with: { path: new, ref: 495bd919d793591b6525c2dae72f4a6e8f1d241b }
+        with: { path: new, ref: cd5c6143ac380d4dc7fd319f4c4f6feffab9c363 }
       - run: |
-          cp mine/attack3.rs new/src/attack.rs
+          cp mine/attack4.rs new/src/attack.rs
           for d in new; do printf '\n#[cfg(test)]\nmod attack;\n' >> $d/src/lib.rs; done
-      - name: with the fix, release
+      - name: with the journal and the index, release
         run: bash mine/attack.sh new --release
-      - name: with the fix, debug
+      - name: with the journal and the index, debug
         if: always()
         run: bash mine/attack.sh new
