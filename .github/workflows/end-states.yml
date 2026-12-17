@@ -16,3 +16,10 @@ jobs:
       - if: '!cancelled()'
         timeout-minutes: 6
         run: cargo run --release --example ended_states_cost -- 250 1000
+      - if: '!cancelled()'
+        name: without the lock the thread test has to fail
+        run: |
+          cp src/store.rs ../store.rs
+          python3 -c "p='src/store.rs';s=open(p).read();a='let _write = self.write_lock.lock();\n        self.state.drop_ended';assert s.count(a)==1;open(p,'w').write(s.replace(a,'self.state.drop_ended'))"
+          for n in 1 2 3 4 5; do cargo test --test ended_states a_state_is_never_missing 2>&1 | grep -E 'panicked|test result|items after|left|right' | cut -c1-160 || true; done
+          cp ../store.rs src/store.rs

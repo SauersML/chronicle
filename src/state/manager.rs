@@ -1775,6 +1775,11 @@ impl StateManager {
                 self.take_back(branch_id, ended);
             }
         }
+        // The state may have ended on another branch only. A write that finds
+        // no strategy is refused for a tree, and makes no snapshots of a log.
+        if self.get_strategy(state_id).is_none() {
+            self.hold_strategy(state_id, self.strategy(state_id)?);
+        }
         Ok(())
     }
 

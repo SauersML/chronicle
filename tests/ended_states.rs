@@ -186,8 +186,8 @@ fn a_kill_anywhere_in_an_ending_loses_nothing() {
     }
     append(&store, "other/log", json!(0));
     store.end_states("other").unwrap(); // registers the store's list
+    // Two appends in all: a third would add a snapshot after its own record.
     append(&store, "job/log", json!(0));
-    append(&store, "job/log", json!(1));
     store.update_state("job/value", StateOperation::Set(bytes(json!("kept")))).unwrap();
     store.sync().unwrap();
     let saved = dir.path().join("saved");
@@ -195,7 +195,7 @@ fn a_kill_anywhere_in_an_ending_loses_nothing() {
     let start = size(&path, "records.log");
     assert_eq!(store.end_states("job").unwrap(), 2);
     let ended = size(&path, "records.log");
-    append(&store, "job/log", json!(2));
+    append(&store, "job/log", json!(1));
     let log = fs::read(path.join("records.log")).unwrap();
     assert!(start < ended && ended < log.len() as u64);
 
@@ -204,7 +204,7 @@ fn a_kill_anywhere_in_an_ending_loses_nothing() {
         let killed = dir.path().join(format!("killed-{n}"));
         crash_copy(&saved, &killed);
         fs::write(killed.join("records.log"), &log[..cut as usize]).unwrap();
-        let mut items = if cut == log.len() as u64 { vec![0, 1, 2] } else { vec![0, 1] };
+        let mut items = if cut == log.len() as u64 { vec![0, 1] } else { vec![0] };
         let store = Store::open(config(&killed)).unwrap();
         assert_eq!(read(&store, "job/log"), Some(json!(items)), "the log cut at {cut} of {start}..{ended}");
         assert_eq!(read(&store, "job/value"), Some(json!("kept")), "the log cut at {cut}");
@@ -215,6 +215,44 @@ fn a_kill_anywhere_in_an_ending_loses_nothing() {
         assert_eq!(read(&store, "job/log"), Some(json!(items)), "written on after a cut at {cut}");
         assert_eq!(read(&store, "job/value"), Some(json!("kept")));
     }
+}
+
+/// A strategy belongs to the state, not to a branch: a branch that writes a
+/// state first after it ended on another one still finds it.
+#[test]
+fn a_first_write_on_another_branch_finds_the_strategy() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    let main = store.current_branch().id;
+    let other = store.create_branch("other", None).unwrap().id;
+    let file = |n: u64| {
+        let entry = TreeEntry { blob_hash: format!("{n:064x}"), size: n, mode: 0o644 };
+        StateOperation::TreeSet { path: format!("file-{n}"), entry }
+    };
+    for id in ["job/log", "job/files"] {
+        register(&store, id);
+    }
+    append(&store, "job/log", json!("main"));
+    store.update_state("job/files", file(1)).unwrap();
+    assert_eq!(store.end_states("job").unwrap(), 2);
+    store.sync().unwrap();
+    for n in 0..8 {
+        store.update_state_on(other, "job/log", StateOperation::Append(bytes(json!(n)))).unwrap();
+        store.update_state_on(other, "job/files", file(n)).unwrap();
+    }
+    let check = |store: &Store| {
+        for id in ["job/log", "job/files"] {
+            let chain = store.get_chain_stats_on(other, id).unwrap().unwrap();
+            assert!(chain.has_full_snapshot, "{id} has its full copies: {chain:?}");
+        }
+        assert_eq!(store.get_state_len_on(main, "job/log").unwrap(), Some(1));
+        assert_eq!(store.get_state_len_on(other, "job/log").unwrap(), Some(8));
+    };
+    check(&store);
+    let crashed = dir.path().join("crashed");
+    crash_copy(&path, &crashed);
+    check(&Store::open(config(&crashed)).unwrap());
 }
 
 /// Ending a namespace leaves those inside it, whose owner may be at work.
