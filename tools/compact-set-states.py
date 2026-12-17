@@ -67,6 +67,12 @@ edited item's earlier text is gone. So keep records.log.pre-compact, packed if
 it is large, where any of that may be wanted. To free more, call compactState on
 each branch before the run: it writes the list whole at its head.
 
+--keep-since <time> keeps more of every named state and list: what a read needs at
+each sequence written since then. So a branch made at such a sequence holds them as
+it did before the run, and only older points lose them. The time is in ISO 8601 with
+its offset, such as 2026-01-31T00:00:00Z, and the tool compares it with the time that
+chronicle wrote in each record.
+
 records.log, state.bin and state-indexes.bin can each be a symbolic link, as
 chronicle allows: the tool works on the file that the link leads to, in that
 file's directory, and leaves the link as it is.
@@ -171,6 +177,7 @@ Python 3.9+, Unix. Exit 0: done, a dry run, or nothing to do; 1: refused, and
 no file of the store changed; 2: usage; 3: stopped during the swap (run
 --go-back).
 """
+import datetime
 import errno
 import fcntl
 import hashlib
@@ -321,11 +328,11 @@ class Stopped(Exception):
 
 
 class Rec:
-    __slots__ = ('offset', 'length', 'rid', 'branch', 'refs', 'shaped', 'update', 'whole', 'form', 'sid', 'op', 'prev',
+    __slots__ = ('offset', 'length', 'rid', 'branch', 'time', 'refs', 'shaped', 'update', 'whole', 'form', 'sid', 'op', 'prev',
                  'payload_at', 'prev_at', 'prev_end')
 
-    def __init__(self, offset, length, rid, branch, refs):
-        self.offset, self.length, self.rid, self.branch, self.refs = offset, length, rid, branch, refs
+    def __init__(self, offset, length, rid, branch, time, refs):
+        self.offset, self.length, self.rid, self.branch, self.time, self.refs = offset, length, rid, branch, time, refs
         self.shaped = self.update = self.whole = False
         self.form = self.sid = self.op = self.prev = self.payload_at = self.prev_at = self.prev_end = None
 
@@ -406,7 +413,7 @@ def scan_log(path):
             ver = need(1)[0]
             if ver != 1: raise Refusal('the record at offset %d of records.log has version %d, which this tool does not read.' % (start, ver))
             need(1)
-            rid, _seq, branch, _ts = struct.unpack('<QQQq', need(32))
+            rid, _seq, branch, time = struct.unpack('<QQQq', need(32))
             rtype = need(struct.unpack('<H', need(2))[0])
             enc = need(1)[0]
             payload_at = f.tell() + 4 - start
@@ -417,7 +424,7 @@ def scan_log(path):
                 refs += struct.unpack('<%dQ' % count, need(8 * count))
             if struct.unpack('<I', need(4))[0] != zlib.crc32(payload) & 0xFFFFFFFF:
                 raise Refusal('the record at offset %d of records.log fails its checksum. %s' % (start, DAMAGE))
-            rec = Rec(start, f.tell() - start, rid, branch, refs or None)
+            rec = Rec(start, f.tell() - start, rid, branch, time, refs or None)
             if rtype == b'state_update':
                 rec.payload_at = payload_at
                 read_update(rec, enc, payload)
@@ -662,7 +669,7 @@ def human(n):
 
 # ── the plan ───────────────────────────────────────────────────────────────
 
-def plan(recs, index, patterns, lists, branches):
+def plan(recs, index, patterns, lists, branches, since):
     heads, strategies = index[0], dict(index[1])
     by_offset = {r.offset: r for r in recs}
     # A record after the newest head proves nothing by its place, so the tool changes none of them. chronicle's open
@@ -725,13 +732,16 @@ def plan(recs, index, patterns, lists, branches):
     # chronicle's read of a state starts at a head and stops at the first whole value (src/state/chain_walk.rs). So of
     # a named state the updates from each head back to that one stay, and the others that the walk reaches go. An
     # update that chronicle may read as whole and this tool doesn't, such as one in the JSON form, doesn't stop the
-    # walk here, so more stays. Where another head's walk was before, everything from there on is kept already.
+    # walk here, so more stays. With --keep-since the walk goes on to the first whole value from before that time: a
+    # read at any later sequence starts there or after it. Where another head's walk was before, everything from
+    # there on is kept already.
     keep = set()
     for key, head in heads:
         r = by_offset[head[HEAD]] if named(key[1]) else None
         while r is not None and r.offset not in keep:
             keep.add(r.offset)
-            r = None if r.whole or r.prev is None else by_offset[r.prev]
+            starts_here = r.whole and (since is None or r.time < since)
+            r = None if starts_here or r.prev is None else by_offset[r.prev]
     drop = {offset for offset in reached if named(by_offset[offset].sid) and offset not in keep}
 
     new_offset, links, at = {}, {}, 0
@@ -784,17 +794,17 @@ def read_bytes(path):
         raise Refusal('could not read %s (%s).' % (path, error))
 
 
-def run(store, patterns, lists, apply):
+def run(store, patterns, lists, apply, since):
     def act():
         files = Files(store)
         state_bin = read_bytes(files.sb)
         earlier_run(files, state_bin)
         read_manifest(store)
-        compact(files, patterns, lists, apply, state_bin)
+        compact(files, patterns, lists, apply, state_bin, since)
     locked(store, act)
 
 
-def compact(files, patterns, lists, apply, state_bin):
+def compact(files, patterns, lists, apply, state_bin, since):
     print('scanning %s (%s)' % (files.log, human(os.path.getsize(files.log))))
     recs = scan_log(files.log)
     index = read_state_bin(state_bin)
@@ -803,7 +813,7 @@ def compact(files, patterns, lists, apply, state_bin):
     if not named:
         raise Refusal('no state update in records.log belongs to a state that %s names.'
                       % ' or '.join(['--state %s' % p for p in patterns] + ['--list %s' % p for p in lists]))
-    drop, reached, new_offset, links, new_size = plan(recs, index, patterns, lists, branch_ids(files.store))
+    drop, reached, new_offset, links, new_size = plan(recs, index, patterns, lists, branch_ids(files.store), since)
 
     dropped_by_state, unreached_by_state = {}, {}
     for r in recs:
@@ -1040,24 +1050,39 @@ def run_changed(files, left):
     return None
 
 
+def micros(text):
+    """An ISO 8601 time with its offset, as chronicle keeps times: microseconds since 1970. None when it is not one."""
+    try:
+        at = datetime.datetime.fromisoformat(text[:-1] + '+00:00' if text.endswith('Z') else text)
+    except ValueError:
+        return None
+    if at.tzinfo is None: return None
+    return (at - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)) // datetime.timedelta(microseconds=1)
+
+
 def main(argv):
     if len(argv) < 2 or argv[1] in ('-h', '--help'):
         print(__doc__); return 2
-    store = argv[1]; patterns = []; lists = []; apply = back = False
+    store = argv[1]; patterns = []; lists = []; apply = back = False; since = None
     i = 2
     while i < len(argv):
         if argv[i] == '--state' and i + 1 < len(argv): patterns.append(argv[i + 1]); i += 2
         elif argv[i] == '--list' and i + 1 < len(argv): lists.append(argv[i + 1]); i += 2
+        elif argv[i] == '--keep-since' and i + 1 < len(argv):
+            since = micros(argv[i + 1])
+            if since is None:
+                print('--keep-since takes a time with its offset, such as 2026-01-31T00:00:00Z, not %s' % argv[i + 1]); return 2
+            i += 2
         elif argv[i] == '--apply': apply = True; i += 1
         elif argv[i] == '--go-back': back = True; i += 1
         else: print('unknown argument %s' % argv[i]); return 2
-    if back and (patterns or lists or apply):
+    if back and (patterns or lists or apply or since is not None):
         print('--go-back takes no other argument'); return 2
     if not back and not patterns and not lists:
         print('at least one --state <pattern> or --list <pattern> is required'); return 2
     try:
         if back: go_back(store)
-        else: run(store, patterns, lists, apply)
+        else: run(store, patterns, lists, apply, since)
     except Refusal as refusal:
         print('refusing: %s No file of the store changed.' % refusal); return 1
     except Stopped as stopped:

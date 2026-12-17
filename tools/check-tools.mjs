@@ -871,6 +871,75 @@ console.error('peak ' + readFileSync('/proc/self/status', 'utf8').match(/VmHWM:\
       console.log(`ok: compact-set-states.py --list drops ${held.length - kept.length} of ${held.length} updates of a list written whole again and again on four branches, every read from its newest whole value on gives what it gave, --go-back undoes it, and the store lives on as its twin`);
     },
 
+    'values kept since a time': () => {
+      const path = join(scratch, 'keep-since');
+      const store = JsStore.create({ path });
+      store.registerState({ id: WHOLE, strategy: 'snapshot' });
+      store.registerState({ id: 'notes', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
+      let n = 0;
+      const round = (branch) => {
+        store.switchBranch(branch);
+        store.setStateJson(WHOLE, { n: n++, padding: 'x'.repeat(200) });
+        store.setStateJson('notes', [...(store.getStateJson('notes') ?? []).slice(-3), { n: n++, text: CONTENT }]);
+        for (let k = 0; k < 2; k++) store.appendToStateJson('notes', { n: n++, branch });
+        store.editStateItem('notes', 0, Buffer.from(JSON.stringify({ n: n++, edited: true })));
+      };
+      const wait = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+      for (let k = 0; k < 4; k++) round('main');
+      store.createBranch('side', 'main');
+      for (let k = 0; k < 2; k++) round('side');
+      const BRANCHES = ['main', 'side'];
+      const tops = () => Object.fromEntries(BRANCHES.map((branch) => (store.switchBranch(branch), [branch, store.currentSequence()])));
+      const cut = tops();
+      wait();
+      const since = new Date().toISOString();
+      wait();
+      for (let k = 0; k < 3; k++) for (const branch of BRANCHES) round(branch);
+      const ends = tops();
+      store.switchBranch('main');
+      store.close();
+      const history = (at) => {
+        const reader = JsStore.open({ path: at });
+        const read = {};
+        for (const branch of BRANCHES) {
+          reader.switchBranch(branch);
+          for (const id of [WHOLE, 'notes']) read[`${branch} ${id}`] = Array.from({ length: ends[branch] }, (_, k) => reader.getStateAt(id, k + 1)?.toString() ?? null);
+        }
+        reader.switchBranch('main');
+        reader.close();
+        return read;
+      };
+      const before = history(path);
+      const plain = join(scratch, 'keep-since-not');
+      cpSync(path, plain, { recursive: true });
+      const args = ['--state', WHOLE, '--list', 'notes'];
+      const run = compact(path, ...args, '--keep-since', since, '--apply');
+      assert.equal(run.status, 0, `compact-set-states.py with --keep-since exited ${run.status}:\n${run.out}${run.err}`);
+      assert.equal(compact(plain, ...args, '--apply').status, 0);
+      const [kept, without] = [history(path), history(plain)];
+      for (const [name, values] of Object.entries(before)) {
+        const from = cut[name.split(' ')[0]] - 1;
+        assert.deepEqual(kept[name].slice(from), values.slice(from), `${name} should read as before at each sequence from the time on`);
+        assert.ok(kept[name].slice(0, from).filter((value) => value === null).length > values.slice(0, from).filter((value) => value === null).length,
+          `${name} should have lost values from before the time`);
+        assert.equal(without[name][from], null, `the premise: ${name} has no value there after a run without --keep-since`);
+      }
+      const later = JsStore.open({ path });
+      for (const branch of BRANCHES) {
+        later.createBranchAt(`${branch}-then`, branch, cut[branch]);
+        later.switchBranch(`${branch}-then`);
+        for (const id of [WHOLE, 'notes']) {
+          assert.deepEqual(later.getStateJson(id), JSON.parse(before[`${branch} ${id}`][cut[branch] - 1]), `a branch made at the time should hold ${id} of ${branch} as it was`);
+        }
+      }
+      later.close();
+      for (const wrong of ['yesterday', '2026-01-31T00:00:00', '']) {
+        const refused = compact(plain, ...args, '--keep-since', wrong);
+        assert.ok(refused.status === 2 && refused.out.includes('--keep-since takes a time with its offset'), `--keep-since ${JSON.stringify(wrong)} should be refused:\n${refused.out}`);
+      }
+      console.log('ok: compact-set-states.py --keep-since keeps every read of a named state and list at each sequence since that time, on two branches, and frees what only older reads need');
+    },
+
     'lists with snapshots, with no whole value, and in the JSON form': () => {
       const { path } = branchedStore('list-snapshots');
       const kinds = new Set(updates(path).filter(({ state }) => state === 'messages').map(({ kind }) => kind));
