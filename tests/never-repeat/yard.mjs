@@ -110,6 +110,8 @@ const note = (round, result, detail) => {
   return !result.unborn;
 };
 const tiny = (seed, more = {}) => settings('day', 'tiny', { seed, body: o.body, ...(o.body === 'chunked' && { bodyBytes: 250_000 }), ...JSON.parse(o.set), ...more });
+/** A life in which bodies come in many new pieces and syncs are rare, so that the thread that stores bodies is the one that gets killed. Only with `--rounds pieces` alone. */
+const piecesLife = seed => tiny(seed, { body: 'chunked', bodyBytes: 150_000, messageScale: 6, syncEvery: 10, sideEvery: 1000 });
 /** Start a step, and end it `after` ms after it says go, or not at all. Gives back how it ended. */
 const killed = (mode, params, after, wrap = []) => new Promise(resolve => {
   const args = [process.execPath, DRIVE, mode, paramsFile({ ...params, waits: true })];
@@ -129,15 +131,18 @@ function spoilTail(store, said, key) {
   const grown = Object.entries(now).filter(([name, [ino, size]]) => said.files[name]?.[0] === ino && size > said.files[name][1]);
   const other = Object.entries(now).some(([name, [ino, size]]) => said.files[name] && (said.files[name][0] !== ino || size < said.files[name][1])) || Object.keys(now).some(name => !said.files[name]);
   if (other || !grown.length) return null;
-  const how = ['cut', 'zeros', 'noise'][Math.floor(rand('how', key) * 3)];
+  // The end is missing, never got its bytes, or got wrong ones. A hole is another case: wrong bytes with whole records after
+  // them. A store may refuse that with a clear sentence, but not read it wrongly, so it is counted apart.
+  let how = ['cut', 'zeros', 'noise', 'hole'][Math.floor(rand('how', key) * 4)];
+  if (how === 'hole' && !grown.some(([name, [, size]]) => size - said.files[name][1] > 4000)) how = 'cut';
   for (const [name, [, size]] of grown) {
     const path = join(store, name), from = said.files[name][1];
-    const point = from + Math.floor(rand('point', key, name) * (size - from));
+    const point = from + Math.floor(rand('point', key, name) * (how === 'hole' ? Math.max(1, size - from - 3000) : size - from));
     if (how === 'cut') { truncateSync(path, point); continue; }
     const file = openSync(path, 'r+');
-    const length = Math.min(size - point, how === 'zeros' ? size : 512);
+    const length = how === 'hole' ? Math.min(size - point, 512) : size - point;
     const bytes = Buffer.alloc(length);
-    if (how === 'noise') for (let i = 0; i < length; i++) bytes[i] = Math.floor(rand(key, i) * 256);
+    if (how !== 'zeros') for (let i = 0; i < length; i += 32) createHash('sha256').update(`${key}/${name}/${i}`).digest().copy(bytes, i);
     writeSync(file, bytes, 0, length, point);
     closeSync(file);
   }
@@ -159,7 +164,7 @@ async function kills() {
 
   /** One store that gets killed again and again until its life is over. */
   async function chain(seed, room, round, stop) {
-    const store = join(room, 'store'), acks = join(room, 'acks'), config = tiny(seed);
+    const store = join(room, 'store'), acks = join(room, 'acks'), config = round === 'pieces' ? piecesLife(seed) : tiny(seed);
     let from = 0;
     for (let n = 0; n < 12 && left > 0; n++) {
       left--;
@@ -180,6 +185,11 @@ async function kills() {
       }
       if (!existsSync(store)) { count(round, 'nothing there yet'); return; }
       const result = await step('check', { module: BUILD, store, acks, config });
+      if (spoiled === 'hole') {
+        const refuses = result.bad?.startsWith('it does not open');
+        count(round, refuses ? 'after a hole it refuses to open' : 'after a hole it opens');
+        if (refuses) return;
+      }
       if (!note(round, result, `${key} (killed in ${said.kind}${spoiled ? `, end ${spoiled}` : ''}${shot ? ', and while opening' : ''})`)) return;
       if (alone) return;
       appendFileSync(acks, `r ${result.match}\n`);
@@ -198,24 +208,24 @@ async function kills() {
   const byTime = (params, key, rest) => killed('write', params, rand('when', key) * LIFE * Math.max(0.15, rest) * 1.15);
   if (rounds.includes('write')) await crew(Math.round(total * 0.6), 'write', byTime);
   if (rounds.includes('open')) await crew(Math.round(total * 0.1), 'open', byTime);
-  if (rounds.includes('steps')) {
+  if (rounds.includes('steps') || rounds.includes('pieces')) {
     // The process ends exactly as it asks the system for its n-th rename, sync, file or write: between two pieces, between
     // the last piece and the list that names them, between a save and its rename.
     const SETS = [['rename', 'rename,renameat,renameat2'], ['sync', 'fsync,fdatasync'], ['file', 'openat'], ['write', 'write,pwrite64,writev']];
-    const most = {};
+    const most = {}, pieces = rounds.includes('pieces');
     for (const [name, calls] of SETS) {
       const record = join(DIR, `count-${name}`);
       const store = join(DIR, `count-store-${name}`);
-      const one = await killed('write', { ...plain, store, acks: join(DIR, `count-acks-${name}`), config: tiny(2), from: 0 }, null, ['strace', '-f', '-qq', '-o', record, '-e', `trace=${calls}`]);
+      const one = await killed('write', { ...plain, store, acks: join(DIR, `count-acks-${name}`), config: pieces ? piecesLife(2) : tiny(2), from: 0 }, null, ['strace', '-f', '-qq', '-o', record, '-e', `trace=${calls}`]);
       if (one.code !== 0) { say(`steps: strace FAILED: ${one.err.slice(0, 300)}`); process.exitCode = 1; return; }
       const per = {};
       for (const line of readFileSync(record, 'utf8').split('\n')) { const thread = line.split(' ')[0]; if (thread) per[thread] = (per[thread] ?? 0) + 1; }
       most[name] = Object.values(per).sort((a, b) => b - a)[0];
       wipe(store);
     }
-    say(`steps: calls of the busiest thread in one life: ${JSON.stringify(most)}`);
+    say(`${pieces ? 'pieces' : 'steps'}: calls of the busiest thread in one life: ${JSON.stringify(most)}`);
     const weights = ['rename', 'rename', 'sync', 'sync', 'file', 'write'];
-    await crew(Math.round(total * 0.2), 'steps', (params, key) => {
+    await crew(Math.round(total * (pieces ? 1 : 0.2)), pieces ? 'pieces' : 'steps', (params, key) => {
       const [name, calls] = SETS.find(([one]) => one === weights[Math.floor(rand('set', key) * weights.length)]);
       const n = 1 + Math.floor(rand('n', key) * most[name]);
       return killed('write', params, null, ['strace', '-f', '-qq', '-o', '/dev/null', '-e', `trace=${calls}`, '-e', `inject=${calls}:signal=SIGKILL:when=${n}`]);

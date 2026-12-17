@@ -188,7 +188,7 @@ export class Life {
     }
     if (!side && (this.windowBytes ?? 0) > config.bodyBytes) yield* this.fold();
     yield this.table('framework');
-    yield { kind: 'sync', fresh: 0 };
+    if (side || (t + 1) % (config.syncEvery ?? 1) === 0) yield { kind: 'sync', fresh: 0 };
     if (side) { this.on = 'main'; yield { kind: 'switch', name: 'main', fresh: 0 }; }
     this.turnsLived++;
   }

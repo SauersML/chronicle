@@ -30,6 +30,27 @@ const MODES = {
   'large, presented, retractRows': { presented: true, lets: true, count: 900, out: (cm, rows) => cm.retractRows(rows) },
 };
 
+// With --unreadable the stored chunk list begins with a record that has no rows. A load leaves it out, so every place in
+// memory is then one off the place in the store, and an edit by place would land on a neighbour.
+const UNREADABLE = process.argv.includes('--unreadable');
+const readable = records => (UNREADABLE ? records.filter(one => one.sourceIds?.length) : records);
+function addUnreadable(path) {
+  if (!UNREADABLE) return;
+  const store = JsStore.open({ path });
+  try {
+    const records = store.getStateJson('agent/autobio:chunks') ?? [];
+    if (records.length < 2) throw new Error('premise: chunk records are stored');
+    store.setStateJson('agent/autobio:chunks', [{ id: 'c-lost', note: 'no rows', sourceIds: [] }, ...records]);
+  } finally { store.close(); }
+}
+/** Broken on purpose: a load forgets that it left a record out. */
+function forgetLeftOut() {
+  const proto = AutobiographicalStrategy.prototype;
+  const real = proto.asLoaded;
+  if (typeof real !== 'function') throw new Error('premise: the strategy notes what a load leaves out');
+  proto.asLoaded = function (...args) { const records = real.apply(this, args); this.recordsLeftOut = false; return records; };
+}
+
 /** The names of a store's calls that change it. */
 const writesOf = Store => Object.getOwnPropertyNames(Store.prototype).filter(one => /^(set|append|edit|redact|tree(Set|Remove|Batch)|register|updateState|create(Branch|Empty)|switch|delete|compact|storeBlob)/.test(one) && one !== 'setAutoSnapshot');
 
@@ -83,7 +104,8 @@ function holdSummaries() {
 const HOST = process.argv.includes('--host');
 console.error = console.warn = () => {};
 if (process.argv[3] === '--child') {
-  const { path, mode, rows, at, during, count, toTheEnd, early, astray, watch } = JSON.parse(process.argv[4]);
+  const { path, mode, rows, at, during, count, toTheEnd, early, astray, watch, forgets } = JSON.parse(process.argv[4]);
+  if (forgets) forgetLeftOut();
   if (during === 'two writers') await twoWriters(path, rows, at, count);
   let made;
   let release = () => {};
@@ -129,7 +151,7 @@ function child(path, { build = own, ...options }) {
 
 const memories = cm => ({
   summaries: list(cm, 'summaries').map(one => [one.id, one.level, one.sourceIds, one.parentId ?? one.mergedInto ?? null]),
-  chunks: list(cm, 'chunks').map(one => [one.id, one.sourceIds, one.compressed, one.summaryId ?? null]),
+  chunks: readable(list(cm, 'chunks')).map(one => [one.id, one.sourceIds, one.compressed, one.summaryId ?? null]),
 });
 
 /** What is wrong inside one set of memories: a link to nothing, a row covered twice, two lists that disagree. */
@@ -185,7 +207,7 @@ function stored(path) {
 /** Every state of a store, each as a fingerprint of its whole value. */
 function everything(path) {
   const store = JsStore.open({ path });
-  try { return new Map(store.listStates().map(({ id }) => [id, mark(store.getStateJson(id) ?? null)])); } finally { store.close(); }
+  try { return new Map(store.listStates().map(({ id }) => [id, mark((id.endsWith('autobio:chunks') ? readable(store.getStateJson(id) ?? []) : store.getStateJson(id)) ?? null)])); } finally { store.close(); }
 }
 /** The writes in the order they were made, with repeats counted. */
 const inOrder = order => order.reduce((all, one) => { const last = all.at(-1); if (last?.[0] === one) last[1]++; else all.push([one, 1]); return all; }, []).map(([one, n]) => (n > 1 ? `${one} x${n}` : one)).join(', ');
@@ -367,6 +389,7 @@ async function steps() {
   const summaries = list(cm, 'summaries');
   const queued = list(cm, 'mergeQueue')[0].sourceIds;
   cm.close();
+  addUnreadable(folded);
   goesByIndex(folded, 'steps');
   const up = one => one.parentId ?? one.mergedInto;
   const row = id => { const one = summaries.find(({ id: other }) => other === id); return one.level === 1 ? one.sourceIds[0] : row(one.sourceIds[0]); };
@@ -389,14 +412,26 @@ async function steps() {
     note(`${label}: ${made} store writes: ${inOrder(order)}`, '');
     if (!lists.length) throw new Error(`premise: ${label} lets go of summaries`);
     const count = name => lists.filter(one => one === name).length;
-    if (process.argv.includes('--by-entry') && during === 'removal') for (const [name, least] of [['editStateItem autobio:summaries', 2], ['redactStateItems autobio:summaries', 2], ['editStateItem autobio:chunks', 2], ['redactStateItems autobio:chunks', 1], ['setStateJson autobio:mergeQueue', 1]]) {
+    if (process.argv.includes('--by-entry') && during === 'removal') for (const [name, least] of [['editStateItem autobio:summaries', 2], ['redactStateItems autobio:summaries', 2], ...(UNREADABLE ? [['setStateJson autobio:chunks', 1]] : [['editStateItem autobio:chunks', 2], ['redactStateItems autobio:chunks', 1]]), ['setStateJson autobio:mergeQueue', 1]]) {
       if (count(name) < least) throw new Error(`premise: ${label} makes at least ${least} of ${name}, not ${count(name)}`);
+    }
+    if (UNREADABLE) {
+      const byPlace = lists.filter(one => /^(edit|redact)\w* autobio:chunks$/.test(one));
+      note(byPlace.length ? 'BAD a chunk record is written by place although one was left out' : 'ok, no chunk record is written by place', label);
     }
     const before = during === 'removal' ? await look(copyOf(from, 'before'), gone, { host: false }) : null;
     const whole = await look(path, gone, { host: false });
     const wholeStates = everything(path);
     if (whole.removed !== gone.length || (before && same(before.memories, whole.memories))) throw new Error(`premise: ${label} takes its rows out`);
     if (whole.faults.length) note('BAD a let-go that never stopped leaves faults', `${label}: ${whole.faults.slice(0, 3)}`);
+
+    if (UNREADABLE) {
+      const astray = copyOf(from, 'forgets');
+      child(astray, { mode, rows: gone, at: -1, during, forgets: true });
+      const after = await look(astray, gone, { host: false });
+      const seen = after.faults[0] ?? (same(after.memories, whole.memories) ? null : 'other memories');
+      note(`control, a load that forgets what it left out: ${seen ? 'caught' : during === 'removal' ? 'BAD, not caught' : 'no difference here'}`.replace(/^(.*)BAD, /, 'BAD $1'), `${label}: ${seen}`);
+    }
 
     const usual = [];
     for (const [who, build] of builds) { usual.push(await repairsOf(copyOf(path, 'further'), build)); if (usual.at(-1)) note(`${label}: after one that never stopped, a start of ${who} writes ${usual.at(-1)}`, ''); }
@@ -564,6 +599,7 @@ else for (const [mode, { presented, lets = false, single = false, count = 60 }] 
   const under = list(cm, 'summaries').find(one => one.level === 1 && one.sourceIds.includes(ids[4]));
   const deep = under && (under.parentId ?? under.mergedInto);
   cm.close();
+  addUnreadable(folded);
   goesByIndex(folded, mode);
   if (!deep) throw new Error(`premise: row 4 is under a merged summary (${mode})`);
 
