@@ -55,7 +55,7 @@ fn fill(store: &Store) {
         let entry = TreeEntry { blob_hash: format!("{n:064x}"), size: n as u64, mode: 0o644 };
         store.update_state_on(branch, "tree", StateOperation::TreeSet { path: format!("f{}", n % 30), entry }).unwrap();
         let operation = match n % 60 {
-            10 => StateOperation::Append(br#"{"score":1.4000000000000001}"#.to_vec()),
+            10 => StateOperation::Append(br#"{"score": 1.4000000000000001}"#.to_vec()),
             20 => StateOperation::Edit { index: n % 30, new_value: format!(r#"{{"edited":{n}}}"#).into_bytes() },
             // Whole, for one new row.
             30 => StateOperation::Set(json(&rows(45, n / 60))),
@@ -123,6 +123,8 @@ fn a_store_goes_to_patches_and_back_with_every_moment_and_byte() {
     let done = convert(&whole, &patches, PATCHES).unwrap();
     assert!(before == bytes(&whole), "the store is only read");
     assert!(done.changed > 300 && done.log_after * 5 < done.log_before, "{done:?}");
+    // The appends that the list's whole copies spell without the space.
+    assert!(done.respelled >= 2 && done.respelled_bytes >= 2 * 13, "{done:?}");
     assert!(moments == every_moment(&patches));
     assert!(open(&patches).unwrap().recovery().is_none());
 

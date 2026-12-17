@@ -12,8 +12,9 @@ use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
 use crate::store::Store;
-use crate::types::{Patch, PayloadEncoding, Record, StateOperation, StateStrategy, StateUpdateRecord};
+use crate::types::{Copied, Patch, PayloadEncoding, Record, StateOperation, StateStrategy, StateUpdateRecord};
 use fs2::FileExt;
+use serde::de::IgnoredAny;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
@@ -44,6 +45,11 @@ pub struct Converted {
     /// are JSON, and the bytes of those records' payloads.
     pub lists_in_json: u64,
     pub lists_in_json_bytes: u64,
+    /// Items that this run left in a copied list, and their bytes: the store
+    /// had written them in other bytes there than in the record that brought
+    /// them.
+    pub respelled: u64,
+    pub respelled_bytes: u64,
     pub log_before: u64,
     pub log_after: u64,
 }
@@ -160,6 +166,12 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
                                 None
                             }
                         };
+                        if let Some(StateOperation::List(copy)) = &list {
+                            if !matches!(copy.copied, Copied::Set) {
+                                done.respelled += items_in(&copy.new)?;
+                                done.respelled_bytes += copy.new.len() as u64;
+                            }
+                        }
                         let changed = list.is_some();
                         update.operation = list.unwrap_or(update.operation);
                         changed
@@ -316,6 +328,14 @@ fn encoded(update: &StateUpdateRecord, encoding: PayloadEncoding) -> Result<Vec<
             serde_json::to_vec(update).map_err(|e| StoreError::Serialization(e.to_string()))
         }
     }
+}
+
+/// How many items `items` holds, with commas between them.
+fn items_in(items: &[u8]) -> Result<u64> {
+    let list = [b"[", items, b"]"].concat();
+    let items: Vec<IgnoredAny> =
+        serde_json::from_slice(&list).map_err(|e| StoreError::Deserialization(e.to_string()))?;
+    Ok(items.len() as u64)
 }
 
 fn differs(offset: u64) -> StoreError {
