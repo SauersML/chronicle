@@ -78,6 +78,11 @@ pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
 pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     let _from = lock(from)?;
     let features = known_features(from)?;
+    // Loading takes a missing one for that of a new store.
+    for file in ["records.log", "state.bin", "branches.bin"].map(|name| from.join(name)) {
+        fs::metadata(&file)
+            .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", file.display())))?;
+    }
     let _to = claim(to)?;
     let (done, moved) = copy_log(from, to, form)?;
     compare(from, to)?;

@@ -151,6 +151,22 @@ fn a_store_goes_to_patches_and_back_with_every_moment_and_byte() {
 }
 
 #[test]
+fn a_store_that_lacks_a_file_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let [from, copy, aside] = ["from", "copy", "aside"].map(|name| dir.path().join(name));
+    fill(&open(&from).unwrap());
+    for file in ["MANIFEST", "records.log", "state.bin", "branches.bin"] {
+        fs::rename(from.join(file), &aside).unwrap();
+        let error = convert(&from, &copy, PATCHES).unwrap_err().to_string();
+        assert!(error.contains(file), "{error}");
+        assert!(!copy.exists());
+        fs::rename(&aside, from.join(file)).unwrap();
+    }
+    convert(&from, &copy, PATCHES).unwrap();
+    assert!(every_moment(&from) == every_moment(&copy));
+}
+
+#[test]
 fn a_copy_that_differs_never_becomes_a_store() {
     let dir = TempDir::new().unwrap();
     let [first, whole, patches] = ["first", "whole", "patches"].map(|name| dir.path().join(name));
