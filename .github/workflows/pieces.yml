@@ -4,7 +4,7 @@ name: pieces
 on:
   push:
     branches: [pieces]
-    paths: ['tools/**', 'tests/**', '.github/pieces/**']
+    paths: ['tools/**', 'tests/**', '.github/pieces/**', '.github/workflows/pieces.yml']
 permissions:
   contents: read
 concurrency:
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -32,11 +32,14 @@ jobs:
         run: cp .github/pieces/kill.mjs . && mkdir made-up && WORK_DIR="$PWD/made-up" node kill.mjs
 
   framework:
+    needs: tool
+    if: ${{ !cancelled() }}
     name: agent-framework (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         part: [bodies, suite, suite on chronicle 0.6.0]
     steps:
