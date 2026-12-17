@@ -21,6 +21,12 @@ function unpack(data, spot = { at: 0 }) {
   if (pairs !== null) return Array.from({ length: pairs }, () => [unpack(data, spot), unpack(data, spot)]);
   throw new Error(`branches.bin holds the kind ${kind.toString(16)}`);
 }
+/** branches.bin in one fixed order: a store writes its branches in whatever order its memory holds them, so equal ones differ in bytes. */
+export function inOrder(data) {
+  const long = Number(data.readBigUInt64LE(13)), sorted = value => Array.isArray(value) ? JSON.stringify(value.map(sorted).sort()) : JSON.stringify(value);
+  const [branches, names, next] = unpack(data.subarray(21, 21 + long));
+  return Buffer.from([data.toString('hex', 0, 13), sorted(branches.map(([id, one]) => [id, JSON.stringify(one)])), sorted(names.map(one => JSON.stringify(one))), next, data.toString('hex', 21 + long)].join('\n'));
+}
 /** What branches.bin counts: each branch's newest number, and where it left its parent. Null without the file. */
 export function counted(store) {
   const path = join(store, 'branches.bin');
