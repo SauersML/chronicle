@@ -69,7 +69,9 @@ export function change(path) {
  * of the newest state change. The log was synced first, so a power cut may leave these bytes old, torn or not at all, but never ahead of it (`more`).
  */
 export function held(path) {
-  const data = bytes(path, 'branches.bin'), at = data.length >= 21 ? 21 + Number(data.readBigUInt64LE(13)) : 0, rest = data.subarray(at);
+  const data = bytes(path, 'branches.bin'), at = data.length >= 21 ? 21 + Number(data.readBigUInt64LE(13)) : 0, after = data.subarray(at);
+  // With a state.journal, a mark of 32 bytes comes first: how far the state files have to go.
+  const rest = after.toString('latin1', 0, 4) === 'SJB\0' ? after.subarray(32) : after;
   if (!at || !rest.length || rest.length === 16) return null;
   if (rest.length !== 32 || rest.toString('latin1', 0, 4) !== 'HLD\0' || crc32(rest.subarray(0, 28)) !== rest.readUInt32LE(28)) return { whole: false };
   const [records, newest, change] = [4, 12, 20].map(spot => Number(rest.readBigUInt64LE(spot))), all = walk(bytes(path, 'records.log')), last = all.reduce((most, one) => Math.max(most, one.id), 0);

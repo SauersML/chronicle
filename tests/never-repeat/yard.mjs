@@ -583,6 +583,8 @@ async function power(images, plain) {
     }));
     wipe(record);
   }
+  // A build that writes this note has to have been seen with one, or the check above looked at nothing.
+  if (tally.power?.['what branches.bin says of the log is torn'] && !tally.power['branches.bin says what the log holds']) tooFew.push('power: what branches.bin says of the log was never readable');
   if (o.look) { say(looks < tally.power.images || !looks ? `THE LOOK HAS NO RESULT: asked for ${looks} of ${tally.power.images} images` : `THE LOOK: ${looks} images, ${lookWrong ? `WRONG ${lookWrong} times` : 'right every time'}`); if (lookWrong || looks < tally.power.images || !looks) lookWrong ||= 1; }
   // Two cuts may fall on the same call and count once.
   if (!((tally.power?.images ?? 0) >= images * 0.9)) { tooFew.push(`power: ${tally.power?.images ?? 0} images instead of at least ${images}`); }

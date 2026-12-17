@@ -9,12 +9,12 @@ jobs:
   yard:
     name: ${{ matrix.target.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        target: [{"name": "the converter, a first small round: killed at every step, and a power cut", "tests": "limit=20m step stop --turns 20 --only left\nlimit=20m step stop --turns 20 --only half\nlimit=20m step stop --turns 20 --only first\nlimit=20m step stop --turns 20 --only power\nlimit=20m step stop --turns 20 --only kills --far /mnt/far\nlimit=5m which=before stop --turns 40 --only power > \"$RUNNER_TEMP/before.txt\" 2>&1 || true; grep -m3 -E \"BAD.*(it isn't there|doesn't open)\" \"$RUNNER_TEMP/before.txt\" && echo \"=== CONTROL as it should be: before the repair, power is caught\" || { echo \"=== CONTROL FAILED: power\"; tail -20 \"$RUNNER_TEMP/before.txt\"; red=1; }", "builds": ""}]
+        target: [{"name": "the converter, killed at every step", "tests": "step stop --turns 40 --only kills --far /mnt/far", "builds": ""}, {"name": "the converter, a late one, a lost end, a writer, a full disk, a power cut", "tests": "limit=40m step stop --turns 40 --only half\nlimit=40m step stop --turns 40 --only first\nlimit=40m step stop --turns 40 --only short\nlimit=40m step stop --turns 40 --only left\nlimit=40m step stop --turns 40 --only late\nlimit=40m step stop --turns 40 --only lost\nlimit=${climit:-20m} which=before stop --turns 40 --only late > \"$RUNNER_TEMP/before.txt\" 2>&1 || true; grep -m3 -E \"BAD.*(changed a store that is in use|says done over)\" \"$RUNNER_TEMP/before.txt\" && echo \"=== CONTROL as it should be: before the repair, late is caught\" || { echo \"=== CONTROL FAILED: late\"; tail -20 \"$RUNNER_TEMP/before.txt\"; red=1; }\nlimit=${climit:-20m} which=before stop --turns 40 --only power > \"$RUNNER_TEMP/before.txt\" 2>&1 || true; grep -m3 -E \"BAD.*(it isn't there|doesn't open)\" \"$RUNNER_TEMP/before.txt\" && echo \"=== CONTROL as it should be: before the repair, power is caught\" || { echo \"=== CONTROL FAILED: power\"; tail -20 \"$RUNNER_TEMP/before.txt\"; red=1; }\nlimit=${climit:-20m} which=torn stop --turns 40 --only first > \"$RUNNER_TEMP/before.txt\" 2>&1 || true; grep -m3 -E \"BAD.*first new record.*the converter says done\" \"$RUNNER_TEMP/before.txt\" && echo \"=== CONTROL as it should be: before the repair, first is caught\" || { echo \"=== CONTROL FAILED: first\"; tail -20 \"$RUNNER_TEMP/before.txt\"; red=1; }\nlimit=40m step stop --turns 40 --only beside --full /mnt/small\nlimit=40m step stop --turns 40 --only full --full /mnt/small\nlimit=40m step stop --turns 40 --only power --full /mnt/small", "builds": ""}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { persist-credentials: false }
@@ -25,7 +25,7 @@ jobs:
       - name: Build the converter and the helpers
         run: |
           git init -q "$RUNNER_TEMP/converter" && cd "$RUNNER_TEMP/converter"
-          git fetch -q --depth 1 https://github.com/SauersML/chronicle af194a9c7e2b7afe50c8ecebf187fb2d73daabcc && git checkout -q FETCH_HEAD && git log -1 --format='%H %s'
+          git fetch -q --depth 1 https://github.com/SauersML/chronicle 7f0b99f9649fc383be4b560d82213202b668afb6 && git checkout -q FETCH_HEAD && git log -1 --format='%H %s'
           cp "$GITHUB_WORKSPACE"/tests/never-repeat/{stopped,ending}.rs examples/
           cargo build --release --example convert --example aged --example stopped --example ending 2>&1 | tail -15
           mv target/release/examples "$RUNNER_TEMP/this" && git fetch -q --depth 1 https://github.com/SauersML/chronicle 0c5ff1de39aae344beb644230493518b518915e2 && git checkout -qf FETCH_HEAD

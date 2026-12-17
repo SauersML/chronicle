@@ -368,7 +368,7 @@ async function first() {
  */
 async function short(form, store) {
   let named = 0;
-  await each([1, 2, 3, 4, 5].flatMap(many => [false, true].map(front => [many, front])), async ([many, front], n, room) => {
+  await each([[0, false], ...[1, 2, 3, 4, 5].flatMap(many => [false, true].map(front => [many, front]))], async ([many, front], n, room) => {
     const from = join(room, 'from'), to = join(room, 'to'), seen = join(room, 'seen'), log = join(from, 'records.log'), where = `${form}, the log lost its last ${many} records${front ? ' but for the front of one' : ''}`;
     cpSync(store, from, { recursive: true });
     const wrote = await run(bin('stopped'), ['noted', from]), says = held(from), all = walk(readFileSync(log));
@@ -376,10 +376,19 @@ async function short(form, store) {
     if (!says?.whole) { count('branches.bin says nothing of the log'); return; }
     if (says.more || says.records !== all.length) { wrong(`${where}: before the loss branches.bin says ${says.records} records up to number ${says.newest}, and the log has ${all.length}`); return; }
     named++;
+    if (!many) { // Only the process is gone, and nothing is lost.
+      const got = await run(bin('convert'), [...convert(form), from, to]);
+      cpSync(from, seen, { recursive: true });
+      if (got.code !== 0) wrong(`${form}, a process ended without closing, and nothing is lost: the converter stops: ${got.out.slice(-300)}`);
+      else if (await reads(to) !== await reads(seen)) wrong(`${form}, a process ended without closing: converted, and it reads otherwise`);
+      else count('nothing is lost, and the converter goes through');
+      return;
+    }
     truncateSync(log, all.at(-many).at + (front ? 30 : 0));
     const source = files(from), got = await run(bin('convert'), [...convert(form), from, to]), moved = differs(files(from), source);
     if (moved.length) wrong(`${where}: the source changed: ${moved.join(', ')}`);
     if (got.code === 0) { wrong(`${where}: the converter says done`); return; }
+    if (!/open the store, which (says what is missing|cuts it off)/.test(got.out)) wrong(`${where}: the converter stops and doesn't say what to do: ${got.out.slice(-300)}`);
     count(`the converter says: ${got.out.split('\n').at(-1).replace(/\/\S+/g, 'PATH').replace(/\d+/g, 'N').slice(0, 190)}`);
     if (existsSync(to)) { const copy = `${to}-seen`; cpSync(to, copy, { recursive: true }); if ((await run(bin('stopped'), ['open', copy])).code === 0) wrong(`${where}: the converter stops, and the folder opens`); }
     const opened = await run(bin('stopped'), ['open', from]);
