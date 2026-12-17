@@ -327,7 +327,8 @@ pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until
             tally.refused, tally.right, tally.says_so, tally.silent, tally.silent_with_errors, tally.panics, tally.how
         );
         // For a format whose checksum covers the whole record. An open with a saved index doesn't read every record, so there an error will do.
-        if std::env::var("CHECKSUM_COVERS_ALL").is_ok_and(|on| on == "1") && tally.refused + if until == usize::MAX { 0 } else { tally.says_so } < each {
+        let noticed = if until == usize::MAX { tally.refused } else { tally.refused + tally.says_so };
+        if std::env::var("CHECKSUM_COVERS_ALL").is_ok_and(|on| on == "1") && noticed < each {
             missed.push(name);
         }
     }
