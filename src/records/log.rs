@@ -5,7 +5,7 @@ use crate::types::{BranchId, PayloadEncoding, Record, RecordId, RecordInput, Seq
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Magic bytes for record log.
@@ -590,6 +590,36 @@ impl RecordLog {
         Ok((record, file.stream_position()?))
     }
 
+    /// `iter` for whole-log passes: one buffered read of the synced file,
+    /// holding its lock, then the unsynced records as `iter` reads them.
+    pub(crate) fn for_each_buffered(&self, mut visit: impl FnMut(u64, Record) -> Result<()>) -> Result<()> {
+        let end = *self.file_size.read();
+        let synced = self.unsynced.lock().synced_len.min(end);
+        {
+            let mut file = self.file.write();
+            file.seek(SeekFrom::Start(0))?;
+            let mut reader = Counted {
+                inner: BufReader::with_capacity(SCAN_BUFFER_BYTES, &mut *file),
+                read: 0,
+            };
+            while reader.read < synced {
+                let offset = reader.read;
+                let record = Self::read_record_inner(&mut reader, Some(synced - offset))?;
+                visit(offset, record)?;
+            }
+            if reader.read != synced {
+                return Err(StoreError::InvalidFormat(format!(
+                    "a record crosses the synced end of the log at {synced}"
+                )));
+            }
+        }
+        for result in self.iter_from(synced) {
+            let (offset, record) = result?;
+            visit(offset, record)?;
+        }
+        Ok(())
+    }
+
     /// Iterate all records from the beginning.
     pub fn iter(&self) -> RecordIterator<'_> {
         self.iter_from(0)
@@ -695,35 +725,28 @@ impl RecordLog {
         Self::read_record_inner(file, None)
     }
 
-    /// Like [`Self::read_record`] but rejects any framed length field that
-    /// exceeds `remaining` (bytes from the record start to EOF) *before*
-    /// allocating. Used on the recovery paths ([`Self::scan_log`],
-    /// [`Self::has_valid_record_after`]) where the length fields come from
-    /// possibly-torn or garbage bytes: a corrupt `payload_len` of `0xFFFFFFFF`
-    /// would otherwise request a 4 GiB allocation and OOM-kill the process
-    /// mid-recovery (fatal inside a memory-cgroup'd container).
+    /// Read the next record of a log that is `file_size` long. Used on the
+    /// recovery paths ([`Self::scan_log`], [`Self::has_valid_record_after`]),
+    /// where the length fields come from possibly-torn or garbage bytes: a
+    /// corrupt `payload_len` of `0xFFFFFFFF` would otherwise request a 4 GiB
+    /// allocation and OOM-kill the process mid-recovery (fatal inside a
+    /// memory-cgroup'd container).
     ///
-    /// Reads the record at `start` of a log that is `file_size` long, and
-    /// rejects the front of one that zeros follow. A power cut can bring back
-    /// what wasn't synced as zeros. Such a front reads as whole: its payload's
-    /// length is 0 then, and its checksum, which covers the payload alone,
-    /// fits. An empty raw record stays, since it can have been synced, while an
-    /// empty payload in JSON or MessagePack couldn't be read anyway. A front
-    /// stays where another record follows, as in a log an earlier release has
-    /// written on.
-    fn read_record_bounded(file: &mut File, start: u64, file_size: u64) -> Result<Record> {
-        file.seek(SeekFrom::Start(start))?;
-        let record = Self::read_record_inner(file, Some(file_size - start))?;
-        if record.encoding != PayloadEncoding::Raw && record.payload.is_empty() {
-            let end = file.stream_position()?;
-            let mut next = [0u8; 1];
-            if end < file_size {
-                file.read_exact(&mut next)?;
-                file.seek(SeekFrom::Start(end))?;
-            }
-            if next == [0] {
-                return Err(StoreError::InvalidFormat("the front of a record that ends in zeros".into()));
-            }
+    /// Rejects the front of a record that zeros follow. A power cut can
+    /// bring back what wasn't synced as zeros. Such a front reads as whole: its
+    /// payload's length is 0 then, and its checksum, which covers the payload
+    /// alone, fits. An empty raw record stays, since it can have been synced,
+    /// while an empty payload in JSON or MessagePack couldn't be read anyway. A
+    /// front stays where another record follows, as in a log an earlier release
+    /// has written on.
+    fn check_record<R: BufRead>(log: &mut Counted<R>, file_size: u64) -> Result<Record> {
+        let remaining = file_size - log.read;
+        let record = Self::read_record_inner(log, Some(remaining))?;
+        if record.encoding != PayloadEncoding::Raw
+            && record.payload.is_empty()
+            && matches!(log.inner.fill_buf()?.first(), None | Some(0))
+        {
+            return Err(StoreError::InvalidFormat("the front of a record that ends in zeros".into()));
         }
         Ok(record)
     }
@@ -885,8 +908,13 @@ impl RecordLog {
         let mut valid_records = 0u64;
         let mut branch_max_seq: HashMap<BranchId, Sequence> = HashMap::new();
 
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = Counted {
+            inner: BufReader::with_capacity(SCAN_BUFFER_BYTES, &mut *file),
+            read: 0,
+        };
         while valid_len < file_size {
-            match Self::read_record_bounded(file, valid_len, file_size) {
+            match Self::check_record(&mut reader, file_size) {
                 Ok(record) => {
                     max_id = max_id.max(record.id.0);
                     let entry = branch_max_seq
@@ -896,9 +924,10 @@ impl RecordLog {
                         *entry = record.sequence;
                     }
                     valid_records += 1;
-                    valid_len = file.stream_position()?;
+                    valid_len = reader.read;
                 }
                 Err(e) => {
+                    drop(reader);
                     // Only framing/checksum/EOF failures are torn-tail
                     // candidates. A genuine I/O error (EIO, network-FS hiccup)
                     // must NOT be absolved into a truncation of valid data.
@@ -975,7 +1004,9 @@ impl RecordLog {
                 for i in 0..=buf.len() - magic_len {
                     if &buf[i..i + magic_len] == LOG_MAGIC {
                         let candidate = pos + i as u64;
-                        match Self::read_record_bounded(file, candidate, file_size) {
+                        file.seek(SeekFrom::Start(candidate))?;
+                        let mut reader = Counted { inner: BufReader::new(&mut *file), read: candidate };
+                        match Self::check_record(&mut reader, file_size) {
                             Ok(rec) => {
                                 if rec.id.0 > max_id {
                                     return Ok(true);
@@ -1014,6 +1045,25 @@ impl RecordLog {
         }
 
         Ok(false)
+    }
+}
+
+/// Buffer size for whole-log passes; unbuffered, each of a record's dozen
+/// small reads was a syscall. Tiny in unit tests, so that refills fall
+/// inside records and their fields.
+const SCAN_BUFFER_BYTES: usize = if cfg!(test) { 61 } else { 4 << 20 };
+
+/// Counts bytes read, so a buffered pass knows each record's end offset.
+struct Counted<R> {
+    inner: R,
+    read: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
     }
 }
 
@@ -1058,6 +1108,55 @@ impl<'a> Iterator for RecordIterator<'a> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn the_buffered_pass_visits_what_iter_visits_synced_or_not() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log.bin");
+        {
+            let log = RecordLog::open_with_sync_interval(&path, 1).unwrap();
+            for i in 0..3000u64 {
+                let payload = vec![(i % 251) as u8; (i % 700) as usize];
+                log.append(RecordInput::raw(format!("t{}", i % 5), payload), BranchId(1), Sequence(i + 1))
+                    .unwrap();
+            }
+        }
+        // Unsynced records, so the pass reads the file and then memory.
+        let log = RecordLog::open_with_sync_interval(&path, 1_000_000).unwrap();
+        for i in 3000..3050u64 {
+            log.append(RecordInput::raw("late", vec![7u8; 33]), BranchId(1), Sequence(i + 1)).unwrap();
+        }
+        let expected: Vec<(u64, u64, Vec<u8>, String)> = log
+            .iter()
+            .map(|r| r.unwrap())
+            .map(|(o, r)| (o, r.id.0, r.payload, r.record_type))
+            .collect();
+        let mut seen = Vec::new();
+        log.for_each_buffered(|o, r| {
+            seen.push((o, r.id.0, r.payload, r.record_type));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 3050);
+        assert_eq!(seen, expected);
+
+        // An error from the visitor ends the pass and comes back.
+        let mut visits = 0;
+        let stopped = log.for_each_buffered(|_, _| {
+            visits += 1;
+            if visits == 10 {
+                Err(StoreError::InvalidFormat("stop".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(stopped.is_err());
+        assert_eq!(visits, 10);
+
+        // The pass moved the file offset; an append still lands at the end.
+        log.append(RecordInput::raw("after", b"x".to_vec()), BranchId(1), Sequence(5000)).unwrap();
+        assert_eq!(log.iter().last().unwrap().unwrap().1.record_type, "after");
+    }
 
     #[test]
     fn test_append_and_read() {
