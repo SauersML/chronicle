@@ -278,12 +278,20 @@ pub enum StateStrategy {
     /// already holds instead of repeating them (`StateOperation::List`). It
     /// has no delta snapshots.
     List,
+
+    /// `Patch`, whose steps may also name bytes that earlier records brought
+    /// to the log (`PatchStep::From`).
+    PatchFromLog,
 }
 
 impl StateStrategy {
     /// Whether the state is a list kept with `Append`, `Edit` and `Redact`.
     pub(crate) fn is_list(&self) -> bool {
         matches!(self, StateStrategy::AppendLog { .. } | StateStrategy::List)
+    }
+
+    pub(crate) fn is_patched(&self) -> bool {
+        matches!(self, StateStrategy::Patch | StateStrategy::PatchFromLog)
     }
 }
 
@@ -428,6 +436,11 @@ pub enum PatchStep {
     /// So many bytes from this one on of the value before.
     Copy(u64, u64),
     Insert(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// `len` bytes from `at` on of what an earlier record brought to the log:
+    /// the item of an `Append`, the one numbered `item` of an `AppendMany`, the
+    /// new item of an `Edit`, or the payload of a record that is no state
+    /// update.
+    From { record: RecordId, item: u32, at: u64, len: u64 },
 }
 
 impl StateOperation {

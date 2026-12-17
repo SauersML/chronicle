@@ -12,8 +12,11 @@ use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
 use crate::store::Store;
-use crate::types::{Copied, Patch, PayloadEncoding, Record, StateOperation, StateStrategy, StateUpdateRecord};
+use crate::types::{
+    Copied, Patch, PayloadEncoding, Record, RecordId, StateOperation, StateStrategy, StateUpdateRecord,
+};
 use fs2::FileExt;
+use parking_lot::Mutex;
 use serde::de::IgnoredAny;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -115,6 +118,8 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
     let copy = Arc::new(RecordLog::open_with_sync_interval(to.join("records.log"), u64::MAX)?);
     let mut done = Converted { log_before: source.size(), ..Converted::default() };
     let mut moved = Moved::new();
+    let mut old = Values::new(&source);
+    let mut new = Values::new(&copy);
     let (mut next, mut at) = (0, 0);
     while at < copy.size() {
         let (head, end) = source.head_at(next)?;
@@ -123,13 +128,16 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
             return Err(differs(next));
         }
         moved.insert(next, at);
+        let id = RecordId(u64::from_le_bytes(head[6..14].try_into().expect("eight bytes")));
+        old.places.lock().insert(id, next);
+        new.places.lock().insert(id, at);
         done.found += 1;
         (next, at) = (end, copy_end);
     }
     // Lists and trees have snapshots of their own.
     let states = StateManager::load(from.join("state.bin"))?;
     let is_table = |id: &str| {
-        matches!(states.get_strategy(id), Some(StateStrategy::Snapshot | StateStrategy::Patch))
+        states.get_strategy(id).is_some_and(|strategy| strategy.is_patched() || matches!(strategy, StateStrategy::Snapshot))
     };
     let is_list_copy = |update: &StateUpdateRecord| {
         states.get_strategy(&update.state_id).is_some_and(|strategy| strategy.is_list())
@@ -138,8 +146,6 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
                 StateOperation::Set(_) | StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_)
             )
     };
-    let mut old = Values::new(&source);
-    let mut new = Values::new(&copy);
     for read in source.iter_from(next) {
         let (offset, mut record) = read?;
         done.records += 1;
@@ -149,7 +155,11 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
             let prev = update.prev_update_offset;
             if prev.is_none_or(|prev| moved.contains_key(&prev)) {
                 let was_list = matches!(update.operation, StateOperation::List(_));
-                update.operation = with_text(&source, &record, offset, update.operation)?;
+                // A patch names what other records brought by their IDs, which
+                // the copy keeps.
+                if was_list || matches!(form, Form::Whole) {
+                    update.operation = with_text(&source, &record, offset, update.operation)?;
+                }
                 let changed = match form {
                     // A list of places is read from MessagePack alone, and a
                     // record keeps its encoding.
@@ -186,7 +196,10 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
                 done.changed += u64::from(changed || was_list);
             }
         }
-        moved.insert(offset, copy.append_record(&record)?);
+        let at = copy.append_record(&record)?;
+        moved.insert(offset, at);
+        old.places.lock().insert(record.id, offset);
+        new.places.lock().insert(record.id, at);
     }
     copy.sync()?;
     done.log_after = copy.size();
@@ -220,6 +233,8 @@ fn compare(from: &Path, to: &Path) -> Result<()> {
             return Err(differs(offset));
         }
         back.insert(at, offset);
+        old.places.lock().insert(record.id, offset);
+        new.places.lock().insert(record.id, at);
     }
     match copies.next() {
         None => Ok(()),
@@ -232,6 +247,9 @@ fn compare(from: &Path, to: &Path) -> Result<()> {
 struct Values<'a> {
     log: &'a Arc<RecordLog>,
     newest: HashMap<String, Value>,
+    /// Where `log` holds each record so far. One whose ID an earlier record
+    /// had too takes its place, as in a store's index.
+    places: Arc<Mutex<HashMap<RecordId, u64>>>,
 }
 
 struct Value {
@@ -242,7 +260,10 @@ struct Value {
 
 impl<'a> Values<'a> {
     fn new(log: &'a Arc<RecordLog>) -> Self {
-        Values { log, newest: HashMap::new() }
+        let places = Arc::<Mutex<HashMap<RecordId, u64>>>::default();
+        let found = Arc::clone(&places);
+        log.find_with(move |id| Ok(found.lock().get(&id).copied()));
+        Values { log, newest: HashMap::new(), places }
     }
 
     /// Make a `Set` a patch from the value of the update at `prev`, where that
@@ -370,49 +391,187 @@ fn link_all(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::StateRegistration;
-    use crate::StoreConfig;
+    use crate::types::{PatchStep, RecordInput, StateRegistration};
+    use crate::{Sequence, StoreConfig};
+
+    const LIST: StateStrategy = StateStrategy::AppendLog { delta_snapshot_every: 5, full_snapshot_every: 4 };
+
+    fn open(path: &Path) -> Store {
+        Store::open_or_create(StoreConfig { path: path.into(), blob_cache_size: 10, create_if_missing: true }).unwrap()
+    }
+
+    fn new_store(path: &Path, states: &[(&str, StateStrategy)]) -> Store {
+        let store = open(path);
+        for (id, strategy) in states {
+            let registration = StateRegistration { id: (*id).into(), strategy: strategy.clone(), initial_value: None };
+            store.register_state(registration).unwrap();
+        }
+        store
+    }
+
+    /// The store at `from` with each record as `change` leaves it.
+    fn rewrite(from: &Path, to: &Path, whole: bool, mut change: impl FnMut(&mut Record, Option<&mut StateUpdateRecord>)) {
+        fs::create_dir_all(to.join("blobs")).unwrap();
+        let mut moved = Moved::new();
+        let source = RecordLog::open_to_read(&from.join("records.log")).unwrap();
+        let log = RecordLog::open(to.join("records.log")).unwrap();
+        for read in source.iter() {
+            let (offset, mut record) = read.unwrap();
+            let mut update = update_of(&record);
+            change(&mut record, update.as_mut());
+            if let Some(mut update) = update {
+                update.prev_update_offset = update.prev_update_offset.map(|prev| moved[&prev]);
+                record.payload = encoded(&update, record.encoding).unwrap();
+            }
+            moved.insert(offset, log.append_record(&record).unwrap());
+        }
+        StateManager::save_moved(&from.join("state.bin"), &to.join("state.bin"), &moved, whole).unwrap();
+        for name in ["branches.bin", "MANIFEST", "LOCK"] {
+            fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+    }
+
+    /// Each state at every sequence.
+    fn every_moment(path: &Path, states: &[(&str, StateStrategy)]) -> Vec<Option<Vec<u8>>> {
+        let store = open(path);
+        let read = |id| (0..=store.current_branch().head.0).map(move |at| (id, Sequence(at)));
+        states.iter().flat_map(|(id, _)| read(*id)).map(|(id, at)| store.get_state_at(id, at).unwrap()).collect()
+    }
+
+    fn updates(path: &Path) -> Vec<StateUpdateRecord> {
+        let log = RecordLog::open_to_read(&path.join("records.log")).unwrap();
+        log.iter().filter_map(|read| update_of(&read.unwrap().1)).collect()
+    }
+
+    fn named(path: &Path) -> Vec<PatchStep> {
+        let steps = updates(path).into_iter().flat_map(|update| match update.operation {
+            StateOperation::Patch(patch) => patch.steps,
+            _ => Vec::new(),
+        });
+        steps.filter(|step| matches!(step, PatchStep::From { .. })).collect()
+    }
+
+    /// `text` as steps that name what `entries` holds of it.
+    fn naming(text: &[u8], entries: &[(RecordId, usize, Vec<u8>)]) -> Vec<PatchStep> {
+        for (record, item, entry) in entries {
+            let part = &entry[2..entry.len() - 2];
+            if let Some(i) = text.windows(part.len()).position(|window| window == part) {
+                let step = PatchStep::From { record: *record, item: *item as u32, at: 2, len: part.len() as u64 };
+                let after = naming(&text[i + part.len()..], entries);
+                return naming(&text[..i], entries).into_iter().chain([step]).chain(after).collect();
+            }
+        }
+        if text.is_empty() { Vec::new() } else { vec![PatchStep::Insert(text.to_vec())] }
+    }
+
+    #[test]
+    fn a_body_that_names_what_earlier_records_brought_goes_there_and_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [plain, names, patches, back, straight] =
+            ["plain", "names", "patches", "back", "straight"].map(|name| dir.path().join(name));
+        let states = [("body", StateStrategy::PatchFromLog), ("list", LIST), ("table", StateStrategy::Snapshot)];
+        let text = |n: u64| {
+            let words = (1..=12).map(|k| format!("{:016x}", (n * 64 + k).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            format!(r#"{{"n":{n},"text":"{}"}}"#, words.collect::<String>())
+        };
+        let json = |rows: &[String]| StateOperation::Set(format!("[{}]", rows.join(",")).into_bytes());
+        let [first, second] = [text(100), text(200)];
+        {
+            let store = new_store(&plain, &states);
+            let mut table: Vec<String> = (0..300).map(|i| format!(r#"{{"row":{i},"seen":{}}}"#, i * 7919)).collect();
+            let mut recent = Vec::new();
+            for n in 0..100 {
+                store.append(RecordInput::raw("message", text(10 * n).into_bytes())).unwrap();
+                let [one, two] = [text(10 * n + 1), text(10 * n + 2)];
+                recent.extend([text(10 * n), one.clone()]);
+                let list = match n % 5 {
+                    3 => {
+                        recent.push(two.clone());
+                        StateOperation::AppendMany(vec![one.into_bytes(), two.into_bytes()])
+                    }
+                    4 => StateOperation::Edit { index: n as usize % 4, new_value: one.into_bytes() },
+                    _ => StateOperation::Append(one.into_bytes()),
+                };
+                store.update_state("list", list).unwrap();
+                recent.drain(..recent.len().saturating_sub(12));
+                if n == 60 {
+                    recent.extend([first.clone(), second.clone()]);
+                }
+                store.update_state("body", json(&recent)).unwrap();
+                table[n as usize * 7919 % 300] = format!(r#"{{"changed":{n}}}"#);
+                store.update_state("table", json(&table)).unwrap();
+            }
+        }
+        // As a release that writes such steps goes on after one that lost its
+        // place in a crash and gave an ID twice.
+        let mut entries: Vec<(RecordId, usize, Vec<u8>)> = Vec::new();
+        let mut twice = None;
+        rewrite(&plain, &names, false, |record, update| {
+            if record.payload == first.as_bytes() {
+                twice = Some(record.id);
+            }
+            if record.payload == second.as_bytes() {
+                record.id = twice.unwrap();
+                entries.retain(|(id, ..)| *id != record.id);
+            }
+            if let Some(StateUpdateRecord { operation: StateOperation::Patch(patch), .. }) = update {
+                if record.id.0 > 150 {
+                    let steps = std::mem::take(&mut patch.steps).into_iter().flat_map(|step| match step {
+                        PatchStep::Insert(text) => naming(&text, &entries),
+                        step => vec![step],
+                    });
+                    patch.steps = steps.collect();
+                }
+            }
+            let brought = patch::brought(record).unwrap_or_default();
+            entries.extend(brought.into_iter().enumerate().map(|(item, entry)| (record.id, item, entry)));
+        });
+        let steps = named(&names);
+        let is = |id: Option<RecordId>| steps.iter().any(|step| matches!(step, PatchStep::From { record, .. } if Some(*record) == id));
+        assert!(steps.len() > 80 && is(twice), "{}", steps.len());
+        assert!(steps.iter().any(|step| matches!(step, PatchStep::From { item: 1, .. })));
+        let moments = every_moment(&plain, &states);
+        assert!(moments == every_moment(&names, &states));
+
+        convert(&names, &patches, Form::Patches(Limits::default())).unwrap();
+        assert!(moments == every_moment(&patches, &states));
+        assert_eq!(named(&patches), steps);
+        let links = [&names, &patches].map(|path| updates(path).into_iter().filter_map(|update| update.prev_update_offset));
+        let [long, short] = links;
+        assert!(long.zip(short).any(|(long, short)| long > 65_535 && short <= 65_535), "no link got shorter");
+
+        convert(&patches, &back, Form::Whole).unwrap();
+        convert(&names, &straight, Form::Whole).unwrap();
+        assert!(fs::read(back.join("records.log")).unwrap() == fs::read(straight.join("records.log")).unwrap());
+        assert!(updates(&back).iter().all(|update| !matches!(update.operation, StateOperation::Patch(_))));
+        assert_eq!(Store::verify_manifest(&back).unwrap() & Store::CONVERTED, 0);
+        assert!(moments == every_moment(&back, &states));
+
+        // The copy goes on.
+        let next = json(&[text(1), text(991)]);
+        let StateOperation::Set(value) = &next else { unreachable!() };
+        open(&patches).update_state("body", next.clone()).unwrap();
+        assert!(open(&patches).get_state("body").unwrap().as_ref() == Some(value));
+    }
 
     #[test]
     fn records_in_json_go_there_and_back() {
         let dir = tempfile::TempDir::new().unwrap();
         let [new, old, patches, back] = ["new", "old", "patches", "back"].map(|name| dir.path().join(name));
-        let open = |path: &Path| {
-            Store::open_or_create(StoreConfig { path: path.into(), blob_cache_size: 10, create_if_missing: true }).unwrap()
-        };
-        let list = StateStrategy::AppendLog { delta_snapshot_every: 5, full_snapshot_every: 4 };
         let value = |n: usize| serde_json::to_vec(&(n..n + 300).collect::<Vec<_>>()).unwrap();
         {
-            let store = open(&new);
-            for (id, strategy) in [("table", StateStrategy::Snapshot), ("list", list)] {
-                store.register_state(StateRegistration { id: id.into(), strategy, initial_value: None }).unwrap();
-            }
+            let store = new_store(&new, &[("table", StateStrategy::Snapshot), ("list", LIST)]);
             for n in 0..60 {
                 store.update_state("table", StateOperation::Set(value(n))).unwrap();
                 store.update_state("list", StateOperation::Append(n.to_string().into_bytes())).unwrap();
             }
         }
         // The same store as a release before MessagePack wrote it.
-        fs::create_dir(&old).unwrap();
-        let mut moved = Moved::new();
-        {
-            let source = RecordLog::open_to_read(&new.join("records.log")).unwrap();
-            let log = RecordLog::open(old.join("records.log")).unwrap();
-            for read in source.iter() {
-                let (offset, mut record) = read.unwrap();
-                if let Some(mut update) = update_of(&record) {
-                    update.prev_update_offset = update.prev_update_offset.map(|prev| moved[&prev]);
-                    record.encoding = PayloadEncoding::Json;
-                    record.payload = encoded(&update, record.encoding).unwrap();
-                }
-                moved.insert(offset, log.append_record(&record).unwrap());
+        rewrite(&new, &old, true, |record, update| {
+            if update.is_some() {
+                record.encoding = PayloadEncoding::Json;
             }
-        }
-        StateManager::save_moved(&new.join("state.bin"), &old.join("state.bin"), &moved, true).unwrap();
-        for name in ["branches.bin", "MANIFEST", "LOCK"] {
-            fs::copy(new.join(name), old.join(name)).unwrap();
-        }
-        fs::create_dir_all(old.join("blobs")).unwrap();
+        });
 
         let done = convert(&old, &patches, Form::Patches(Limits::default())).unwrap();
         assert!(done.changed > 30 && done.lists_in_json > 5 && done.lists_in_json_bytes > 0, "{done:?}");

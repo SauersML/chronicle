@@ -614,8 +614,8 @@ impl StateManager {
             .get(id)
             .ok_or_else(|| StoreError::StateNotRegistered(id.to_string()))?;
         // Both kinds of list read every operation the other one writes, and a
-        // `Patch` state reads as a `Snapshot` one.
-        let whole = |s: &StateStrategy| matches!(s, StateStrategy::Snapshot | StateStrategy::Patch);
+        // state of patches reads as a `Snapshot` one.
+        let whole = |s: &StateStrategy| matches!(s, StateStrategy::Snapshot) || s.is_patched();
         let same_kind = std::mem::discriminant(existing) == std::mem::discriminant(&strategy)
             || existing.is_list() && strategy.is_list()
             || whole(existing) && whole(&strategy);
@@ -1608,7 +1608,8 @@ impl StateManager {
         };
 
         match strategy {
-            StateStrategy::Snapshot | StateStrategy::Patch => None, // each value is whole or a patch
+            // Each value is whole or a patch.
+            StateStrategy::Snapshot | StateStrategy::Patch | StateStrategy::PatchFromLog => None,
             StateStrategy::Delta { snapshot_every } => {
                 if head.ops_since_delta_snapshot >= *snapshot_every {
                     Some(SnapshotNeeded::Full)
@@ -2241,7 +2242,7 @@ impl StateManager {
         }
         for strategy in manager.index.write().strategies.values_mut() {
             match strategy {
-                StateStrategy::Patch if whole => *strategy = StateStrategy::Snapshot,
+                StateStrategy::Patch | StateStrategy::PatchFromLog if whole => *strategy = StateStrategy::Snapshot,
                 // As `register_state` in Node sets it where a host gives no numbers.
                 StateStrategy::List if whole => {
                     *strategy = StateStrategy::AppendLog { delta_snapshot_every: 50, full_snapshot_every: 10 };

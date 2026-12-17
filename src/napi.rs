@@ -590,6 +590,7 @@ fn js_registration_strategy(registration: &JsStateRegistration) -> Result<StateS
     Ok(match registration.strategy.as_str() {
         "snapshot" => StateStrategy::Snapshot,
         "patch" => StateStrategy::Patch,
+        "patch_from_log" => StateStrategy::PatchFromLog,
         "append_log" => StateStrategy::AppendLog {
             delta_snapshot_every: registration.delta_snapshot_every.unwrap_or(100) as u64,
             full_snapshot_every: registration.full_snapshot_every.unwrap_or(10) as u64,
@@ -1998,6 +1999,7 @@ impl JsStore {
                     .map(|s| match s {
                         StateStrategy::Snapshot => "snapshot".to_string(),
                         StateStrategy::Patch => "patch".to_string(),
+                        StateStrategy::PatchFromLog => "patch_from_log".to_string(),
                         StateStrategy::AppendLog { .. } => "append_log".to_string(),
                         StateStrategy::Delta { .. } => "delta".to_string(),
                         StateStrategy::Tree { .. } => "tree".to_string(),

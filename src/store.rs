@@ -110,7 +110,8 @@ const STORE_VERSION_FEATURES: u8 = 2;
 const FEATURE_APPEND_MANY: u64 = 1 << 0;
 
 /// Format feature: a state update may be the difference from the one before it
-/// (`StateOperation::Patch`), and `state.bin` may hold the `Patch` strategy.
+/// (`StateOperation::Patch`), and `state.bin` may hold the `Patch` and the
+/// `PatchFromLog` strategy.
 const FEATURE_PATCH: u64 = 1 << 1;
 
 /// Format feature: a state update may name the places of a list's items in the
@@ -190,7 +191,7 @@ pub struct Store {
     log: Arc<RecordLog>,
 
     /// Record index.
-    pub(crate) index: RecordIndex,
+    pub(crate) index: Arc<RecordIndex>,
 
     /// Blob storage.
     blobs: BlobStorage,
@@ -1145,7 +1146,7 @@ impl Store {
     /// Name in the MANIFEST what a build needs to know the state's strategy.
     fn name_strategy(&self, write: &mut WriteState, state_id: &str) -> Result<()> {
         let feature = match self.state.get_strategy(state_id) {
-            Some(crate::types::StateStrategy::Patch) => FEATURE_PATCH,
+            Some(strategy) if strategy.is_patched() => FEATURE_PATCH,
             Some(crate::types::StateStrategy::List) => FEATURE_LIST,
             _ => return Ok(()),
         };
@@ -1693,11 +1694,11 @@ impl Store {
             &operation,
             content_preserving,
         )?;
-        if let (StateOperation::Set(value), Some(crate::types::StateStrategy::Patch)) =
-            (&operation, self.state.get_strategy(state_id))
-        {
-            // The next one is made from it.
-            self.state.keep_value(branch.id, state_id, offset, value.clone());
+        if let StateOperation::Set(value) = &operation {
+            if self.is_patched(state_id) {
+                // The next one is made from it.
+                self.state.keep_value(branch.id, state_id, offset, value.clone());
+            }
         }
         if let Some(tables) = is_list_snapshot.then(|| crate::state::tables_of(&record, offset)).flatten() {
             self.state.note_list_tables(branch.id, state_id, offset, tables);
@@ -1963,6 +1964,7 @@ impl Store {
             None | Some(
                 crate::types::StateStrategy::Snapshot
                     | crate::types::StateStrategy::Patch
+                    | crate::types::StateStrategy::PatchFromLog
                     | crate::types::StateStrategy::List
             )
         );
@@ -3802,6 +3804,10 @@ impl Store {
     /// The features that a converted store names.
     pub(crate) const CONVERTED: u64 = FEATURE_PATCH | FEATURE_LIST;
 
+    fn is_patched(&self, state_id: &str) -> bool {
+        self.state.get_strategy(state_id).is_some_and(|strategy| strategy.is_patched())
+    }
+
     /// A `Set` of a `Patch` state as a patch from the value at `head`. `None`
     /// has it stored as it is: a first value, one unlike the last, one due to
     /// be whole again, or one whose last value can't be read or isn't the one
@@ -3814,7 +3820,7 @@ impl Store {
         operation: &StateOperation,
     ) -> Option<crate::types::Patch> {
         let StateOperation::Set(value) = operation else { return None };
-        if !matches!(self.state.get_strategy(state_id), Some(crate::types::StateStrategy::Patch)) {
+        if !self.is_patched(state_id) {
             return None;
         }
         let newest = StateUpdateRecord::decode(&self.log.read_at(head?).ok()?).ok()?;

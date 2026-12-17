@@ -8,6 +8,7 @@ use parking_lot::{Mutex, RwLock};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Magic bytes for record log.
 const LOG_MAGIC: &[u8; 4] = b"REC\0";
@@ -57,6 +58,9 @@ pub struct RecoveryReport {
     pub updates_on_missing_branches: u64,
 }
 
+/// Where the log holds a record.
+type Find = Box<dyn Fn(RecordId) -> Result<Option<u64>> + Send + Sync>;
+
 /// Append-only record log.
 pub struct RecordLog {
 
@@ -65,6 +69,8 @@ pub struct RecordLog {
 
     /// Next record ID to assign.
     next_id: RwLock<u64>,
+
+    find: OnceLock<Find>,
 
     /// Current file size (for appending).
     file_size: RwLock<u64>,
@@ -191,8 +197,31 @@ impl RecordLog {
     /// `index`. Of the records that file covers, only the last is read, to
     /// see that the two belong together. The records after them are
     /// validated as [`RecordLog::open`] validates all of them.
-    pub(crate) fn open_indexed(path: &Path, index: PathBuf) -> Result<(Self, RecordIndex)> {
-        Self::open_from(path, Self::DEFAULT_SYNC_INTERVAL, Some(index))
+    pub(crate) fn open_indexed(path: &Path, index: PathBuf) -> Result<(Self, Arc<RecordIndex>)> {
+        let (log, index) = Self::open_from(path, Self::DEFAULT_SYNC_INTERVAL, Some(index))?;
+        let index = Arc::new(index);
+        let find = Arc::clone(&index);
+        log.find_with(move |id| Ok(find.get_offset_by_id(id)));
+        Ok((log, index))
+    }
+
+    /// Say once how `read_by_id` finds a record.
+    pub(crate) fn find_with(&self, find: impl Fn(RecordId) -> Result<Option<u64>> + Send + Sync + 'static) {
+        assert!(self.find.set(Box::new(find)).is_ok(), "a log finds its records in one way");
+    }
+
+    /// The record `id`, `None` if the log holds none.
+    pub(crate) fn read_by_id(&self, id: RecordId) -> Result<Option<Record>> {
+        let find = self.find.get().ok_or(StoreError::NotInitialized)?;
+        let Some(offset) = find(id)? else { return Ok(None) };
+        let record = self.read_at(offset)?;
+        if record.id != id {
+            return Err(StoreError::Corruption(format!(
+                "records.log has record {} at offset {offset}, where record {} is looked up",
+                record.id.0, id.0
+            )));
+        }
+        Ok(Some(record))
     }
 
     fn open_from(path: &Path, sync_interval: u64, index: Option<PathBuf>) -> Result<(Self, RecordIndex)> {
@@ -294,6 +323,7 @@ impl RecordLog {
         Self {
             file: RwLock::new(file),
             next_id: RwLock::new(1),
+            find: OnceLock::new(),
             file_size: RwLock::new(valid_len),
             longest: RwLock::new(valid_len),
             checked_from: 0,

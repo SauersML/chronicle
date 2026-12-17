@@ -4,9 +4,14 @@
 //! chain, which is a whole value or a patch itself. A read goes back to the
 //! whole value and puts the patches above it together into one, in pairs, so
 //! the value is copied once however many there are.
+//!
+//! A step can also name bytes that an earlier record brought. The walk along
+//! the chain puts them into the patch (`with_text`), so nothing here meets one.
 
 use crate::error::{Result, StoreError};
-use crate::types::{Patch, PatchStep, StateOperation};
+use crate::records::RecordLog;
+use crate::types::{Patch, PatchStep, Record, RecordId, StateOperation, StateUpdateRecord};
+use std::io::ErrorKind;
 
 /// When a value is stored whole again.
 #[derive(Clone, Copy, Debug)]
@@ -71,7 +76,7 @@ impl Patch {
 pub(crate) fn apply(whole: &[u8], patches: &[Patch]) -> Result<Vec<u8>> {
     let Some(newest) = patches.last() else { return Ok(whole.to_vec()) };
     let mut inserted = Vec::new();
-    let mut parts: Vec<Vec<Run>> = patches.iter().map(|patch| runs(patch, &mut inserted)).collect();
+    let mut parts = patches.iter().map(|patch| runs(patch, &mut inserted)).collect::<Result<Vec<_>>>()?;
     while parts.len() > 1 {
         parts = parts
             .chunks(2)
@@ -120,6 +125,53 @@ pub(crate) fn resolve(operations: Vec<StateOperation>) -> Result<Vec<StateOperat
     Ok(std::iter::once(StateOperation::Set(apply(&whole, &patches)?)).chain(operations).collect())
 }
 
+/// `patch`, which the record `own` holds, with the bytes in it that its steps
+/// name in earlier records.
+pub(crate) fn with_text(log: &RecordLog, own: RecordId, mut patch: Patch) -> Result<Patch> {
+    // Steps in a row often name one record.
+    let mut last: Option<(RecordId, Vec<Vec<u8>>)> = None;
+    for step in &mut patch.steps {
+        let PatchStep::From { record: id, item, at, len } = *step else { continue };
+        let lost = |why: &str| {
+            StoreError::Corruption(format!("the patch in record {} takes bytes from record {}, {why}", own.0, id.0))
+        };
+        if last.as_ref().is_none_or(|(last, _)| *last != id) {
+            if id.0 >= own.0 {
+                return Err(lost("which isn't an earlier one"));
+            }
+            let record = log.read_by_id(id).map_err(|error| {
+                let lost = lost(&format!("which can't be read: {error}"));
+                match error {
+                    // The disk failed, which doesn't mean damage.
+                    StoreError::Io(io) if io.kind() != ErrorKind::UnexpectedEof => {
+                        std::io::Error::new(io.kind(), lost.to_string()).into()
+                    }
+                    _ => lost,
+                }
+            })?;
+            let record = record.ok_or_else(|| lost("which the log doesn't hold"))?;
+            last = Some((id, brought(&record).ok_or_else(|| lost("which brought none that a patch can name"))?));
+        }
+        let bytes = last.as_ref().and_then(|(_, items)| {
+            items.get(item as usize)?.get(at as usize..at.checked_add(len)? as usize)
+        });
+        *step = PatchStep::Insert(bytes.ok_or_else(|| lost("which brought fewer"))?.to_vec());
+    }
+    Ok(patch)
+}
+
+/// What `record` brought to the log, by item, as a `From` step counts it.
+pub(crate) fn brought(record: &Record) -> Option<Vec<Vec<u8>>> {
+    if record.record_type != "state_update" {
+        return Some(vec![record.payload.clone()]);
+    }
+    match StateUpdateRecord::decode(record).ok()?.operation {
+        StateOperation::Append(item) | StateOperation::Edit { new_value: item, .. } => Some(vec![item]),
+        StateOperation::AppendMany(items) => Some(items),
+        _ => None,
+    }
+}
+
 fn malformed() -> StoreError {
     StoreError::Corruption("a patch doesn't fit the value before it".into())
 }
@@ -128,20 +180,22 @@ fn size(step: &PatchStep) -> u64 {
     match step {
         PatchStep::Copy(..) => 17,
         PatchStep::Insert(bytes) => 12 + bytes.len() as u64,
+        PatchStep::From { .. } => 40,
     }
 }
 
-fn runs(patch: &Patch, inserted: &mut Vec<u8>) -> Vec<Run> {
+fn runs(patch: &Patch, inserted: &mut Vec<u8>) -> Result<Vec<Run>> {
     patch
         .steps
         .iter()
         .map(|step| match step {
-            PatchStep::Copy(from, len) => Run { from: *from & !INSERTED, len: *len },
+            PatchStep::Copy(from, len) => Ok(Run { from: *from & !INSERTED, len: *len }),
             PatchStep::Insert(bytes) => {
                 let from = INSERTED | inserted.len() as u64;
                 inserted.extend_from_slice(bytes);
-                Run { from, len: bytes.len() as u64 }
+                Ok(Run { from, len: bytes.len() as u64 })
             }
+            PatchStep::From { .. } => Err(malformed()),
         })
         .collect()
 }
@@ -183,7 +237,7 @@ fn compose(earlier: &[Run], later: &[Run]) -> Result<Vec<Run>> {
 fn steps(old: &[u8], new: &[u8], most: u64) -> Option<Vec<PatchStep>> {
     let start = same_start(old, new);
     let end = same_end(&old[start..], &new[start..]);
-    let mut out = Steps { steps: Vec::new(), size: 0 };
+    let mut out = Steps::default();
     out.copy(0, start);
     middle(old, start..old.len() - end, &new[start..new.len() - end], most, &mut out)?;
     out.copy(old.len() - end, end);
@@ -191,7 +245,7 @@ fn steps(old: &[u8], new: &[u8], most: u64) -> Option<Vec<PatchStep>> {
 }
 
 /// Steps to `new` from the blocks of `old[within]`.
-fn middle(old: &[u8], within: std::ops::Range<usize>, new: &[u8], most: u64, out: &mut Steps) -> Option<()> {
+pub(super) fn middle(old: &[u8], within: std::ops::Range<usize>, new: &[u8], most: u64, out: &mut Steps) -> Option<()> {
     let first = within.start;
     let old = &old[within];
     let block = (old.len() / MAX_BLOCKS).max(BLOCK);
@@ -250,34 +304,36 @@ fn middle(old: &[u8], within: std::ops::Range<usize>, new: &[u8], most: u64, out
     Some(())
 }
 
-struct Steps {
-    steps: Vec<PatchStep>,
+#[derive(Default)]
+pub(super) struct Steps {
+    pub(super) steps: Vec<PatchStep>,
     size: u64,
 }
 
 impl Steps {
     fn copy(&mut self, from: usize, len: usize) {
-        match self.steps.last_mut() {
-            _ if len == 0 => {}
-            Some(PatchStep::Copy(last, n)) if *last + *n == from as u64 => *n += len as u64,
-            _ => self.push(PatchStep::Copy(from as u64, len as u64)),
-        }
+        self.add(PatchStep::Copy(from as u64, len as u64));
     }
 
     fn insert(&mut self, bytes: &[u8]) {
-        match self.steps.last_mut() {
-            _ if bytes.is_empty() => {}
-            Some(PatchStep::Insert(last)) => {
+        self.add(PatchStep::Insert(bytes.to_vec()));
+    }
+
+    /// Add a step, as part of the last one where it goes on from it.
+    pub(super) fn add(&mut self, step: PatchStep) {
+        match (self.steps.last_mut(), &step) {
+            (_, PatchStep::Copy(_, 0)) => {}
+            (_, PatchStep::Insert(bytes)) if bytes.is_empty() => {}
+            (Some(PatchStep::Copy(last, n)), PatchStep::Copy(from, len)) if *last + *n == *from => *n += len,
+            (Some(PatchStep::Insert(last)), PatchStep::Insert(bytes)) => {
                 last.extend_from_slice(bytes);
                 self.size += bytes.len() as u64;
             }
-            _ => self.push(PatchStep::Insert(bytes.to_vec())),
+            _ => {
+                self.size += size(&step);
+                self.steps.push(step);
+            }
         }
-    }
-
-    fn push(&mut self, step: PatchStep) {
-        self.size += size(&step);
-        self.steps.push(step);
     }
 }
 
@@ -315,11 +371,78 @@ mod tests {
     fn a_step_of_a_later_release_is_named_in_the_error() {
         #[derive(serde::Serialize)]
         enum Later {
-            From(u64, u64, u64),
+            Repeat(u64, u64, u64),
         }
-        let step = rmp_serde::to_vec(&Later::From(7, 0, 9)).unwrap();
+        let step = rmp_serde::to_vec(&Later::Repeat(7, 0, 9)).unwrap();
         let error = rmp_serde::from_slice::<PatchStep>(&step).unwrap_err().to_string();
-        assert!(error.contains("From") && error.contains("Copy"), "{error}");
+        assert!(error.contains("Repeat") && error.contains("Copy"), "{error}");
+    }
+
+    #[test]
+    fn a_step_names_only_bytes_that_an_earlier_record_brought() {
+        use crate::types::{BranchId, RecordInput, Sequence, Timestamp};
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("records.log");
+        let (log, _) = RecordLog::open_indexed(&path, dir.path().join("records.idx")).unwrap();
+        let update = |operation| {
+            let update = StateUpdateRecord {
+                record_id: RecordId(0),
+                global_sequence: Sequence(1),
+                state_id: "s".into(),
+                prev_update_offset: None,
+                operation,
+                timestamp: Timestamp::now(),
+            };
+            let (payload, encoding) = update.encode().unwrap();
+            let mut input = RecordInput::raw("state_update", payload);
+            input.encoding = encoding;
+            input
+        };
+        for input in [
+            RecordInput::raw("message", b"0123456789".to_vec()),
+            update(StateOperation::Append(b"abcdef".to_vec())),
+            update(StateOperation::AppendMany(vec![b"first".to_vec(), b"second".to_vec()])),
+            update(StateOperation::Edit { index: 0, new_value: b"edited".to_vec() }),
+            update(StateOperation::Set(b"whole".to_vec())),
+        ] {
+            log.append(input, BranchId(1), Sequence(1)).unwrap();
+        }
+        log.sync().unwrap();
+        let read = |log: &RecordLog, own: u64, steps: &[(u64, u32, u64, u64)]| {
+            let steps = steps.iter().map(|&(id, item, at, len)| PatchStep::From { record: RecordId(id), item, at, len });
+            let patch =
+                Patch { steps: steps.collect(), len: 0, crc32: 0, patch_sum: 0, patches: 1, item_count: None };
+            with_text(log, RecordId(own), patch).map(|patch| patch.steps)
+        };
+        let steps = read(&log, 6, &[(1, 0, 2, 3), (2, 0, 0, 6), (3, 1, 3, 3), (3, 0, 0, 5), (4, 0, 1, 5)]).unwrap();
+        let expected = ["234", "abcdef", "ond", "first", "dited"];
+        assert_eq!(steps, expected.map(|text| PatchStep::Insert(text.into())));
+
+        for (own, step, why) in [
+            (9, (5, 0, 0, 1), "none that a patch can name"),
+            (9, (9, 0, 0, 1), "isn't an earlier one"),
+            (2, (3, 0, 0, 1), "isn't an earlier one"),
+            (9, (8, 0, 0, 1), "doesn't hold"),
+            (9, (3, 2, 0, 1), "fewer"),
+            (9, (1, 0, 8, 3), "fewer"),
+            (9, (1, 0, u64::MAX, 2), "fewer"),
+        ] {
+            let error = read(&log, own, &[step]).unwrap_err().to_string();
+            let names = format!("record {own} takes bytes from record {}, ", step.0);
+            assert!(error.contains(&names) && error.contains(why), "{error}");
+        }
+
+        // One that is damaged, and an index that leads to another.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(6).position(|part| part == b"abcdef").unwrap();
+        bytes[at] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let wrong = RecordLog::open_to_read(&path).unwrap();
+        wrong.find_with(|_| Ok(Some(0)));
+        for (log, why) in [(&log, "Checksum"), (&wrong, "has record 1 at offset 0")] {
+            let error = read(log, 6, &[(2, 0, 0, 6)]).unwrap_err().to_string();
+            assert!(error.contains("record 6 takes bytes from record 2, ") && error.contains(why), "{error}");
+        }
     }
 
     fn stored(patch: &Patch) -> u64 {

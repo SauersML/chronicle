@@ -9,7 +9,7 @@
 //! and never to another place.
 
 use super::cache::{reserialized, Item, StateItems, CHUNK};
-use super::logged_items;
+use super::{logged_items, patch};
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::types::{Copied, ListCopy, Record, StateOperation};
@@ -149,16 +149,18 @@ pub(crate) fn tables_of(record: &Record, offset: u64) -> Option<Vec<Table>> {
     list.tables(&record.payload, RecordLog::payload_offset(record, offset))
 }
 
-/// `operation`, which `record` at `offset` holds, with the list's text in it
-/// if it is a `List`.
+/// `operation`, which `record` at `offset` holds, with the text in it that it
+/// only names: a `List`'s items, and what a `Patch` takes from other records.
 pub(crate) fn with_text(
     log: &Arc<RecordLog>,
     record: &Record,
     offset: u64,
     operation: StateOperation,
 ) -> Result<StateOperation> {
-    if !matches!(operation, StateOperation::List(_)) {
-        return Ok(operation);
+    match operation {
+        StateOperation::List(_) => {}
+        StateOperation::Patch(patch) => return patch::with_text(log, record.id, patch).map(StateOperation::Patch),
+        _ => return Ok(operation),
     }
     let list = logged_items::list_in(record).ok_or(StoreError::NotInitialized)?;
     let mut items = StateItems::in_log(log);
