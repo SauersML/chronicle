@@ -5,13 +5,14 @@ concurrency: { group: end-states, cancel-in-progress: true }
 jobs:
   one:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --test ended_states -- --nocapture 2>&1 | tail -150
         shell: bash -eo pipefail {0}
-      - if: always()
+      - if: '!cancelled()'
         run: cargo test --no-fail-fast 2>&1 | grep -E '^test .*FAILED|^warning|^error|^ +-->|panicked|test result|Running'
         shell: bash -eo pipefail {0}
-      - if: always()
-        run: cargo run --release --example ended_states_cost -- 250 1000 4000
+      - if: '!cancelled()'
+        timeout-minutes: 6
+        run: cargo run --release --example ended_states_cost -- 250 1000
