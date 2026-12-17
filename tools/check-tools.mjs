@@ -468,6 +468,9 @@ try {
   placed.close();
   const copy = updates(inPlaces).at(-1);
   assert.equal(copy.kind, 'List', 'the premise: the store ends with a list copy');
+  // Its records' checksums cover their heads too, which the tools read before they stop.
+  const whole = exitsZero('trim-records-log.py', join(inPlaces, 'records.log'));
+  assert.match(whole.out, /^trailing junk: 0$/m, `trim-records-log.py should read every record of it:\n${whole.out}`);
   bothToolsStop(inPlaces, 'a list copy', `of kind List at offset ${copy.record}, `);
   if (process.platform !== 'win32') refuses(inPlaces, 'a store with a list copy', 'MANIFEST names format features');
   const patched = join(scratch, 'patched');

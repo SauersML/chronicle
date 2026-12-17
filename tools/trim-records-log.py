@@ -2,8 +2,10 @@
 # Scan a chronicle records.log; report (and optionally trim) a truncated tail.
 # Framing per record: REC\0 | ver(1) | flags(1) | id(8) | seq(8) | branch(8)
 #   | ts(8) | type_len(2) | type | enc(1) | payload_len(4) | payload
-#   | cb_count(2) | cb*8 | lt_count(2) | lt*8 | crc32(payload)(4)
-import sys, struct, zlib
+#   | cb_count(2) | cb*8 | lt_count(2) | lt*8 | crc32(4), of the payload, or of all before it where flags is 1
+# Needs chronicle_payload.py beside it.
+import sys, struct
+from chronicle_payload import checksum_fits
 path = sys.argv[1]; apply = '--apply' in sys.argv
 f = open(path, 'rb'); data_size = f.seek(0, 2); f.seek(0)
 def need(n):
@@ -28,7 +30,7 @@ try:
         cbc = struct.unpack('<H', need(2))[0]; need(8*cbc)
         ltc = struct.unpack('<H', need(2))[0]; need(8*ltc)
         crc = struct.unpack('<I', need(4))[0]
-        if crc != zlib.crc32(payload) & 0xffffffff: raise ValueError(f'crc mismatch for record {rid} at {start}')
+        if not checksum_fits(f, payload, crc, start): raise ValueError(f'crc mismatch for record {rid} at {start}')
         good = f.tell(); count += 1; max_id = max(max_id, rid); last_ts = ts
 except (EOFError, ValueError) as e:
     print(f'STOPPED: {e}')

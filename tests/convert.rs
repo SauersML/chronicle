@@ -215,7 +215,7 @@ fn ended_states_get_smaller_too_and_an_old_release_finds_them_again() {
     assert!(moments == moments_of(&copy, &ids));
     let index = |path: &Path| StateManager::load(path.join("state.bin")).unwrap();
     assert!(index(&copy).get_head(main, "job/0/table").is_none(), "an ended state stays out of state.bin");
-    assert_eq!(fs::read(copy.join("MANIFEST")).unwrap()[4..6], [2, 0b11110]);
+    assert_eq!(fs::read(copy.join("MANIFEST")).unwrap()[4..6], [2, 0b111110]);
 
     convert(&first, &whole, Form::Whole).unwrap();
     convert(&copy, &back, Form::Whole).unwrap();
@@ -341,7 +341,8 @@ fn a_copy_that_differs_never_becomes_a_store() {
     let at = log.windows(9).position(|bytes| bytes == b"message 0").unwrap();
     log[at + 8] = b'1';
     let end = at + 9 + 4;
-    let crc = crc32fast::hash(&log[at..at + 9]).to_le_bytes();
+    let start = log[..at].windows(4).rposition(|bytes| bytes == b"REC\0").unwrap();
+    let crc = crc32fast::hash(&log[start..end]).to_le_bytes();
     log[end..end + 4].copy_from_slice(&crc);
     fs::write(&path, log).unwrap();
     let error = convert(&whole, &patches, PATCHES).unwrap_err().to_string();
@@ -350,10 +351,12 @@ fn a_copy_that_differs_never_becomes_a_store() {
 }
 
 #[test]
-fn a_last_record_that_lost_its_payload_is_cut_from_the_copy_too() {
+fn a_last_record_that_lost_its_payload_is_not_copied() {
     let dir = TempDir::new().unwrap();
-    let [from, copy, again] = ["from", "copy", "again"].map(|name| dir.path().join(name));
-    fill(&open(&from).unwrap());
+    let [first, from, copy] = ["first", "from", "copy"].map(|name| dir.path().join(name));
+    fill(&open(&first).unwrap());
+    // As a release before patches wrote it.
+    convert(&first, &from, Form::Whole).unwrap();
     let moments = every_moment(&from);
     open(&from).unwrap().append(RecordInput::json("note", &[1, 2]).unwrap()).unwrap();
     // A power cut brought it back as zeros, from its payload's length on.
@@ -363,20 +366,43 @@ fn a_last_record_that_lost_its_payload_is_cut_from_the_copy_too() {
     log.truncate(at + 38 + 2 + "note".len() + 1);
     log.extend([0; 4 + 2 + 2 + 4]);
 
-    fs::write(&path, [&log[..], &[0; 30]].concat()).unwrap();
-    assert!(convert(&from, &again, PATCHES).is_err());
-    assert!(open(&again).is_err(), "a copy that stopped isn't a store");
+    for zeros in [30, 0] {
+        fs::write(&path, [&log[..], &[0; 30][..zeros]].concat()).unwrap();
+        let before = bytes(&from);
+        for form in [PATCHES, Form::Whole] {
+            let to = dir.path().join(format!("{zeros} {form:?}"));
+            let error = convert(&from, &to, form).unwrap_err().to_string();
+            assert!(zeros > 0 || error.contains("open the store, which cuts it off"), "{error}");
+            assert!(open(&to).is_err(), "a copy that stopped isn't a store");
+        }
+        assert!(before == bytes(&from), "the store is only read");
+    }
 
-    fs::write(&path, &log).unwrap();
-    let before = bytes(&from);
+    assert!(open(&from).unwrap().recovery().is_some());
     convert(&from, &copy, PATCHES).unwrap();
-    assert!(before == bytes(&from), "the store is only read");
+    assert!(open(&copy).unwrap().recovery().is_none());
     for path in [&from, &copy] {
-        assert!(open(path).unwrap().recovery().is_some());
         assert!(moments == every_moment(path));
     }
-    convert(&from, &again, PATCHES).unwrap();
-    assert!(moments == every_moment(&again));
+}
+
+/// The records of the two forms differ in what their checksums cover, and an
+/// earlier release would take the patches' for damaged ones.
+#[test]
+fn a_copy_that_stopped_goes_on_in_its_own_form_alone() {
+    let dir = TempDir::new().unwrap();
+    let from = dir.path().join("from");
+    fill(&open(&from).unwrap());
+    let flags = |path: &Path| fs::read(path.join("records.log")).unwrap()[5];
+    for (n, (form, other, sealed)) in [(PATCHES, Form::Whole, 1), (Form::Whole, PATCHES, 0)].into_iter().enumerate() {
+        let to = dir.path().join(n.to_string());
+        copy_records(&from, &to, form).unwrap();
+        let error = convert(&from, &to, other).unwrap_err().to_string();
+        assert!(error.contains("in the other form"), "{error}");
+        convert(&from, &to, form).unwrap();
+        assert_eq!(flags(&to), sealed);
+        assert!(every_moment(&from) == every_moment(&to));
+    }
 }
 
 #[test]

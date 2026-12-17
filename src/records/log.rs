@@ -8,6 +8,7 @@ use parking_lot::{Mutex, RwLock};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Magic bytes for record log.
@@ -15,6 +16,22 @@ const LOG_MAGIC: &[u8; 4] = b"REC\0";
 
 /// Current log format version.
 const LOG_VERSION: u8 = 1;
+
+/// The flags byte of a sealed record, whose checksum covers every byte before
+/// it. The checksum of any other covers its payload alone, and its flags byte
+/// is 0. Behind a log's first sealed record every record is sealed, since the
+/// MANIFEST then keeps out the releases that write the others.
+const SEALED: u8 = 1;
+
+/// A record as a read gives it.
+pub(super) struct Decoded {
+    pub(super) record: Record,
+    payload_len: usize,
+    flags: u8,
+    /// Whether the checksum covers it all, which `flags` alone can't tell: no
+    /// release read them before, so they can be damaged.
+    sealed: bool,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -77,6 +94,10 @@ pub struct RecordLog {
 
     /// Length of the longest record so far, which limits a read.
     longest: RwLock<u64>,
+
+    /// Where the first sealed record known is, or the first one to come:
+    /// what is written from there on is sealed. `u64::MAX` for none.
+    sealed_from: AtomicU64,
 
     /// Where the open began to check the log. The saved index covers the rest.
     pub(crate) checked_from: u64,
@@ -266,6 +287,7 @@ impl RecordLog {
             })
         };
 
+        let mut last_sealed = None;
         let index = match index {
             Some(index) => {
                 // The scan saves rows, and only for records on the disk.
@@ -273,7 +295,8 @@ impl RecordLog {
                 RecordIndex::load(index, path, file_size, |offset| {
                     file.seek(SeekFrom::Start(offset))?;
                     let mut reader = Counted { inner: BufReader::new(&mut file), read: offset };
-                    let record = Self::check_record(&mut reader, file_size)?;
+                    let (record, sealed) = Self::check_record(&mut reader, file_size, false)?;
+                    last_sealed = sealed.then_some(offset);
                     Ok((record, reader.read))
                 })
             }
@@ -281,11 +304,13 @@ impl RecordLog {
         };
 
         let checked_from = index.log_end();
+        // No index is left where it wasn't this log's, and so nothing is known.
+        let mut sealed_from = last_sealed.filter(|_| checked_from > 0).unwrap_or(u64::MAX);
 
         // Validate the log and determine the next record ID. Recovers a torn
         // tail record (crash mid-append) by truncating to the last valid
         // record; fails on mid-log corruption.
-        Self::scan_log(&mut file, path, file_size, &index)?;
+        Self::scan_log(&mut file, path, file_size, &index, &mut sealed_from)?;
         let valid_len = index.log_end();
         let recovery = if valid_len < file_size {
             let dropped = file_size - valid_len;
@@ -317,6 +342,7 @@ impl RecordLog {
         let log = Self {
             next_id: RwLock::new(index.max_id() + 1),
             longest: RwLock::new(index.longest()),
+            sealed_from: AtomicU64::new(sealed_from),
             checked_from,
             sync_interval: if sync_interval == 0 { 1 } else { sync_interval },
             recovery,
@@ -340,6 +366,7 @@ impl RecordLog {
             find: OnceLock::new(),
             file_size: RwLock::new(valid_len),
             longest: RwLock::new(valid_len),
+            sealed_from: AtomicU64::new(u64::MAX),
             checked_from: 0,
             writes_since_sync: RwLock::new(0),
             sync_interval: Self::DEFAULT_SYNC_INTERVAL,
@@ -423,6 +450,17 @@ impl RecordLog {
         self.write_record(&mut file, record)
     }
 
+    /// Seal every record from here on. The MANIFEST must name that first.
+    pub(crate) fn seal(&self) {
+        self.sealed_from.fetch_min(self.size(), Ordering::Relaxed);
+    }
+
+    /// Whether a record at `offset` has to be sealed, as far as is known: the
+    /// open finds out for the log's end, and each read for the records after.
+    pub(crate) fn is_sealed(&self, offset: u64) -> bool {
+        offset >= self.sealed_from.load(Ordering::Relaxed)
+    }
+
     fn write_record(&self, file: &mut File, record: &Record) -> Result<u64> {
         let offset = *self.file_size.read();
         let (new_size, kept) = {
@@ -433,7 +471,7 @@ impl RecordLog {
                 let doubled = (unsynced.bytes.capacity() * 2).min(self.sync_bytes);
                 unsynced.bytes.reserve_exact(needed.max(doubled) - start);
             }
-            Self::encode_record_into(record, &mut unsynced.bytes);
+            Self::encode_record_into(record, self.is_sealed(offset), &mut unsynced.bytes);
             let written = self.write_failure().and_then(|()| {
                 file.seek(SeekFrom::Start(offset))?;
                 file.write_all(&unsynced.bytes[start..])
@@ -695,6 +733,7 @@ impl RecordLog {
     }
 
     fn read_one(&self, file: &mut File, offset: u64) -> Result<(Record, u64)> {
+        let after_sealed = self.is_sealed(offset);
         {
             let unsynced = self.unsynced.lock();
             if let Some(start) = offset.checked_sub(unsynced.synced_len) {
@@ -703,14 +742,15 @@ impl RecordLog {
                     .and_then(|start| unsynced.bytes.get(start..))
                     .unwrap_or_default();
                 let mut reader = std::io::Cursor::new(kept);
-                let (record, _) = Self::read_record_inner(&mut reader, None, true)?;
+                let record = Self::read_record_inner(&mut reader, None, true, after_sealed)?.record;
                 return Ok((record, offset + reader.position()));
             }
         }
         file.seek(SeekFrom::Start(offset))?;
         // An open no longer reads every record, so this one's lengths may be damaged.
         let limit = self.size().saturating_sub(offset).min(*self.longest.read());
-        let record = Self::read_record_bounded(file, limit).map_err(|mut error| {
+        let read = Self::read_record_inner(file, Some(limit), true, after_sealed);
+        let Decoded { record, sealed, .. } = read.map_err(|mut error| {
             match &mut error {
                 StoreError::ChecksumMismatch { offset: at, .. } => *at = Some(offset),
                 StoreError::InvalidFormat(text) => *text = format!("record at offset {offset} of records.log: {text}"),
@@ -722,6 +762,9 @@ impl RecordLog {
             }
             error
         })?;
+        if sealed {
+            self.sealed_from.fetch_min(offset, Ordering::Relaxed);
+        }
         Ok((record, file.stream_position()?))
     }
 
@@ -786,7 +829,7 @@ impl RecordLog {
             + 4
     }
 
-    fn encode_record_into(record: &Record, bytes: &mut Vec<u8>) {
+    fn encode_record_into(record: &Record, sealed: bool, bytes: &mut Vec<u8>) {
         let start = bytes.len();
 
         // Magic
@@ -795,8 +838,8 @@ impl RecordLog {
         // Version
         bytes.push(LOG_VERSION);
 
-        // Flags (reserved)
-        bytes.push(0u8);
+        // Flags
+        bytes.push(if sealed { SEALED } else { 0 });
 
         // Record ID
         bytes.extend_from_slice(&record.id.0.to_le_bytes());
@@ -839,102 +882,75 @@ impl RecordLog {
             bytes.extend_from_slice(&id.0.to_le_bytes());
         }
 
-        // Checksum of entire record (excluding checksum itself)
-        // For simplicity, we'll compute checksum of payload only
-        let checksum = crc32fast::hash(&record.payload);
+        // Checksum
+        let checksum = crc32fast::hash(if sealed { &bytes[start..] } else { &record.payload });
         bytes.extend_from_slice(&checksum.to_le_bytes());
 
         debug_assert_eq!(bytes.len() - start, Self::encoded_len(record));
     }
 
-    /// Read one record at the current file position, rejecting any framed
-    /// length field that exceeds `remaining` bytes. For reads of bytes that
-    /// may be damaged: a corrupt length field would otherwise request a
-    /// 4 GiB allocation and OOM-kill the process (fatal inside a
-    /// memory-cgroup'd container).
-    fn read_record_bounded(file: &mut File, remaining: u64) -> Result<Record> {
-        Ok(Self::read_record_inner(file, Some(remaining), true)?.0)
-    }
-
     /// Read the next record of a log that is `file_size` long, without its
-    /// payload, and reject the front of one that zeros follow. A power cut can
-    /// bring back what wasn't synced as zeros. Such a front reads as whole: its
-    /// payload's length is 0 then, and its checksum, which covers the payload
-    /// alone, fits. An empty raw record stays, since it can have been synced,
-    /// while an empty payload in JSON or MessagePack couldn't be read anyway. A
-    /// front stays where another record follows, as in a log an earlier release
-    /// has written on.
-    fn check_record<R: BufRead>(log: &mut Counted<R>, file_size: u64) -> Result<Record> {
+    /// payload, and whether it is sealed. Reject the front of one that zeros
+    /// follow: a power cut can bring back what wasn't synced as zeros. Such a
+    /// front reads as whole where it isn't sealed: its payload's length is 0
+    /// then, and its checksum, which covers the payload alone, fits. An empty
+    /// raw record stays, since it can have been synced, unless its flags say
+    /// that it was to be sealed. An empty payload in JSON or MessagePack
+    /// couldn't be read anyway. A front stays where another record follows, as
+    /// in a log an earlier release has written on.
+    fn check_record<R: BufRead>(
+        log: &mut Counted<R>,
+        file_size: u64,
+        after_sealed: bool,
+    ) -> Result<(Record, bool)> {
         let remaining = file_size - log.read;
-        let (record, payload_len) = Self::read_record_inner(log, Some(remaining), false)?;
-        if record.encoding != PayloadEncoding::Raw
+        let Decoded { record, payload_len, flags, sealed } =
+            Self::read_record_inner(log, Some(remaining), false, after_sealed)?;
+        let can_be_empty = record.encoding == PayloadEncoding::Raw && flags != SEALED;
+        if !sealed
+            && !can_be_empty
             && payload_len == 0
             && matches!(log.inner.fill_buf()?.first(), None | Some(0))
         {
             return Err(StoreError::InvalidFormat("the front of a record that ends in zeros".into()));
         }
-        Ok(record)
+        Ok((record, sealed))
     }
 
-    /// Shared record decoder, which also gives the payload's length. When
-    /// `bound` is `Some(remaining)`, any length field larger than `remaining`
-    /// is rejected as `InvalidFormat` before allocation.
+    /// Shared record decoder. When `bound` is `Some(remaining)`, any length
+    /// field larger than `remaining` is rejected as `InvalidFormat` before
+    /// allocation: a damaged one would otherwise request 4 GiB and OOM-kill
+    /// the process (fatal inside a memory-cgroup'd container).
     ///
     /// Without `keep_payload` the payload is checked and left out, so a scan
-    /// allocates nothing for it, however large it is.
+    /// allocates nothing for it, however large it is. With `after_sealed`, a
+    /// record that isn't sealed is rejected.
     pub(super) fn read_record_inner<R: Read>(
         file: &mut R,
         bound: Option<u64>,
         keep_payload: bool,
-    ) -> Result<(Record, usize)> {
+        after_sealed: bool,
+    ) -> Result<Decoded> {
         #[cfg(test)]
         RECORD_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
 
-        // Magic
-        let mut magic = [0u8; 4];
-        file.read_exact(&mut magic)?;
-        if &magic != LOG_MAGIC {
+        // Magic, version, flags, ID, sequence, branch, time, and the type's length
+        let mut head = [0u8; 40];
+        file.read_exact(&mut head)?;
+        if &head[..4] != LOG_MAGIC {
             return Err(StoreError::InvalidFormat("Invalid record magic".into()));
         }
-
-        // Version
-        let mut version = [0u8; 1];
-        file.read_exact(&mut version)?;
-        if version[0] != LOG_VERSION {
-            return Err(StoreError::InvalidFormat(format!(
-                "Unsupported log version: {}",
-                version[0]
-            )));
+        if head[4] != LOG_VERSION {
+            return Err(StoreError::InvalidFormat(format!("Unsupported log version: {}", head[4])));
         }
-
-        // Flags
-        let mut _flags = [0u8; 1];
-        file.read_exact(&mut _flags)?;
-
-        // Record ID
-        let mut id_bytes = [0u8; 8];
-        file.read_exact(&mut id_bytes)?;
-        let id = RecordId(u64::from_le_bytes(id_bytes));
-
-        // Sequence
-        let mut seq_bytes = [0u8; 8];
-        file.read_exact(&mut seq_bytes)?;
-        let sequence = Sequence(u64::from_le_bytes(seq_bytes));
-
-        // Branch
-        let mut branch_bytes = [0u8; 8];
-        file.read_exact(&mut branch_bytes)?;
-        let branch = BranchId(u64::from_le_bytes(branch_bytes));
-
-        // Timestamp
-        let mut ts_bytes = [0u8; 8];
-        file.read_exact(&mut ts_bytes)?;
-        let timestamp = Timestamp(i64::from_le_bytes(ts_bytes));
-
-        // Type
-        let mut type_len_bytes = [0u8; 2];
-        file.read_exact(&mut type_len_bytes)?;
-        let type_len = u16::from_le_bytes(type_len_bytes) as usize;
+        let flags = head[5];
+        if after_sealed && flags != SEALED {
+            return Err(StoreError::InvalidFormat(
+                "the record's checksum leaves out its head, unlike those of the records before it".into(),
+            ));
+        }
+        let number = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("eight bytes"));
+        let type_len = u16::from_le_bytes([head[38], head[39]]) as usize;
         if let Some(remaining) = bound {
             if type_len as u64 > remaining {
                 return Err(StoreError::InvalidFormat(format!(
@@ -943,24 +959,19 @@ impl RecordLog {
                 )));
             }
         }
-        let mut type_bytes = vec![0u8; type_len];
-        file.read_exact(&mut type_bytes)?;
-        let record_type = String::from_utf8_lossy(&type_bytes).into_owned();
 
-        // Encoding
-        let mut encoding_byte = [0u8; 1];
-        file.read_exact(&mut encoding_byte)?;
-        let encoding = match encoding_byte[0] {
+        // Type, encoding, and the payload's length
+        let mut kind = vec![0u8; type_len + 5];
+        file.read_exact(&mut kind)?;
+        let (type_bytes, rest) = kind.split_at(type_len);
+        let record_type = String::from_utf8_lossy(type_bytes).into_owned();
+        let encoding = match rest[0] {
             0 => PayloadEncoding::Json,
             1 => PayloadEncoding::MessagePack,
             2 => PayloadEncoding::Raw,
             _ => PayloadEncoding::Raw,
         };
-
-        // Payload
-        let mut payload_len_bytes = [0u8; 4];
-        file.read_exact(&mut payload_len_bytes)?;
-        let payload_len = u32::from_le_bytes(payload_len_bytes) as usize;
+        let payload_len = u32::from_le_bytes(rest[1..].try_into().expect("four bytes")) as usize;
         if let Some(remaining) = bound {
             if payload_len as u64 > remaining {
                 return Err(StoreError::InvalidFormat(format!(
@@ -969,76 +980,79 @@ impl RecordLog {
                 )));
             }
         }
+
+        // Of all the bytes, and of the payload alone. Both are taken where
+        // either can fit: no release read the flags of a record that isn't
+        // sealed, so damage there does no harm.
+        let mut whole = (flags == SEALED).then(crc32fast::Hasher::new);
+        let mut alone = (!after_sealed).then(crc32fast::Hasher::new);
+        if let Some(whole) = &mut whole {
+            whole.update(&head);
+            whole.update(&kind);
+        }
+
+        // Payload
+        let mut hash = |part: &[u8]| [&mut whole, &mut alone].into_iter().flatten().for_each(|sum| sum.update(part));
         let mut payload = Vec::new();
-        let mut hasher = crc32fast::Hasher::new();
         if keep_payload {
             payload = vec![0u8; payload_len];
             file.read_exact(&mut payload)?;
-            hasher.update(&payload);
+            hash(&payload);
         } else {
             let mut chunk = [0u8; 16 * 1024];
             let mut left = payload_len;
             while left > 0 {
                 let part = &mut chunk[..left.min(16 * 1024)];
                 file.read_exact(part)?;
-                hasher.update(part);
+                hash(part);
                 left -= part.len();
             }
         }
 
-        // Caused by
-        let mut caused_by_count_bytes = [0u8; 2];
-        file.read_exact(&mut caused_by_count_bytes)?;
-        let caused_by_count = u16::from_le_bytes(caused_by_count_bytes) as usize;
-        let mut caused_by = Vec::with_capacity(caused_by_count);
-        for _ in 0..caused_by_count {
-            let mut id_bytes = [0u8; 8];
-            file.read_exact(&mut id_bytes)?;
-            caused_by.push(RecordId(u64::from_le_bytes(id_bytes)));
-        }
-
-        // Linked to
-        let mut linked_to_count_bytes = [0u8; 2];
-        file.read_exact(&mut linked_to_count_bytes)?;
-        let linked_to_count = u16::from_le_bytes(linked_to_count_bytes) as usize;
-        let mut linked_to = Vec::with_capacity(linked_to_count);
-        for _ in 0..linked_to_count {
-            let mut id_bytes = [0u8; 8];
-            file.read_exact(&mut id_bytes)?;
-            linked_to.push(RecordId(u64::from_le_bytes(id_bytes)));
-        }
+        // Caused by, and linked to
+        let mut read_ids = || -> Result<Vec<RecordId>> {
+            let mut count = [0u8; 2];
+            file.read_exact(&mut count)?;
+            let mut ids = vec![0u8; 8 * u16::from_le_bytes(count) as usize];
+            file.read_exact(&mut ids)?;
+            if let Some(whole) = &mut whole {
+                whole.update(&count);
+                whole.update(&ids);
+            }
+            Ok(ids.chunks_exact(8).map(|id| RecordId(u64::from_le_bytes(id.try_into().expect("eight bytes")))).collect())
+        };
+        let (caused_by, linked_to) = (read_ids()?, read_ids()?);
 
         // Checksum
-        let mut checksum_bytes = [0u8; 4];
-        file.read_exact(&mut checksum_bytes)?;
-        let stored_checksum = u32::from_le_bytes(checksum_bytes);
-        let computed_checksum = hasher.finalize();
-
-        if stored_checksum != computed_checksum {
+        let mut stored = [0u8; 4];
+        file.read_exact(&mut stored)?;
+        let stored = u32::from_le_bytes(stored);
+        let [whole, alone] = [whole, alone].map(|sum| sum.map(crc32fast::Hasher::finalize));
+        if ![whole, alone].contains(&Some(stored)) {
             return Err(StoreError::ChecksumMismatch {
-                expected: stored_checksum,
-                got: computed_checksum,
+                expected: stored,
+                got: whole.or(alone).unwrap_or_default(),
                 offset: None,
             });
         }
 
         let record = Record {
-            id,
-            sequence,
-            branch,
-            timestamp,
+            id: RecordId(number(6)),
+            sequence: Sequence(number(14)),
+            branch: BranchId(number(22)),
+            timestamp: Timestamp(number(30) as i64),
             record_type,
             payload,
             encoding,
             caused_by,
             linked_to,
         };
-        Ok((record, payload_len))
+        Ok(Decoded { record, payload_len, flags, sealed: whole == Some(stored) })
     }
 
     /// Validate the log from where `index` ends, adding its records to it.
     ///
-    /// Every record is fully parsed (framing + payload checksum) with the
+    /// Every record is fully parsed (framing + checksum) with the
     /// length-bounded reader so a torn length field can't trigger a huge
     /// allocation. On the first invalid record:
     /// - if the read error is *not* a torn-tail candidate (`UnexpectedEof`,
@@ -1050,7 +1064,13 @@ impl RecordLog {
     /// - otherwise the invalid bytes are a torn tail record (crash during the
     ///   last append) and the index ends before `file_size`, so the caller
     ///   can truncate.
-    fn scan_log(file: &mut File, path: &Path, file_size: u64, index: &RecordIndex) -> Result<()> {
+    fn scan_log(
+        file: &mut File,
+        path: &Path,
+        file_size: u64,
+        index: &RecordIndex,
+        sealed_from: &mut u64,
+    ) -> Result<()> {
         let mut valid_len = index.log_end();
 
         file.seek(SeekFrom::Start(valid_len))?;
@@ -1059,8 +1079,11 @@ impl RecordLog {
             read: valid_len,
         };
         while valid_len < file_size {
-            match Self::check_record(&mut reader, file_size) {
-                Ok(record) => {
+            match Self::check_record(&mut reader, file_size, valid_len >= *sealed_from) {
+                Ok((record, sealed)) => {
+                    if sealed {
+                        *sealed_from = valid_len.min(*sealed_from);
+                    }
                     index.add_record(&record, valid_len, reader.read);
                     index.save(RecordIndex::BLOCK_LOG_BYTES);
                     valid_len = reader.read;
@@ -1102,7 +1125,9 @@ impl RecordLog {
         Ok(())
     }
 
-    /// Check whether any fully valid record starts strictly after `bad_offset`.
+    /// Check whether any fully valid record starts after `bad_offset`, or
+    /// there: a whole record that should be sealed isn't what a crash leaves,
+    /// but what a program wrote that doesn't know the format.
     ///
     /// Scans the remaining bytes for the record magic and attempts a
     /// length-bounded parse (including checksum) at each candidate. A candidate
@@ -1124,9 +1149,7 @@ impl RecordLog {
         const CHUNK_SIZE: u64 = 64 * 1024;
         let magic_len = LOG_MAGIC.len(); // 4
 
-        // Start strictly after the failed record's own start (its magic may
-        // itself be valid — the record is torn further in).
-        let mut pos = bad_offset + 1;
+        let mut pos = bad_offset;
 
         while pos + magic_len as u64 <= file_size {
             let read_len = CHUNK_SIZE.min(file_size - pos) as usize;
@@ -1140,8 +1163,8 @@ impl RecordLog {
                         let candidate = pos + i as u64;
                         file.seek(SeekFrom::Start(candidate))?;
                         let mut reader = Counted { inner: BufReader::new(&mut *file), read: candidate };
-                        match Self::check_record(&mut reader, file_size) {
-                            Ok(rec) => {
+                        match Self::check_record(&mut reader, file_size, false) {
+                            Ok((rec, _)) => {
                                 if rec.id.0 > max_id {
                                     return Ok(true);
                                 }
@@ -1603,6 +1626,52 @@ mod tests {
         };
         assert!(matches!(err, StoreError::Corruption(_)), "{err:?}");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+    }
+
+    /// No byte of a sealed record can change unnoticed, and a reader without
+    /// the MANIFEST finds out by itself which records are sealed.
+    #[test]
+    fn a_read_refuses_a_sealed_record_with_any_byte_damaged() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log.bin");
+        let log = RecordLog::open(&path).unwrap();
+        let append = |n: u64| {
+            let links = RecordInput { caused_by: vec![RecordId(1)], linked_to: vec![RecordId(1), RecordId(2)], ..RecordInput::raw("test", vec![n as u8; 9]) };
+            log.append(links, BranchId(1), Sequence(n)).unwrap().1
+        };
+        append(1);
+        let second = append(2);
+        log.seal();
+        let third = append(3);
+        let end = append(4);
+        log.sync().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let flags = |at: u64| bytes[at as usize + 5];
+        assert_eq!([0, second, third, end].map(flags), [0, 0, SEALED, SEALED]);
+
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let mut put = |at: u64, byte: u8| {
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(&[byte]).unwrap();
+        };
+        for at in third..end {
+            for bit in 0..8 {
+                put(at, bytes[at as usize] ^ 1 << bit);
+                assert!(log.read_at(third).is_err(), "bit {bit} of byte {}", at - third);
+                let unknown = RecordLog::open_to_read(&path).unwrap();
+                assert!(unknown.read_at(third).is_err(), "bit {bit} of byte {}", at - third);
+                assert_eq!(unknown.iter().filter(Result::is_ok).count(), 2, "bit {bit} of byte {}", at - third);
+            }
+            put(at, bytes[at as usize]);
+        }
+        // Releases before sealed records wrote 0 there and never read it.
+        for flags in [SEALED, 7] {
+            put(second + 5, flags);
+            assert_eq!(log.read_at(second).unwrap().id, RecordId(2));
+        }
+        let reader = RecordLog::open_to_read(&path).unwrap();
+        assert_eq!(reader.iter().filter(Result::is_ok).count(), 4);
+        assert!(reader.is_sealed(third) && !reader.is_sealed(second));
     }
 
     #[test]

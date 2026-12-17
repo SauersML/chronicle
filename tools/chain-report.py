@@ -19,7 +19,7 @@ while f.tell()<size:
         cbc=struct.unpack('<H',need(2))[0]; need(8*cbc)
         ltc=struct.unpack('<H',need(2))[0]; need(8*ltc); checksum=struct.unpack('<I',need(4))[0]
     except EOFError: break
-    require_checksum(payload,checksum,start,'chain-report.py')
+    require_checksum(f,payload,checksum,start,'chain-report.py')
     if rtype!='state_update': continue
     upd,opname=read_update(enc,payload,start,skipped)
     if upd is None: continue

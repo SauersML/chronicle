@@ -36,8 +36,15 @@ def say_skipped(skipped, tool):
               f'first at offset {skipped[0]}, as chronicle skips them; they stay in the log as ordinary records.',
               file=sys.stderr)
 
-def require_checksum(payload, checksum, offset, tool):
-    if zlib.crc32(payload) & 0xffffffff != checksum:
+def checksum_fits(f, payload, checksum, offset):
+    """Whether it is the checksum of the record at offset, behind which f stands. It covers the payload alone, or, where
+    the record's flags say 1, every byte before it."""
+    if zlib.crc32(payload) & 0xffffffff == checksum: return True
+    end = f.tell(); f.seek(offset); record = f.read(end - 4 - offset); f.seek(end)
+    return record[5] == 1 and zlib.crc32(record) & 0xffffffff == checksum
+
+def require_checksum(f, payload, checksum, offset, tool):
+    if not checksum_fits(f, payload, checksum, offset):
         stop(tool, f"the record at offset {offset} of records.log fails its checksum, so chronicle won't read past it: "
                    'open truncates the log there or refuses the store')
 

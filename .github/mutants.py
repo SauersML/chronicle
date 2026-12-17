@@ -10,7 +10,16 @@ NOTHING_NEW = ("records::log::tests::a_sync_with_nothing_new_leaves_the_file_alo
 SKIP = "if self.unsynced.lock().synced_len == *self.file_size.read() {"
 AT_OPEN = "        fsync(&file, recovery.as_ref())?;\n\n        let log = Self {"
 ENDS = "matches!(log.inner.fill_buf()?.first(), None | Some(0))"
-CHECK = "match Self::check_record(&mut reader, file_size) {\n"
+SCAN = "match Self::check_record(&mut reader, file_size, valid_len >= *sealed_from) {\n"
+AFTER = "match Self::check_record(&mut reader, file_size, false) {\n"
+UNCHECKED = "match Self::read_record_inner(&mut reader, Some(file_size - %s), false, false)" \
+    ".map(|read| (read.record, read.sealed)) {\n"
+SEALS = "sealed_records"
+FRONTS = ("the_front_of_a_sealed_record_goes_at_the_end_and_refuses_the_open_before_others", SEALS)
+OLD_STORE = ("an_old_store_reads_as_before_and_seals_what_comes_after_the_feature", SEALS)
+LOST_MARK = ("a_manifest_that_lost_its_features_names_sealed_records_again", SEALS)
+STOPPED = ("a_copy_that_stopped_goes_on_in_its_own_form_alone", "convert")
+ZEROED_COPY = ("a_last_record_that_lost_its_payload_is_not_copied", "convert")
 MUTANTS = [
     ("an open counts what it found as synced, and didn't sync it", LOG,
      AT_OPEN, "        let log = Self {", *COVERS),
@@ -22,17 +31,38 @@ MUTANTS = [
     ("without the repair", LOG, ENDS, "false", *ZEROS),
     ("an empty record with others behind it is cut", LOG, ENDS, "true", *ZEROS),
     ("an empty raw record that was synced is cut", LOG,
-     "if record.encoding != PayloadEncoding::Raw\n            && payload_len == 0", "if payload_len == 0", *ZEROS),
-    ("a front behind a torn record counts as a whole one", LOG, CHECK + " " * 28 + "Ok(rec) => {",
-     "match Self::read_record_inner(&mut reader, Some(file_size - candidate), false).map(|(record, _)| record) {\n"
-     + " " * 28 + "Ok(rec) => {", *ZEROS),
-    ("the loop has the line from #95", LOG, CHECK + " " * 16 + "Ok(record) => {",
-     "match Self::read_record_inner(&mut reader, Some(file_size - valid_len), false).map(|(record, _)| record) {\n"
-     + " " * 16 + "Ok(record) => {", *ZEROS),
+     "            && !can_be_empty\n", "", *ZEROS),
+    ("a front behind a torn record counts as a whole one", LOG, AFTER, UNCHECKED % "candidate", *ZEROS),
+    ("the loop has the line from #95", LOG, SCAN, UNCHECKED % "valid_len", *ZEROS),
     ("the last record that the index covers isn't checked", LOG,
-     "let record = Self::check_record(&mut reader, file_size)?;\n",
-     "let (record, _) = Self::read_record_inner(&mut reader, Some(file_size - offset), false)?;\n",
+     "let (record, sealed) = Self::check_record(&mut reader, file_size, false)?;\n",
+     "let Decoded { record, sealed, .. } = Self::read_record_inner(&mut reader, Some(file_size - offset), false, false)?;\n",
      "a_zeroed_front_that_the_saved_index_covers_goes_too", "torn_tail_recovery"),
+    ("no record is sealed", LOG, "encode_record_into(record, self.is_sealed(offset),", "encode_record_into(record, false,",
+     "a_store_that_names_a_feature_notices_every_damaged_byte", SEALS),
+    ("a front counts as an old record behind sealed ones", LOG, SCAN, AFTER, *FRONTS),
+    ("the front of the first sealed record counts as an empty raw one", LOG, " && flags != SEALED;", ";", *FRONTS),
+    ("a damaged flags byte refuses an old store", LOG, "let mut alone = (!after_sealed).then(",
+     "let mut alone = (flags != SEALED).then(", *OLD_STORE),
+    ("a whole record that isn't sealed is cut", LOG, "let mut pos = bad_offset;", "let mut pos = bad_offset + 1;",
+     "a_whole_record_that_is_not_sealed_behind_sealed_ones_is_refused", SEALS),
+    ("an empty sealed record is cut", LOG, "if !sealed\n            && !can_be_empty", "if !can_be_empty",
+     "an_empty_sealed_record_stays_at_the_end", SEALS),
+    ("what the saved index covers doesn't say that records are sealed", LOG,
+     "last_sealed = sealed.then_some(offset);", "last_sealed = sealed.then_some(offset).filter(|_| false);", *LOST_MARK),
+    ("the MANIFEST isn't marked again", "src/store.rs", "replayed_features |= FEATURE_SEALED;", "", *LOST_MARK),
+    ("records are sealed before the MANIFEST says so", "src/store.rs",
+     "        Self::write_manifest_features(&self.config.path, features).map_err(|error| match error {",
+     "        self.log.seal();\n"
+     "        Self::write_manifest_features(&self.config.path, features).map_err(|error| match error {",
+     "no_record_is_sealed_while_the_manifest_cannot_say_so", SEALS),
+    ("a renamed MANIFEST can still be undone", "src/atomic_file.rs",
+     "    if let Some(directory) = &directory {\n        sync_directory(directory)",
+     "    if let Some(directory) = directory.as_ref().filter(|_| false) {\n        sync_directory(directory)",
+     "the_manifest_is_on_the_disk_before_the_first_sealed_record", SEALS),
+    ("a copy goes on in the other form", "src/convert.rs",
+     "copy.size() > 0 && copy.is_sealed(copy.size()) != sealed", "false", *STOPPED),
+    ("the front of a last record is copied", "src/convert.rs", "&& reads.peek().is_none()", "&& false", *ZEROED_COPY),
 ]
 
 bad = 0

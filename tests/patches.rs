@@ -148,7 +148,7 @@ fn only_a_store_with_a_patch_state_names_the_feature() {
     register(&store, "table", StateStrategy::Snapshot);
     assert_eq!(fs::read(&manifest).unwrap()[4], 1);
     store.update_state_strategy("table", StateStrategy::Patch).unwrap();
-    assert_eq!(fs::read(&manifest).unwrap()[4..6], [2, 2 | 16], "and that it may hold a journal");
+    assert_eq!(fs::read(&manifest).unwrap()[4..6], [2, 2 | 16 | 32], "and that it may hold a journal and sealed records");
     assert!(store.update_state_strategy("table", StateStrategy::AppendLog { delta_snapshot_every: 1, full_snapshot_every: 1 }).is_err());
 
     let mut table = Table::new(300);

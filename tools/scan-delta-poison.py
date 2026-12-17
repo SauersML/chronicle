@@ -71,7 +71,7 @@ def parse_log(path, skipped):
                 checksum = struct.unpack("<I", need(4))[0]
             except EOFError:
                 break  # torn tail on a live store - scan what is durable
-            require_checksum(payload, checksum, start, "scan-delta-poison.py")
+            require_checksum(f, payload, checksum, start, "scan-delta-poison.py")
             if rtype != "state_update":
                 continue
             upd, kind = read_update(enc, payload, start, skipped)

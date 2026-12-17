@@ -646,7 +646,7 @@ impl Inner {
         (again.block.start, again.block.at, again.block.longest) = (block.start, block.at, block.longest);
         while log.read < block.end {
             let offset = log.read;
-            let (record, _) = RecordLog::read_record_inner(&mut log, Some(block.end - offset), false)?;
+            let record = RecordLog::read_record_inner(&mut log, Some(block.end - offset), false, false)?.record;
             again.add(&record, offset, log.read);
         }
         again.block.summary_end = block.summary_end;

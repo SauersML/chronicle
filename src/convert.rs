@@ -3,8 +3,8 @@
 //! before that form read it.
 //!
 //! Every record is kept, with its ID, sequence, branch and time, so every
-//! earlier moment of every state reads as before. Only places in the log
-//! change: each update's link to the one before it, and the heads in
+//! earlier moment of every state reads as before. What its checksum covers
+//! goes with the form, and places in the log change: each update's link to the one before it, and the heads in
 //! `state.bin`, which holds those of ended states again for the releases that
 //! read whole values. The store that is copied is only read.
 
@@ -169,6 +169,16 @@ fn claim(to: &Path) -> Result<File> {
 fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result<(Converted, Moved)> {
     let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
     let copy = Arc::new(RecordLog::open_with_sync_interval(to.join("records.log"), u64::MAX)?);
+    let sealed = matches!(form, Form::Patches(_));
+    if copy.size() > 0 && copy.is_sealed(copy.size()) != sealed {
+        return Err(StoreError::InvalidOperation(format!(
+            "{} holds a part of a copy in the other form: copy to an empty directory",
+            to.display()
+        )));
+    }
+    if sealed {
+        copy.seal();
+    }
     let mut done = Converted { log_before: source.size(), ..Converted::default() };
     let mut moved = Moved::new();
     let mut old = Values::new(&source);
@@ -177,7 +187,8 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
     while at < copy.size() {
         let (head, end) = source.head_at(next)?;
         let (copied, copy_end) = copy.head_at(at)?;
-        if head != copied {
+        // All but the flags, which say what the checksum covers.
+        if head[..5] != copied[..5] || head[6..] != copied[6..] {
             return Err(differs(next));
         }
         moved.insert(next, at);
@@ -198,8 +209,18 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
                 StateOperation::Set(_) | StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_)
             )
     };
-    for read in source.iter_from(next) {
+    let mut reads = source.iter_from(next).peekable();
+    while let Some(read) = reads.next() {
         let (offset, mut record) = read?;
+        // The copy would give it a checksum that fits.
+        let empty = record.payload.is_empty() && record.encoding != PayloadEncoding::Raw;
+        if empty && !source.is_sealed(offset) && reads.peek().is_none() {
+            return Err(StoreError::InvalidFormat(format!(
+                "the last record of {} is the front of one, as a power cut leaves it: open the store, which cuts it \
+                 off, and copy it then",
+                from.display()
+            )));
+        }
         done.records += 1;
         if let Some(mut update) = update_of(&record) {
             // Releases before 0.5 let a caller append a record of this type

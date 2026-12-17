@@ -129,9 +129,14 @@ const FEATURE_LIST: u64 = 1 << 3;
 /// along with the first feature that keeps releases without the journal out.
 const FEATURE_JOURNAL: u64 = 1 << 4;
 
+/// Format feature: the log may hold sealed records, whose checksum covers all
+/// of them and not the payload alone. A store gets it when it gets the
+/// journal, and every record it writes from then on is sealed.
+const FEATURE_SEALED: u64 = 1 << 5;
+
 /// Every format feature this build reads.
 const KNOWN_FEATURES: u64 =
-    FEATURE_APPEND_MANY | FEATURE_PATCH | FEATURE_ENDED_STATES | FEATURE_LIST | FEATURE_JOURNAL;
+    FEATURE_APPEND_MANY | FEATURE_PATCH | FEATURE_ENDED_STATES | FEATURE_LIST | FEATURE_JOURNAL | FEATURE_SEALED;
 
 /// The length of a MANIFEST's header, the magic and the version byte, which
 /// every MANIFEST holds.
@@ -599,6 +604,9 @@ impl Store {
         let mut on_missing_branches = 0u64;
         // Format features the state files and the replayed tail need.
         let mut replayed_features = if state.is_journaled() { FEATURE_JOURNAL } else { 0 };
+        if log.is_sealed(log.size()) {
+            replayed_features |= FEATURE_SEALED;
+        }
         for offset in index.offsets_of_type_after("state_update", checkpoint)? {
             let record = log.read_at(offset)?;
             // Earlier releases let any append use this type, so a record
@@ -683,6 +691,9 @@ impl Store {
             );
             features |= missing;
             Self::write_manifest_features(&config.path, features)?;
+        }
+        if features & FEATURE_SEALED != 0 {
+            log.seal();
         }
         let unregistered_states: Vec<_> = unregistered.into_iter().collect();
         let recovery = match log.recovery() {
@@ -3893,7 +3904,7 @@ impl Store {
     /// Call only while holding write_lock.
     fn require_features(&self, write: &mut WriteState, mut required: u64) -> Result<()> {
         if required & !FEATURE_APPEND_MANY != 0 {
-            required |= FEATURE_JOURNAL;
+            required |= FEATURE_JOURNAL | FEATURE_SEALED;
         }
         if required & !write.features == 0 {
             return Ok(());
@@ -3917,6 +3928,9 @@ impl Store {
             other => other,
         })?;
         write.features = features;
+        if features & FEATURE_SEALED != 0 {
+            self.log.seal();
+        }
         Ok(())
     }
 
@@ -3939,7 +3953,7 @@ impl Store {
     }
 
     /// The features that a store converted to patches names.
-    pub(crate) const CONVERTED: u64 = FEATURE_PATCH | FEATURE_LIST | FEATURE_JOURNAL;
+    pub(crate) const CONVERTED: u64 = FEATURE_PATCH | FEATURE_LIST | FEATURE_JOURNAL | FEATURE_SEALED;
 
     /// The features that a store converted to whole values keeps.
     pub(crate) const WHOLE: u64 = FEATURE_APPEND_MANY;
