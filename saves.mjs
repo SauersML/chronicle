@@ -11,6 +11,9 @@
 //   "it is the copy" = on all three machines the new build rises by 1 GB or more within 80 s of the copy, and never by 1 GB in 80 s on
 //                      the store that has the copy behind it.
 //   "not new"        = 0.6.0 writes the same copy at the same tick (log growth within 1%). Its own climbs hide what the copy adds.
+//   "today's too"    = without any sync, where 0.6.0 has no climbs of its own, 0.6.0 rises by 1 GB or more within 80 s of the copy on all
+//                      three machines. The new build's rise without syncs is printed next to it; more than a quarter above 0.6.0's in the
+//                      middle of the three machines would mean that the build adds something to the copy.
 //   This doesn't turn the hour's result into a pass. MallocLargeCache=0 is only reported.
 import { JsStore } from '@animalabs/chronicle'
 import { dlopen } from 'bun:ffi'
@@ -41,7 +44,7 @@ const timer = setInterval(() => {
     else st.setStateJson('small', { n, k: 3 })
     const m = statSync(path + '/state-indexes.bin'); if (m.ino !== saved) { saved = m.ino; saves++ }
   }
-  if (mode !== 'no-sync') { const t = performance.now(); st.sync(); ms += performance.now() - t }
+  if (mode !== 'no-sync' && process.env.SYNC !== 'no') { const t = performance.now(); st.sync(); ms += performance.now() - t }
   n++; const x = now(); peak = Math.max(peak, x.foot); series.push((x.foot / GB).toFixed(2)); logs.push(size('records.log'))
 }, 1000)
 await sleep(SECS * 1000); clearInterval(timer); const b = now()

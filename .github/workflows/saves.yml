@@ -21,6 +21,7 @@ jobs:
               W=no; if [ $s = due ]; then W=yes; fi
               cp -R $RUNNER_TEMP/$s $RUNNER_TEMP/$b-$s; WANT=$W BUILD="linux $b $s" bun saves.mjs copy $RUNNER_TEMP/$b-$s
             done
+            cp -R $RUNNER_TEMP/due $RUNNER_TEMP/$b-nosync; SYNC=no WANT=yes BUILD="linux $b due nosync" bun saves.mjs copy $RUNNER_TEMP/$b-nosync
           done
   copy:
     needs: check
@@ -39,11 +40,13 @@ jobs:
           P=node_modules/@animalabs/chronicle/chronicle.darwin-arm64.node; cp $P plain.node; NEW=$(find with99 -name '*darwin-arm64*.node' | head -1); shasum -a 256 plain.node "$NEW"
           export BUN_JSC_forceRAMSize=68719476736
           PRE=860 bun saves.mjs build $RUNNER_TEMP/due; PRE=920 bun saves.mjs build $RUNNER_TEMP/done; ls -l $RUNNER_TEMP/due $RUNNER_TEMP/done
-          one() { # build, store, 'as is' or 'cache0'
+          one() { # build, store, 'asis', 'cache0' or 'nosync'
             if [ $1 = plain ]; then cp plain.node $P; else cp "$NEW" $P; fi
             W=no; if [ $2 = due ]; then W=yes; fi
             cp -c -R $RUNNER_TEMP/$2 $RUNNER_TEMP/$1-$2-$3
             if [ $3 = cache0 ]; then export MallocLargeCache=0; else unset MallocLargeCache; fi
+            if [ $3 = nosync ]; then export SYNC=no; else unset SYNC; fi
             SECS=240 WANT=$W BUILD="$1 $2 $3" bun saves.mjs copy $RUNNER_TEMP/$1-$2-$3 || echo "FAILED $1 $2 $3"
           }
+          for b in with99 plain with99 plain; do one $b due nosync; mv $RUNNER_TEMP/$b-due-nosync $RUNNER_TEMP/$b-$RANDOM; done
           for c in asis cache0; do for s in due done; do for b in with99 plain; do one $b $s $c; done; done; done
