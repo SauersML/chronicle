@@ -112,7 +112,7 @@ const FEATURE_APPEND_MANY: u64 = 1 << 0;
 /// Format feature: a state update may name bytes that the log holds elsewhere
 /// (`StateOperation::List`), and `state.bin` may hold a strategy that writes
 /// such updates.
-const FEATURE_PLACES: u64 = 1 << 1;
+const FEATURE_PLACES: u64 = 1 << 3;
 
 /// Every format feature this build reads.
 const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY | FEATURE_PLACES;

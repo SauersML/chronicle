@@ -369,7 +369,7 @@ fn a_store_names_the_feature_before_it_needs_it() {
     drop(create(&dir.path().join("twin"), APPEND_LOG));
     assert_eq!(features(&dir.path().join("twin")), (1, None), "every release reads an append log's store");
     drop(create(&dir.path().join("list"), StateStrategy::List));
-    assert_eq!(features(&dir.path().join("list")), (2, Some(2)));
+    assert_eq!(features(&dir.path().join("list")), (2, Some(8)));
 }
 
 #[test]
