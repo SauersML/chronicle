@@ -33,4 +33,6 @@ jobs:
           exit ${red:-0}
         shell: bash
       - if: always()
+        run: python3 .github/mutants.py
+      - if: always()
         run: df -h . && nproc && free -g | head -2 && bash .github/aged.sh
