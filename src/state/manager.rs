@@ -43,6 +43,14 @@ const COUNT_CHECKS_MAGIC: &[u8; 4] = b"SCC\0";
 /// at load.
 const COUNT_CHECK_VERSION: u8 = 1;
 
+/// How many bytes of the log can be read in order in the time one record
+/// takes that isn't in memory (about 0.2 ms).
+const BYTES_PER_LONE_READ: u64 = 300_000;
+
+/// How many times its own bytes a list may cost a read before a full snapshot
+/// of it pays.
+const READ_COST_LIMIT: u64 = 3;
+
 pub(crate) fn is_non_append_change(op: &StateOperation) -> bool {
     matches!(
         op,
@@ -1167,6 +1175,14 @@ impl StateManager {
             .as_ref()
             .ok_or_else(|| StoreError::NotInitialized)?;
 
+        if let Some((from, changes)) = self.changes_since_full(state_id, &head) {
+            // The changes lie one by one in the log, and the walk goes
+            // backwards from each to the one before.
+            let stretch = head.head_offset.saturating_sub(from);
+            if stretch < changes.saturating_mul(BYTES_PER_LONE_READ) {
+                log.read_ahead(from, head.head_offset)?;
+            }
+        }
         let (data, canonical) = self.reconstruct_from_disk(log, head.head_offset)?;
         let value = Arc::new(StateBytes { data, canonical });
 
@@ -1653,6 +1669,9 @@ impl StateManager {
     /// Check what kind of snapshot a state needs (if any).
     ///
     /// Returns `None` if no snapshot is needed, or the type of snapshot needed.
+    ///
+    /// An append log whose full snapshot is due by the number of operations
+    /// needs it only once it pays (see `full_snapshot_pays`).
     pub fn snapshot_needed(&self, branch_id: BranchId, state_id: &str) -> Option<SnapshotNeeded> {
         let index = self.index.read();
 
@@ -1692,14 +1711,15 @@ impl StateManager {
                 let full_interval = delta_snapshot_every
                     .saturating_mul(*full_snapshot_every)
                     .max(head.item_count_at_last_full as u64);
-                if ops_covered_since_full >= full_interval {
+                let full_due = ops_covered_since_full >= full_interval;
+                let delta_due = head.ops_since_delta_snapshot >= *delta_snapshot_every
+                    && !head.has_non_append_since_snapshot;
+                let head = head.clone();
+                drop(index);
+                if full_due && self.full_snapshot_pays(state_id, &head) {
                     Some(SnapshotNeeded::Full)
-                } else if head.ops_since_delta_snapshot >= *delta_snapshot_every {
-                    if head.has_non_append_since_snapshot {
-                        None
-                    } else {
-                        Some(SnapshotNeeded::Delta)
-                    }
+                } else if delta_due {
+                    Some(SnapshotNeeded::Delta)
                 } else {
                     None
                 }
@@ -1735,6 +1755,34 @@ impl StateManager {
                 }
             }
         }
+    }
+
+    /// Where the log goes on after the last full snapshot of an append log,
+    /// and how many operations it has had since. `None` for a list without
+    /// one, and for other states.
+    fn changes_since_full(&self, state_id: &str, head: &StateChainHead) -> Option<(u64, u64)> {
+        let Some(StateStrategy::AppendLog { delta_snapshot_every, .. }) = self.get_strategy(state_id) else {
+            return None;
+        };
+        let full = head.last_full_snapshot_offset?;
+        let len = self.log.as_ref()?.payload_len_at(full).ok()?;
+        let changes = head.delta_snapshots_since_full * delta_snapshot_every + head.ops_since_delta_snapshot;
+        Some((full + len, changes))
+    }
+
+    /// Whether a full snapshot of the list spares later reads enough. It costs
+    /// the list's bytes, whatever the operations since the last one hold. A
+    /// read goes through those operations one by one, or through the stretch
+    /// of the log they lie in, whichever is less (see `get_state_shared`).
+    fn full_snapshot_pays(&self, state_id: &str, head: &StateChainHead) -> bool {
+        let Some((from, changes)) = self.changes_since_full(state_id, head) else {
+            return true;
+        };
+        // The last copy's bytes, scaled to the items the list has now.
+        let copy = from - head.last_full_snapshot_offset.unwrap_or(from);
+        let list = copy * head.item_count as u64 / head.item_count_at_last_full.max(1) as u64;
+        let stretch = head.head_offset.saturating_sub(from);
+        stretch.min(changes.saturating_mul(BYTES_PER_LONE_READ)) > READ_COST_LIMIT * list
     }
 
     /// Backwards-compatible check if any snapshot is needed.

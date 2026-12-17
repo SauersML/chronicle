@@ -1,0 +1,17 @@
+name: full copies (throwaway measurement)
+on: { push: { branches: ['bench/full-copies'] } }
+permissions: { contents: read }
+jobs:
+  one:
+    strategy: { fail-fast: false, matrix: { variant: [main, stretch, nodelta] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash variants/one.sh ${{ matrix.variant }}
+  cold:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: df -h / /mnt; sudo mkdir -p /mnt/s; sudo chown $USER /mnt/s; bash variants/cold.sh /mnt/s

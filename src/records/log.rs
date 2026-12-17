@@ -572,6 +572,38 @@ impl RecordLog {
         Ok((record, file.stream_position()?))
     }
 
+    /// How many bytes the payload of the record at `offset` has, read from the
+    /// record's head alone.
+    pub(crate) fn payload_len_at(&self, offset: u64) -> Result<u64> {
+        const TYPE_LEN: u64 = 4 + 2 + 4 * 8;
+        let mut file = self.file.write();
+        let mut number = [0u8; 4];
+        file.seek(SeekFrom::Start(offset + TYPE_LEN))?;
+        file.read_exact(&mut number[..2])?;
+        let type_len = u16::from_le_bytes([number[0], number[1]]);
+        file.seek(SeekFrom::Start(offset + TYPE_LEN + 2 + u64::from(type_len) + 1))?;
+        file.read_exact(&mut number)?;
+        Ok(u32::from_le_bytes(number).into())
+    }
+
+    /// Read `from..to` of the file once, in order, so that reads of single
+    /// records in it find their pages in memory. Other reads and appends go on
+    /// between its pieces.
+    pub(crate) fn read_ahead(&self, from: u64, to: u64) -> Result<()> {
+        let mut piece = vec![0; 1 << 20];
+        let mut at = from;
+        while at < to {
+            let len = piece.len().min((to - at) as usize);
+            let mut file = self.file.write();
+            file.seek(SeekFrom::Start(at))?;
+            match file.read(&mut piece[..len])? {
+                0 => break,
+                read => at += read as u64,
+            }
+        }
+        Ok(())
+    }
+
     /// Iterate all records from the beginning.
     pub fn iter(&self) -> RecordIterator<'_> {
         self.iter_from(0)

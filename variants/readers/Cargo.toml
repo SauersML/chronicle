@@ -1,0 +1,11 @@
+[package]
+name = "readers"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[dependencies]
+new = { path = "../..", package = "chronicle" }
+v060 = { git = "https://github.com/anima-research/chronicle", tag = "v0.6.0", package = "chronicle" }
+v081 = { git = "https://github.com/anima-research/chronicle", tag = "v0.8.1", package = "chronicle" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
