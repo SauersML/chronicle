@@ -243,7 +243,12 @@ export function acknowledged(lines) {
 }
 
 /** The store must show the life as it stood at one moment, no earlier than the last sync and no later than the operation in flight. */
-export async function check({ module, store: path, config, acks, lines = readFileSync(acks, 'utf8').split('\n').filter(Boolean), history = 12, power = false }) {
+/** The check, and beside it a second witness that reads no state: by how much the newest record number of all branches lies below the promised one. */
+export async function check(params) {
+  const seen = {}, result = await checked(params, seen);
+  return seen.behind > 0 ? { ...result, behind: seen.behind } : result;
+}
+async function checked({ module, store: path, config, acks, lines = readFileSync(acks, 'utf8').split('\n').filter(Boolean), history = 12, power = false }, seen) {
   const JsStore = load(module);
   const said = acknowledged(lines);
   let store;
@@ -251,7 +256,8 @@ export async function check({ module, store: path, config, acks, lines = readFil
     return said.synced < 0 && !said.opened ? { unborn: error.message } : { bad: `it does not open: ${error.message}` };
   }
   try {
-    const names = store.listBranches().map(one => one.name).sort();
+    const listed = store.listBranches(), names = listed.map(one => one.name).sort();
+    seen.behind = Math.max(0, ...[...said.seqs].filter(([i]) => i <= said.synced).map(([, seq]) => seq)) - Math.max(0, ...listed.map(one => Number(one.head)));
     const found = {};
     for (const name of names) {
       const handle = at(store, name);

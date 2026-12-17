@@ -47,7 +47,8 @@ export function loneLogSyncs(calls, acks) {
   const lone = [], less = [], who = {};
   let [all, gone, since, waits] = [0, 0, [], 'opening'];
   const close = () => {
-    const saves = since.some(call => call.path?.split('/').at(-1).startsWith('state.bin'));
+    // A save is written under a passing name and then takes the place of state.bin. Opening state.bin says nothing: a build looks at it to decide whether a save is due.
+    const saves = since.some(call => call.name.startsWith('rename') && nameOf(strings(call.args).at(-1)).endsWith('/state.bin'));
     for (const call of since) {
       const log = ['fsync', 'fdatasync'].includes(call.name) && on(call)?.endsWith('/records.log');
       if (log) { all++; (who[waits] ??= [0, 0])[saves ? 0 : 1]++; }

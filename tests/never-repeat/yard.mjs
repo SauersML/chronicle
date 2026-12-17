@@ -181,7 +181,7 @@ async function damage() {
 
 // ---- kills ----
 const tally = {}, bad = [], where = {};
-let silent = 0, missed = 0;
+let silent = 0, missed = 0, proven = 0;
 const count = (round, outcome) => { (tally[round] ??= {})[outcome] = (tally[round][outcome] ?? 0) + 1; };
 const note = (round, result, detail) => {
   if (result.bad || result.failed) { const opened = !/^it does not open/.test(result.bad ?? 'it does not open'); count(round, 'BAD'); if (opened) silent++; bad.push(`${round} ${detail}: ${result.bad ?? result.failed}`); if (bad.length <= 12 || (opened && silent <= 6)) say(`BAD ${bad.at(-1)}`.slice(0, 900)); return false; }
@@ -388,6 +388,13 @@ async function kills() {
   const lost = Object.values(tally).reduce((sum, one) => sum + (one.BAD ?? 0), 0);
   if (missed) { say(`the check MISSED ${missed} images in which promised bytes were gone`); }
   if (lost) say(`of the ${lost} BAD, ${silent} opened, and something synced was missing or wrong; the others refuse to open`);
+  // Leaving out the syncs of the log alone has one meaning: a promised write is missing in a store that opens. Any other red proves nothing here.
+  if (o.broken === 'lonelog') {
+    const good = proven > 0 && !missed;
+    say(good ? `CONTROL as it should be: ${proven} times a promised write was missing in a store that opens, and the check noticed each time` : `CONTROL FAILED: noticed ${proven} times, missed ${missed} times that a promised write was gone in a store that opens`);
+    process.exitCode = good ? 0 : 1;
+    return;
+  }
   if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost && !missed ? 0 : 1; }
   else { say(lost ? `K: ${lost} BAD` : 'K: always opened, nothing synced was missing'); if (lost || missed) process.exitCode = 1; }
 }
@@ -444,9 +451,12 @@ async function power(images, plain) {
         }
         wipe(`${to}-as-left`);
       }
+      if (!gone && result.behind) { count('power', 'the promised bytes are there, but the newest record number is below the promised one'); say(`A LOWER NUMBER without a loss: power ${detail}: ${result.behind}`); }
       if (gone) {
         const refuses = /^it does not open/.test(result.bad ?? ''), noticed = refuses || result.bad || result.failed;
         count('power', `PROMISED BYTES GONE from the log${lone ? ' after a sync of the log alone' : ''}: ${refuses ? 'it refuses to open' : noticed ? 'it opens, and the check noticed' : 'it opens, and the check MISSED it'}`);
+        if (lone && noticed && !refuses && result.bad) proven++;
+        if (!refuses) count('power', result.behind ? 'of the opened ones, the newest record number is below the promised one' : 'of the opened ones, NO lower record number');
         if (!noticed) { missed++; say(`MISSED power ${detail}`); }
       }
       if (!compare('power', result, other, detail)) return;
