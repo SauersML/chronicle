@@ -1,4 +1,4 @@
-name: the memory rule, five runs per case
+name: the memory rule, what gives memory back
 on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
 jobs:
@@ -23,18 +23,6 @@ jobs:
     needs: check
     runs-on: macos-26
     timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.4.4 }
-      - uses: actions/download-artifact@v4
-        with: { name: bindings-aarch64-apple-darwin, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
-      - run: bash mac.sh ${{ github.job }}
-  rule:
-    needs: check
-    strategy: { fail-fast: false, matrix: { machine: [2, 3] } }
-    runs-on: macos-26
-    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
