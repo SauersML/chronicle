@@ -1,0 +1,135 @@
+diff --git a/changelog.d/perf-inference-log-pieces.changed.md b/changelog.d/perf-inference-log-pieces.changed.md
+new file mode 100644
+index 00000000..d2866765
+--- /dev/null
++++ b/changelog.d/perf-inference-log-pieces.changed.md
+@@ -0,0 +1,6 @@
++- The inference log keeps large request and response bodies in pieces that later
++  bodies share, so a turn adds about what is new in it, not its whole context
++  again. The bodies are stored off the main thread, a moment after their entry.
++  Entries already stored are read as before. With chronicle 0.6 each body is
++  still stored whole, and 0.6 can't read a body stored in pieces: only
++  `inference.inspect` reads bodies, so agents run as before there.
+diff --git a/src/framework.ts b/src/framework.ts
+index 2ce39391..bab9f3dc 100644
+--- a/src/framework.ts
++++ b/src/framework.ts
+@@ -34966,22 +34966,12 @@ export class AgentFramework {
+     // thrown from the failure path, masked the failure being logged.
+     if (entry.request && typeof entry.request === 'object') {
+       const requestJson = JSON.stringify(entry.request);
+-      if (requestJson.length > BLOB_THRESHOLD) {
+-        const blobId = this.store.storeBlob(Buffer.from(requestJson), 'application/json');
+-        entryToStore.request = { blobId };
+-      } else {
+-        entryToStore.request = JSON.parse(requestJson);
+-      }
++      entryToStore.request = requestJson.length > BLOB_THRESHOLD ? this.storeLogBody(requestJson) : JSON.parse(requestJson);
+     }
+ 
+     if (entry.response && typeof entry.response === 'object') {
+       const responseJson = JSON.stringify(entry.response);
+-      if (responseJson.length > BLOB_THRESHOLD) {
+-        const blobId = this.store.storeBlob(Buffer.from(responseJson), 'application/json');
+-        entryToStore.response = { blobId };
+-      } else {
+-        entryToStore.response = JSON.parse(responseJson);
+-      }
++      entryToStore.response = responseJson.length > BLOB_THRESHOLD ? this.storeLogBody(responseJson) : JSON.parse(responseJson);
+     }
+ 
+     // Append one record per inference. A read-modify-write via setStateJson
+@@ -34991,6 +34981,23 @@ export class AgentFramework {
+     this.store.appendToStateJson(INFERENCE_LOG_ID, entryToStore);
+   }
+ 
++  /** Stores a large body of the inference log and names it by its hash. A
++   *  request repeats most of the one before, so chronicle keeps it in pieces
++   *  that both share, on its own thread: the body can be read a moment after
++   *  the entry. chronicle 0.6 has no pieces, and keeps it whole. */
++  private storeLogBody(json: string): { blobId: string } {
++    const bytes = Buffer.from(json);
++    const store = this.store as {
++      storeBlobAsync?(content: Buffer, contentType: string, options: { chunked: boolean }): Promise<string>;
++    };
++    if (!store.storeBlobAsync) return { blobId: this.store.storeBlob(bytes, 'application/json') };
++    const blobId = createHash('sha256').update(bytes).digest('hex');
++    store.storeBlobAsync(bytes, 'application/json', { chunked: true }).catch((error: unknown) => {
++      console.error(`[inference-log] the body ${blobId} wasn't stored: ${thrownText(error)}`);
++    });
++    return { blobId };
++  }
++
+   private logProcessEvent(event: ProcessEvent, responses: ModuleProcessResponse[]): void {
+     const entry: ProcessLogEntry = {
+       timestamp: Date.now(),
+diff --git a/test/inference-log-bodies.test.ts b/test/inference-log-bodies.test.ts
+index 698832ee..fc9821da 100644
+--- a/test/inference-log-bodies.test.ts
++++ b/test/inference-log-bodies.test.ts
+@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
+ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
++import { JsStore } from '@animalabs/chronicle';
+ import type { NormalizedResponse } from '@animalabs/membrane';
+ import { AgentFramework } from '../src/index.js';
+ import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
+@@ -14,6 +15,11 @@ function blobsHolding(storePath: string, text: string): number {
+     .filter((path) => statSync(path).isFile() && readFileSync(path).includes(text)).length;
+ }
+ 
++/** Resolves once every body logged so far is stored: chronicle takes them in order. */
++const stored = (framework: AgentFramework): Promise<unknown> | undefined =>
++  (framework.getStore() as { storeBlobAsync?(content: Buffer, contentType: string): Promise<unknown> })
++    .storeBlobAsync?.(Buffer.from('last'), 'text/plain');
++
+ it('a finished turn stores its context once in the inference log', async () => {
+   const dir = mkdtempSync(join(tmpdir(), 'af-inference-log-bodies-'));
+   const storePath = join(dir, 'store.chronicle');
+@@ -37,6 +43,7 @@ it('a finished turn stores its context once in the inference log', async () => {
+       await framework.runEphemeralToCompletion(agent, contextManager);
+       const { entries, total } = framework.queryInferenceLogs({ agentName: name });
+       assert.equal(total, 1);
++      await stored(framework);
+       return framework.getInferenceLog(entries[0].sequence)!.entry;
+     };
+ 
+@@ -53,3 +60,37 @@ it('a finished turn stores its context once in the inference log', async () => {
+     rmSync(dir, { recursive: true, force: true });
+   }
+ });
++
++it('a request that repeats the one before stores only what is new, and both read back', {
++  skip: 'storeBlobAsync' in JsStore.prototype ? false : 'chronicle 0.6 stores each body whole',
++}, async () => {
++  const dir = mkdtempSync(join(tmpdir(), 'af-inference-log-pieces-'));
++  const storePath = join(dir, 'store.chronicle');
++  const framework = await AgentFramework.create({
++    storePath, membrane: new MockMembrane().asMembrane(), agents: [], modules: [], syncIntervalMs: 0,
++  });
++  const size = () => (readdirSync(join(storePath, 'blobs'), { recursive: true }) as string[])
++    .map((name) => statSync(join(storePath, 'blobs', name)))
++    .reduce((sum, file) => sum + (file.isFile() ? file.size : 0), 0);
++  try {
++    // 400 rows of about 1 KB, no two alike.
++    const rows = Array.from({ length: 400 }, (_, row) => ({
++      role: 'user', content: Array.from({ length: 100 }, (_, word) => (row * 7919 + word * 104_729).toString(36)).join(' '),
++    }));
++    const log = async (request: unknown) => {
++      (framework as unknown as { logInference(entry: object): void }).logInference({
++        timestamp: 0, agentName: 'worker', requestId: 'r', success: true, request, durationMs: 1,
++      });
++      await stored(framework);
++      const { entries, total } = framework.queryInferenceLogs({ agentName: 'worker', limit: 1 });
++      assert.deepEqual(framework.getInferenceLog(entries[0].sequence)!.entry.request, request, `request ${total} reads back`);
++      return size();
++    };
++    const first = await log({ system: 'You are a worker.', messages: rows.slice(0, 399) });
++    const both = await log({ system: 'You are a careful worker.', messages: rows });
++    assert.ok(both - first < first / 4, `the second request added ${both - first} bytes to ${first}`);
++  } finally {
++    await framework.stop();
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
