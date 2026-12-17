@@ -1016,6 +1016,8 @@ fn headers_where_the_new_kind_begins() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut die = crate::header::Die(3);
     let at = |name: &str| dir.path().join(name);
+    const NO_DIFFERENCE: &str = "0 answers are errors, silently different: {}";
+    const ALL_AS_BEFORE: &str = "opened, all as before the damage";
     crate::header::history(&at("old"), &mut die, 60);
     copy_all(&at("old"), &at("mixed"));
     let store = open(&at("mixed"));
@@ -1037,7 +1039,6 @@ fn headers_where_the_new_kind_begins() {
         println!("ATTACK new kind: this version has none");
         return;
     }
-    let bit = kinds[old] ^ kinds[old - 1];
     assert_eq!(flags_of(&log_with_one).len(), old + 1);
     use crate::header::{attack_records, Expect};
     let covered = || Expect { covered: true, at_open: true };
@@ -1054,16 +1055,31 @@ fn headers_where_the_new_kind_begins() {
         fs::write(hurt.join("records.log"), log).unwrap();
         match catch_unwind(AssertUnwindSafe(|| Store::open_or_create(StoreConfig { path: hurt.clone(), blob_cache_size: 10, create_if_missing: true }).map(|store| {
             let cut = store.recovery().is_some_and(|report| report.dropped_bytes > 0);
-            let different = crate::header::compare(good, &store);
-            // The old store has no such state.
-            if from != at("old") {
+            let mut different = crate::header::compare(good, &store);
+            drop(store);
+            // Now the state files, and an index if there is one, were saved with the damage in the log.
+            let store = match Store::open_or_create(StoreConfig { path: hurt.clone(), blob_cache_size: 10, create_if_missing: true }) {
+                Ok(store) => store,
+                Err(error) => return format!("opened once, then refused: {error}"),
+            };
+            let again = crate::header::compare(good, &store);
+            if again != different {
+                different = format!("{different}; opened again: {again}");
+            }
+            // The old stores have no such state, and where the damage shows, the state may give an error.
+            let has_patches = !from.file_name().unwrap().to_string_lossy().starts_with("old");
+            if has_patches && (cut || different == NO_DIFFERENCE) {
                 let branch = store.current_branch().id;
                 patches_and_messages(&store, &mut crate::header::Die(9), 4);
                 let value = store.get_state_on(branch, "a body in patches").unwrap();
                 drop(store);
                 assert_eq!(open(&hurt).get_state_on(branch, "a body in patches").unwrap(), value, "written afterwards");
             }
-            format!("opened, {}, against the undamaged one: {different}", if cut { "says that it cut" } else { "says nothing" })
+            match (cut, different.as_str()) {
+                (false, NO_DIFFERENCE) => ALL_AS_BEFORE.into(),
+                (true, _) => format!("opened, says that it cut, against the undamaged one: {different}"),
+                (false, _) => format!("opened, says nothing, against the undamaged one: {different}"),
+            }
         }))) {
             Err(_) => "PANIC".into(),
             Ok(Err(error)) => format!("refused: {}", error.to_string().chars().filter(|c| !c.is_ascii_digit()).take(90).collect::<String>()),
@@ -1077,6 +1093,7 @@ fn headers_where_the_new_kind_begins() {
         assert!(!found.contains_key("PANIC"), "{what}");
         found
     };
+    let mut broken: Vec<String> = Vec::new();
     let with_flags = |log: &[u8], n: usize, value: u8| {
         let mut log = log.to_vec();
         let at = flags_of(&log)[n];
@@ -1084,24 +1101,78 @@ fn headers_where_the_new_kind_begins() {
         log
     };
 
-    // Old stores whose flags bytes hold anything open today, also when the first patch has come since.
-    for (what, from, n) in [
-        ("an old store, any flags in a middle record", "old", old / 2),
-        ("an old store, any flags in its last record", "old", old - 1),
-        ("a mixed store, any flags in a middle old record", "mixed", old / 2),
-        ("a mixed store, any flags in the last old record", "mixed", old - 1),
-    ] {
+    let strict = crate::header::strict();
+    let all_values = |from: &str, n: usize| -> Vec<(u8, String)> {
         let good = at(from);
         let log = log_of(&good);
-        count(&format!("{what}, without the new bit"), (0..=255).filter(|value| value & bit == 0).map(|value| opened(&good, &with_flags(&log, n, value), &good)).collect());
-        count(&format!("{what}, with the new bit"), (0..=255).filter(|value| value & bit != 0).map(|value| opened(&good, &with_flags(&log, n, value), &good)).collect());
+        (0..=255).map(|value| (value, opened(&good, &with_flags(&log, n, value), &good))).collect()
+    };
+    let texts = |outcomes: &[(u8, String)]| outcomes.iter().map(|(_, outcome)| outcome.clone()).collect::<Vec<_>>();
+
+    // An old record without any content: in the middle, as the last one, and right before the first new one.
+    copy_all(&at("old"), &at("old, an empty record"));
+    drop(open(&at("old, an empty record")).append(RecordInput::raw("message", Vec::new())).unwrap());
+    copy_all(&at("old, an empty record"), &at("old, an empty record and one more"));
+    drop(open(&at("old, an empty record and one more")).append(RecordInput::raw("message", b"more".to_vec())).unwrap());
+    copy_all(&at("old, an empty record"), &at("mixed after an empty record"));
+    let store = open(&at("mixed after an empty record"));
+    patches(&store, "a body in patches");
+    patches_and_messages(&store, &mut die, 12);
+    drop(store);
+    // The same as `mixed` with an index on disk, so that an open doesn't read the old records.
+    copy_all(&at("mixed"), &at("mixed, saved index"));
+    let store = open(&at("mixed, saved index"));
+    for _ in 0..4 {
+        let text: String = (0..20_000).map(|_| format!("{:016x}", die.next())).collect();
+        store.append(RecordInput::raw("message", text.into_bytes())).unwrap();
     }
-    let others = |value: &u8| *value != kinds[old];
-    count("the first new record, any other flags", (0..=255).filter(others).map(|value| opened(&at("mixed"), &with_flags(&log, old, value), &at("mixed"))).collect());
-    count("a later new record, any other flags", (0..=255).filter(others).map(|value| opened(&at("mixed"), &with_flags(&log, old + 9, value), &at("mixed"))).collect());
+    drop(store);
+    assert!(fs::metadata(at("mixed, saved index").join("records.idx")).is_ok_and(|file| file.len() > 0), "the premise: a saved index");
+
+    // 0.8.1 ignores the flags byte, so whatever an old record holds there, the store opens and reads as before.
+    for (from, n, what) in [
+        ("old", old / 2, "a middle record"),
+        ("old", old - 1, "the last record"),
+        ("mixed", old / 2, "a middle old record"),
+        ("mixed", old - 1, "the last old record"),
+        ("old, an empty record and one more", old, "the empty record"),
+        ("mixed after an empty record", old, "the empty record, the last old one"),
+        ("mixed, saved index", old / 2, "a middle old record"),
+        ("mixed, saved index", old - 1, "the last old record"),
+    ] {
+        let outcomes = all_values(from, n);
+        count(&format!("{from}: any flags in {what}"), texts(&outcomes));
+        let wrong: Vec<u8> = outcomes.iter().filter(|(_, outcome)| outcome != ALL_AS_BEFORE).map(|(value, _)| *value).collect();
+        println!("ATTACK new kind, {from}: any flags in {what}: not as before with {wrong:?}");
+        if strict && !wrong.is_empty() {
+            broken.push(format!("{from}: flags {wrong:?} in {what} change what an old record reads as"));
+        }
+    }
+    // The exception: at the very end of an old log, flags 1 and no content look like the front of a first new record after a power cut.
+    let outcomes = all_values("old, an empty record", old);
+    count("old, an empty record: any flags in it, the last one", texts(&outcomes));
+    if strict {
+        for (value, outcome) in &outcomes {
+            let right = if *value == kinds[old] { outcome.starts_with("opened, says that it cut") } else { outcome == ALL_AS_BEFORE };
+            if !right {
+                broken.push(format!("an empty raw record at the end of an old log, flags {value}: {outcome}"));
+            }
+        }
+    }
+    // From the first new record on it's the other way round.
+    for (from, n, what) in [("mixed", old, "the first new record"), ("mixed", old + 9, "a later new record"), ("mixed, saved index", old, "the first new record"), ("mixed, saved index", old + 9, "a later new record")] {
+        let outcomes: Vec<_> = all_values(from, n).into_iter().filter(|(value, _)| *value != kinds[old]).collect();
+        count(&format!("{from}: any other flags in {what}"), texts(&outcomes));
+        // Beneath a saved index only a read shows it.
+        let noticed = |outcome: &str| outcome.starts_with("refused") || (from.ends_with("saved index") && outcome.contains("answers are errors, silently different: {}") && !outcome.contains(NO_DIFFERENCE));
+        let wrong: Vec<u8> = outcomes.iter().filter(|(_, outcome)| !noticed(outcome)).map(|(value, _)| *value).collect();
+        if strict && !wrong.is_empty() {
+            broken.push(format!("{from}: flags {wrong:?} in {what} aren't noticed"));
+        }
+    }
 
     // Two bytes: the first new record says that it is an old one, and another part of its header is damaged too.
-    count("the first new record without its bit, and one more byte", (0..200).map(|_| {
+    let two = count("the first new record without its bit, and one more byte", (0..200).map(|_| {
         let mut hurt = with_flags(&log, old, kinds[old - 1]);
         let start = flags[old] - 5;
         hurt[start + 6 + die.below(32)] ^= 1 + die.below(255) as u8;
@@ -1118,9 +1189,15 @@ fn headers_where_the_new_kind_begins() {
     }).collect());
     let whole = count("the first new record is the last, undamaged", vec![opened(&before, &log_with_one, &before)]);
     assert!(torn.keys().chain(whole.keys()).all(|outcome| outcome.starts_with("opened")), "a crash that keeps the store shut");
-    if crate::header::strict() {
-        assert!(hurt.keys().all(|outcome| outcome.starts_with("opened, says that it cut")), "damage in the last record isn't cut");
+    if strict {
+        if !hurt.keys().all(|outcome| outcome.starts_with("opened, says that it cut")) {
+            broken.push("damage in a first new record at the end of the log isn't cut off and reported".into());
+        }
+        if !two.keys().all(|outcome| outcome.starts_with("refused")) {
+            broken.push("a first new record that looks old, with one more byte damaged, isn't refused".into());
+        }
     }
+    assert!(broken.is_empty(), "{broken:#?}");
 }
 
 fn distinct(values: &[u8]) -> BTreeSet<u8> {
