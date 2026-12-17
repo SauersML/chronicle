@@ -7,7 +7,7 @@
 //! change: each update's link to the one before it, and the heads in
 //! `state.bin`. The store that is copied is only read.
 
-use crate::atomic_file::{sync_directory_at, sync_directory_of};
+use crate::atomic_file::sync_directory_at;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
@@ -108,7 +108,7 @@ fn lock(store: &Path) -> Result<File> {
 fn claim(to: &Path) -> Result<File> {
     match fs::create_dir(to) {
         Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
-        _ => sync_directory_of(to)?,
+        _ => sync_directory_at(to.parent().filter(|above| !above.as_os_str().is_empty()).unwrap_or(Path::new(".")))?,
     }
     let file = lock(to)?;
     // Only now, as another run may have finished a store here until then.
