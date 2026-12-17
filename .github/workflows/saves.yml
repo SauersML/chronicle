@@ -1,10 +1,10 @@
-name: the memory runs side by side, a short check of the starter
+name: the memory rule, three runs per case
 on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
 jobs:
-  check:
+  check: # the same script on Linux first, so a mistake shows before the long wait for a Mac
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -12,8 +12,33 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: bindings-x86_64-unknown-linux-gnu, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
       - run: |
-          bun add @animalabs/chronicle@0.6.0; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
-          mkdir -p t/new t/old; for d in t/new t/old; do cp saves.mjs package.json $d; cp -R node_modules $d; done
-          cp "$NEW" t/new/node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node
-      - name: how much memory the building of the stores takes
-        run: QUICK=1 LIMIT=6 MIN_FREE=5 python3 -I side.py t copy2 hour
+          bun add @animalabs/chronicle@0.6.0
+          P=node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node; cp $P plain.node; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
+          PRE=860 bun saves.mjs build $RUNNER_TEMP/due
+          for b in with99 plain; do
+            if [ $b = plain ]; then cp plain.node $P; else cp "$NEW" $P; fi
+            cp -R $RUNNER_TEMP/due $RUNNER_TEMP/$b; RELIEF=1 SECS=200 BUILD="linux $b" bun saves.mjs why $RUNNER_TEMP/$b
+          done
+  why:
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.4 }
+      - uses: actions/download-artifact@v4
+        with: { name: bindings-aarch64-apple-darwin, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
+      - run: bash mac.sh ${{ github.job }}
+  rule:
+    needs: check
+    strategy: { fail-fast: false, matrix: { machine: [2, 3] } }
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.4 }
+      - uses: actions/download-artifact@v4
+        with: { name: bindings-aarch64-apple-darwin, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
+      - run: bash mac.sh ${{ github.job }}

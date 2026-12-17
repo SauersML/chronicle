@@ -20,6 +20,15 @@
 //   "good" = the new build's peak is at most a quarter above that of 0.6.0, and it doesn't keep climbing: in the stretch before the copy (from minute
 //            5 on) and in the stretch after it (from 5 minutes after it on) the median of the last five minutes is at most 0.10 GB above
 //            the median of the first five.
+// The rule once more, fixed on 17 December before any of its runs: the limits stay, every case runs three times for both builds on each of two Macs, in
+// alternating order, and the middle one of the three counts. The run of that morning (one each: 0.54 against 0.41 GB) doesn't count towards it.
+//   a. MallocLargeCache=0, with and without a full copy: the new build's peak is at most 1.25 times that of 0.6.0 and at most 1 GB.
+//   b. without a full copy, with MallocLargeCache=0 and without: the new build's peak is at most 0.10 GB above its start.
+// Mode 'why': does the new build hold on to memory that 0.6.0 gives back before the copy, or is it only when it is given back? The same work as 'copy',
+// MallocLargeCache=0. With RELIEF=1 the garbage collector runs and every malloc zone gives back its free pages at tick 120 and again at tick 165.
+// Said before any numbers, for both looks after that (ticks 122 and 167), in both rounds:
+//   "only the moment" = the two builds are at most 0.05 GB apart.
+//   "holds on"        = the new build is more than 0.05 GB above 0.6.0.
 import { JsStore } from '@animalabs/chronicle'
 import { dlopen } from 'bun:ffi'
 import { appendFileSync, readFileSync, statSync } from 'node:fs'
@@ -48,15 +57,16 @@ if (mode === 'build') {
 }
 const mac = process.platform === 'darwin', SECS = Number(process.env.SECS ?? 120) // Linux only checks that the script works; RSS there
 const sys = mac && dlopen('/usr/lib/libSystem.B.dylib', { proc_pid_rusage: { args: ['i32', 'i32', 'ptr'], returns: 'i32' } }).symbols
+const zones = mac && mode === 'why' && dlopen('/usr/lib/libSystem.B.dylib', { malloc_zone_pressure_relief: { args: ['ptr', 'usize'], returns: 'usize' } }).symbols
 const buf = new BigUint64Array(64), GB = 2 ** 30
 const now = () => { if (!mac) { const c = process.cpuUsage(); return { foot: process.memoryUsage().rss, wrote: 0, cpu: (c.user + c.system) / 1e6 } } if (sys.proc_pid_rusage(process.pid, 4, buf)) throw new Error('rusage'); const c = process.cpuUsage(); return { foot: Number(buf[9]), wrote: Number(buf[19]), cpu: (c.user + c.system) / 1e6 } }
-const st = JsStore.open({ path }); if (['steady', 'copy', 'hour'].includes(mode)) st.registerState({ id: 'small', strategy: 'snapshot' })
+const st = JsStore.open({ path }); if (['steady', 'copy', 'hour', 'why'].includes(mode)) st.registerState({ id: 'small', strategy: 'snapshot' })
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 await sleep(5000); const a = now(), series = []; const logs = []; let n = 0, ms = 0, peak = a.foot, saved = statSync(path + '/state-indexes.bin').ino, saves = 0
 const line = (done) => { const at = logs.findIndex((x, i) => i && x - logs[i - 1] > 50); return JSON.stringify({ done, before: +(a.foot / GB).toFixed(2), copy: at, copyMB: at < 0 ? 0 : Math.round(logs[at] - logs[at - 1]), wrote: Math.round((now().wrote - a.wrote) / 1e6), series: series.map(Number) }) + '\n' }
 const timer = setInterval(() => {
   if (mode === 'one-append') st.appendToStateJson(ID, { id: 'x' + n, timestamp: 1.8e12 + n, f0: 'c' + n })
-  if (['steady', 'copy', 'hour'].includes(mode)) {
+  if (['steady', 'copy', 'hour', 'why'].includes(mode)) {
     for (let k = 0; k < 3; k++) st.setStateJson('small', { n, k, text: 'x'.repeat(200) })
     if (n % 3 === 0) st.appendToStateJson(ID, { id: 'x' + n, timestamp: 1.8e12 + n, f0: 'c' + n, text: 'y'.repeat(2000) })
     else st.setStateJson('small', { n, k: 3 })
@@ -64,6 +74,10 @@ const timer = setInterval(() => {
   }
   if (mode !== 'no-sync' && process.env.SYNC !== 'no') { const t = performance.now(); st.sync(); ms += performance.now() - t }
   n++; const x = now(); peak = Math.max(peak, x.foot); series.push((x.foot / GB).toFixed(2)); logs.push(size('records.log'))
+  if (mode === 'why') {
+    if (process.env.RELIEF && (n === 120 || n === 165)) { Bun.gc(true); const g = now().foot; const freed = zones ? Number(zones.malloc_zone_pressure_relief(null, 0)) : 0; console.log(`GIVE BACK tick ${n} | before ${(x.foot / GB).toFixed(2)}, after the collector ${(g / GB).toFixed(2)}, after the malloc zones ${(now().foot / GB).toFixed(2)} GB, they say ${(freed / GB).toFixed(2)} GB`) }
+    if ([100, 122, 146, 148, 152, 163, 167, 180].includes(n)) { console.log(`LOOK ${process.env.BUILD} tick ${n} | ${(x.foot / GB).toFixed(2)} GB, log ${logs.at(-1).toFixed(0)} MB`); if (mac) console.log(Bun.spawnSync(['sudo', 'footprint', String(process.pid)]).stdout.toString().split('\n').filter((l) => /MB|GB/.test(l)).slice(0, 9).join('\n')) }
+  }
   if (mode === 'hour' && n % 60 === 0) appendFileSync(process.env.OUT, line(false))
 }, 1000)
 await sleep(SECS * 1000); clearInterval(timer); const b = now()
