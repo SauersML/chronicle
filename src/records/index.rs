@@ -745,7 +745,7 @@ impl Inner {
             if links.count == 0 || !(links.min..=links.max).contains(&id) {
                 continue;
             }
-            let link = |n: u32| -> Result<Link> { Ok(self.entries(block, block.links_at(kind), n..n + 1)?[0]) };
+            let link = |n: u32| -> Result<Link> { Ok(self.entries::<Link>(block, block.links_at(kind), n..n + 1)?[0]) };
             let (mut low, mut high) = (0, links.count);
             while low < high {
                 let middle = low + (high - low) / 2;
