@@ -366,11 +366,11 @@ impl<'a> Values<'a> {
         if moved.is_some() != prev.is_some() {
             return Ok(());
         }
-        let was_list = matches!(update.operation, StateOperation::List(_));
+        let was_short = matches!(update.operation, StateOperation::List(_) | StateOperation::Patch(_));
         update.operation = with_text(self.log, record, offset, update.operation)?;
-        let changed = self.whole(&mut update, offset)?;
+        self.whole(&mut update, offset)?;
         update.prev_update_offset = moved;
-        if changed || was_list || moved != prev {
+        if was_short || moved != prev {
             record.payload = encoded(&update, record.encoding)?;
         }
         Ok(())
