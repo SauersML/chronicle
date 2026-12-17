@@ -184,7 +184,7 @@ function cut({ room, store, acks, parts }, modes, less = () => true, newer = fal
     if (waits && images[k].between) count("between the log's sync and the next branches.bin");
     if (is?.some && !is.named) wrong.push('a record of the newer kind, without the MANIFEST naming it');
     if (is?.named) count(is.whole ? 'the first newer record is there' : is.torn ? 'only the front of the first newer record is there' : 'the MANIFEST names it, no newer record yet');
-    if (one.refuses) { if (mode === 'hole' && !wrong.length) { count('a hole: it refuses to open'); return; } wrong.push(`it refuses to open: ${one.refuses}`); }
+    if (one.refuses) { if (mode === 'hole' && !wrong.length) { count(`a hole: it refuses to open${/with valid records after it/.test(one.refuses) ? '' : `, for ANOTHER reason: ${one.refuses.replace(/\/\S+/g, 'PATH').replace(/\d+/g, 'N').slice(0, 160)}`}`); return; } wrong.push(`it refuses to open: ${one.refuses}`); }
     else if (one.fails) wrong.push(`it opens and can't be read: ${one.fails}`);
     else {
       const missing = done.slice(0, promised).filter(n => !one.ns.includes(n));
