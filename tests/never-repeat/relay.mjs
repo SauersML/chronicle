@@ -327,7 +327,8 @@ if (o.old) {
   for (const [name, then] of [['the first patched state', [['open'], ['patched'], ['set', 4], ['sync'], ['set', 2], ['put', 3], ['kill']]], ['the first ending', [['open'], ['end'], ['put', 3], ['sync'], ['put', 2], ['kill']]]]) {
     const run = record([began, then]), got = cut(run, ALL, undefined, true);
     report(name, got);
-    for (const part of ['the first newer record is there', 'only the front of the first newer record is there', 'the MANIFEST names it, no newer record yet']) if (!got.tally[part]) { say(`NO RESULT, ${name}: in no image ${part}`); red++; }
+    // Its front alone is what the round `torn at every byte` has, all of them, so these cuts by chance need not hit it.
+    for (const part of ['the first newer record is there', 'the MANIFEST names it, no newer record yet']) if (!got.tally[part]) { say(`NO RESULT, ${name}: in no image ${part}`); red++; }
     control(`${name}, no sync of the folder`, cut(run, ['lost', 'cut'], call => !(call.name === 'fsync' && nameIn(call) === run.store), true), /without the MANIFEST naming it/);
     report(`${name}, torn at every byte`, torn(run));
   }
