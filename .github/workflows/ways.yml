@@ -22,4 +22,4 @@ jobs:
         with: { node-version: '22.12.0' }
       - run: npm ci
       - run: npx napi build --platform --release --features napi-bindings
-      - run: cp try/.github/ways/*.mjs . && node ways.mjs
+      - run: cp try/.github/ways/*.mjs . && node ways2.mjs

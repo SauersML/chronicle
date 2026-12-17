@@ -1,5 +1,5 @@
 // One made-up life: yields each turn's last request sent, and how many bytes of it were new. Nothing in it is real.
-export function* life({ turns, full = 1_500_000, fold = 200_000, movingStart = false, images = false, marks = true }) {
+export function* life({ turns, full = 1_500_000, fold = 200_000, movingStart = false, images = false, marks = true, seed = 0, empty = false }) {
   let s = 20260101n;
   const next = () => {
     s ^= (s << 13n) & 0xffffffffffffffffn; s ^= s >> 7n; s ^= (s << 17n) & 0xffffffffffffffffn;
@@ -12,6 +12,8 @@ export function* life({ turns, full = 1_500_000, fold = 200_000, movingStart = f
 
   const system = text(20_000);
   const tools = Array.from({ length: 40 }, (_, i) => ({ name: `tool_${i}`, description: text(1_000), input_schema: { type: 'object', properties: { a: { type: 'string', description: text(300) } } } }));
+  // The same system prompt and tools for every seed; what is said differs.
+  s ^= BigInt(seed) * 0x9e3779b97f4a7c15n & 0xffffffffffffffffn;
   let rows = [], summaries = [], fresh = 0, day = 1;
   const add = (role, block) => { const row = { role, block, bytes: JSON.stringify(block).length }; fresh += row.bytes; return row; };
   const size = () => summaries.concat(rows).reduce((n, row) => n + row.bytes, 0);
@@ -25,7 +27,7 @@ export function* life({ turns, full = 1_500_000, fold = 200_000, movingStart = f
     }
     rows.push(add('assistant', { type: 'text', text: text(900) }));
   };
-  for (let i = 1; size() < full - fold; i++) turn(i);
+  if (!empty) for (let i = 1; size() < full - fold; i++) turn(i);
 
   const MARK = { cache_control: { type: 'ephemeral', ttl: '1h' } };
   for (let i = 0; i < turns; i++) {
