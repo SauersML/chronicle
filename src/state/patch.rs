@@ -7,6 +7,7 @@
 //!
 //! A step can also name bytes that an earlier record brought. The walk along
 //! the chain puts them into the patch (`with_text`), so nothing here meets one.
+//! It checks the steps' numbers there too, so the sums here can't overflow.
 
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
@@ -128,6 +129,14 @@ pub(crate) fn resolve(operations: Vec<StateOperation>) -> Result<Vec<StateOperat
 /// `patch`, which the record `own` holds, with the bytes in it that its steps
 /// name in earlier records.
 pub(crate) fn with_text(log: &RecordLog, own: RecordId, mut patch: Patch) -> Result<Patch> {
+    let len = |step: &PatchStep| match step {
+        PatchStep::Copy(from, len) => from.checked_add(*len).filter(|end| *end < INSERTED).map(|_| *len),
+        PatchStep::Insert(bytes) => Some(bytes.len() as u64),
+        PatchStep::From { len, .. } => Some(*len),
+    };
+    if patch.steps.iter().try_fold(0u64, |sum, step| sum.checked_add(len(step)?)) != Some(patch.len) {
+        return Err(StoreError::Corruption(format!("the steps of the patch in record {} can't give its value", own.0)));
+    }
     // Steps in a row often name one record.
     let mut last: Option<(RecordId, Vec<Vec<u8>>)> = None;
     for step in &mut patch.steps {
@@ -189,7 +198,7 @@ fn runs(patch: &Patch, inserted: &mut Vec<u8>) -> Result<Vec<Run>> {
         .steps
         .iter()
         .map(|step| match step {
-            PatchStep::Copy(from, len) => Ok(Run { from: *from & !INSERTED, len: *len }),
+            PatchStep::Copy(from, len) => Ok(Run { from: *from, len: *len }),
             PatchStep::Insert(bytes) => {
                 let from = INSERTED | inserted.len() as u64;
                 inserted.extend_from_slice(bytes);
@@ -412,9 +421,10 @@ mod tests {
         // A store puts each record it writes in the index, and an open those it lacks.
         let (log, _) = RecordLog::open_indexed(&path, dir.path().join("records.idx")).unwrap();
         let read = |log: &RecordLog, own: u64, steps: &[(u64, u32, u64, u64)]| {
+            let len = steps.iter().map(|step| step.3).sum();
             let steps = steps.iter().map(|&(id, item, at, len)| PatchStep::From { record: RecordId(id), item, at, len });
             let patch =
-                Patch { steps: steps.collect(), len: 0, crc32: 0, patch_sum: 0, patches: 1, item_count: None };
+                Patch { steps: steps.collect(), len, crc32: 0, patch_sum: 0, patches: 1, item_count: None };
             with_text(log, RecordId(own), patch).map(|patch| patch.steps)
         };
         let steps = read(&log, 6, &[(1, 0, 2, 3), (2, 0, 0, 6), (3, 1, 3, 3), (3, 0, 0, 5), (4, 0, 1, 5)]).unwrap();
@@ -445,6 +455,28 @@ mod tests {
         for (log, why) in [(&log, "Checksum"), (&wrong, "has record 1 at offset 0")] {
             let error = read(log, 6, &[(2, 0, 0, 6)]).unwrap_err().to_string();
             assert!(error.contains("record 6 takes bytes from record 2, ") && error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_patch_whose_steps_cannot_give_its_value_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = RecordLog::open(dir.path().join("records.log")).unwrap();
+        let read = |steps: Vec<PatchStep>, len: u64| {
+            with_text(&log, RecordId(7), Patch { steps, len, crc32: 0, patch_sum: 0, patches: 1, item_count: None })
+        };
+        let copy = PatchStep::Copy;
+        assert!(read(vec![copy(5, 3), PatchStep::Insert(b"ab".to_vec())], 5).is_ok());
+        for (steps, len) in [
+            (vec![copy(5, 3)], 4),
+            (vec![copy(INSERTED + 5, 3)], 3),
+            (vec![copy(INSERTED - 3, 3)], 3),
+            (vec![copy(u64::MAX, 2)], 2),
+            // These lengths add up to 2^64 + 1.
+            (vec![copy(0, INSERTED - 1), copy(0, INSERTED - 1), copy(0, 3)], 1),
+        ] {
+            let error = read(steps, len).unwrap_err().to_string();
+            assert!(error.contains("record 7 can't give its value"), "{error}");
         }
     }
 
