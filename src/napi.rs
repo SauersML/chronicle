@@ -975,6 +975,7 @@ impl JsStore {
         let store = self.get_store()?;
         Ok(store
             .get_records_by_type(&record_type)
+            .map_err(to_napi_error)?
             .into_iter()
             .map(|id| id.0.to_string())
             .collect())
@@ -2049,7 +2050,7 @@ impl JsStore {
         let id: u64 = record_id
             .parse()
             .map_err(|_| coded(ErrorCode::InvalidOperation, "Invalid record ID"))?;
-        let effects = store.index.get_caused_by(RecordId(id));
+        let effects = store.get_effects(RecordId(id)).map_err(to_napi_error)?;
         Ok(effects.iter().map(|id| id.0.to_string()).collect())
     }
 
@@ -2060,7 +2061,7 @@ impl JsStore {
         let id: u64 = record_id
             .parse()
             .map_err(|_| coded(ErrorCode::InvalidOperation, "Invalid record ID"))?;
-        let links = store.index.get_linked_to(RecordId(id));
+        let links = store.get_links_to(RecordId(id)).map_err(to_napi_error)?;
         Ok(links.iter().map(|id| id.0.to_string()).collect())
     }
 

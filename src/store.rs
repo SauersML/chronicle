@@ -572,7 +572,7 @@ impl Store {
         let mut on_missing_branches = 0u64;
         // Format features the replayed tail's operations need.
         let mut replayed_features = 0u64;
-        for offset in index.offsets_of_type_after("state_update", checkpoint) {
+        for offset in index.offsets_of_type_after("state_update", checkpoint)? {
             let record = log.read_at(offset)?;
             // Earlier releases let any append use this type, so a record
             // may not be a state update at all, whatever branch it names.
@@ -906,7 +906,7 @@ impl Store {
 
     /// Get a record by ID.
     pub fn get_record(&self, id: RecordId) -> Result<Option<Record>> {
-        let Some(offset) = self.index.get_offset_by_id(id) else {
+        let Some(offset) = self.index.get_offset_by_id(id)? else {
             return Ok(None);
         };
         let record = self.log.read_at(offset)?;
@@ -935,7 +935,7 @@ impl Store {
     /// record that fails to read returns its error, which doesn't name the
     /// ID; `get_record` on each ID finds which.
     pub fn get_records(&self, ids: &[RecordId]) -> Result<Vec<Option<Record>>> {
-        let offsets = self.index.get_offsets_by_id(ids);
+        let offsets = self.index.get_offsets_by_id(ids)?;
         let found: Vec<u64> = offsets.iter().flatten().copied().collect();
         let mut records = self.log.read_many_at(&found)?.into_iter();
         ids.iter()
@@ -952,7 +952,7 @@ impl Store {
 
     /// Get the IDs of a type's records across all branches, in ascending ID
     /// order, which is log order.
-    pub fn get_records_by_type(&self, record_type: &str) -> Vec<RecordId> {
+    pub fn get_records_by_type(&self, record_type: &str) -> Result<Vec<RecordId>> {
         self.index.get_by_type(record_type)
     }
 
@@ -968,16 +968,16 @@ impl Store {
         branch_id: BranchId,
         seq: Sequence,
     ) -> impl Iterator<Item = Result<(u64, Record)>> + '_ {
-        let offset = self
-            .index
-            .get_offset(branch_id, seq)
-            .unwrap_or(0);
-        self.log.iter_from(offset)
+        let (offset, failed) = match self.index.get_offset(branch_id, seq) {
+            Ok(offset) => (offset.unwrap_or(0), None),
+            Err(error) => (self.log.size(), Some(Err(error))),
+        };
+        failed.into_iter().chain(self.log.iter_from(offset))
     }
 
     /// Query records in a sequence range with efficient O(log n + k) lookup.
     ///
-    /// This uses the BTreeMap index to find records without scanning from the start.
+    /// This uses the record index to find records without scanning from the start.
     /// - `from`: Start sequence (inclusive), None for beginning
     /// - `to`: End sequence (inclusive), None for end
     /// - `limit`: Maximum records to return
@@ -1025,7 +1025,7 @@ impl Store {
             to,
             fetch_limit,
             reverse,
-        );
+        )?;
 
         // Read records and filter
         let mut records = Vec::with_capacity(limit);
@@ -3223,7 +3223,7 @@ impl Store {
         // branch point); every state then takes the walk. Tree states always
         // take it: their live `item_count` is an upper-bound estimate, and a
         // historical branch has always been given the exact entry count.
-        let at_offset = self.index.get_offset(parent.id, at);
+        let at_offset = self.index.get_offset(parent.id, at)?;
 
         // Rebuild the heads before creating the branch, so a chain error
         // cannot leave a half-populated branch behind.
@@ -3668,14 +3668,14 @@ impl Store {
     /// Get records that were caused by a given record (reverse lookup).
     ///
     /// Returns record IDs that have `record_id` in their `caused_by` field.
-    pub fn get_effects(&self, record_id: RecordId) -> Vec<RecordId> {
+    pub fn get_effects(&self, record_id: RecordId) -> Result<Vec<RecordId>> {
         self.index.get_caused_by(record_id)
     }
 
     /// Get records that link to a given record (reverse lookup).
     ///
     /// Returns record IDs that have `record_id` in their `linked_to` field.
-    pub fn get_links_to(&self, record_id: RecordId) -> Vec<RecordId> {
+    pub fn get_links_to(&self, record_id: RecordId) -> Result<Vec<RecordId>> {
         self.index.get_linked_to(record_id)
     }
 
@@ -4625,7 +4625,7 @@ mod tests {
         // What a kill leaves: the files as they are while the store is open.
         let killed = StoreConfig { path: dir.path().join("killed"), ..config.clone() };
         std::fs::create_dir(&killed.path).unwrap();
-        for file in ["MANIFEST", "records.log", "records.idx", "state.bin", "branches.bin"] {
+        for file in ["MANIFEST", "records.log", "records.idx", "records.rows", "state.bin", "branches.bin"] {
             std::fs::copy(config.path.join(file), killed.path.join(file)).unwrap();
         }
 

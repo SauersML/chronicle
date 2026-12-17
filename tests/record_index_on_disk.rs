@@ -1,5 +1,5 @@
-//! An open skips the part of the log that `records.idx` covers. Whatever
-//! happens to that file, a store answers as it would without it, and damage
+//! An open skips the part of the log that `records.idx` covers, and lookups
+//! read `records.rows`. Whatever happens to those files, a store answers as it would without it, and damage
 //! to an old record is an error where the record is read.
 
 use chronicle::{RecordId, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig, StoreError};
@@ -37,7 +37,7 @@ fn answers(store: &Store) -> (u64, Vec<RecordId>, Vec<(RecordId, Sequence)>, Opt
     let range = store.query_range(Some(Sequence(5)), None, 1000, true, None).unwrap();
     (
         store.stats().unwrap().record_count,
-        store.get_records_by_type("message"),
+        store.get_records_by_type("message").unwrap(),
         range.into_iter().map(|record| (record.id, record.sequence)).collect(),
         store.get_state("items").unwrap(),
     )
@@ -76,6 +76,15 @@ fn a_store_answers_the_same_with_without_or_with_a_damaged_index() {
         fs::write(&index, damaged).unwrap();
         assert_eq!(answers(&open(&path)), expected);
     }
+
+    let rows = path.join("records.rows");
+    let saved = fs::read(&rows).unwrap();
+    for damaged in [Vec::new(), saved[..saved.len() / 2].to_vec(), vec![0; saved.len()], vec![7; saved.len() * 2]] {
+        fs::write(&rows, damaged).unwrap();
+        assert_eq!(answers(&open(&path)), expected);
+    }
+    fs::remove_file(&rows).unwrap();
+    assert_eq!(answers(&open(&path)), expected);
 }
 
 #[test]
@@ -144,8 +153,9 @@ fn an_index_beside_an_older_copy_of_the_log_is_not_believed() {
     let expected = answers(&open(&older));
     fill(&open(&path), 60);
     // Restoring the older files leaves the newer index in place.
-    let newer_index = fs::read(path.join("records.idx")).unwrap();
-    fs::write(older.join("records.idx"), newer_index).unwrap();
+    for file in ["records.idx", "records.rows"] {
+        fs::copy(path.join(file), older.join(file)).unwrap();
+    }
     assert_eq!(answers(&open(&older)), expected);
 }
 
@@ -177,7 +187,7 @@ fn damage_to_an_old_record_is_an_error_where_it_is_read() {
     let path = dir.path().join("store");
     let store = open(&path);
     fill(&store, 100);
-    let ids = store.get_records_by_type("message");
+    let ids = store.get_records_by_type("message").unwrap();
     drop(store);
 
     let log = path.join("records.log");

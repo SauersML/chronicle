@@ -34,7 +34,7 @@ fn append(store: &Store, record_type: &str, i: u64) -> RecordId {
 /// The type's list is strictly ascending, and holds `expected` IDs.
 fn assert_ascending(store: &Store, record_type: &str, expected: usize) {
     let ids: Vec<u64> = store
-        .get_records_by_type(record_type)
+        .get_records_by_type(record_type).unwrap()
         .into_iter()
         .map(|id| id.0)
         .collect();
@@ -129,7 +129,7 @@ fn type_lists_ascend_after_a_torn_tail_issues_its_id_again() {
     let store = Store::open_or_create(config(&path)).unwrap();
     assert!(store.recovery().is_some(), "the torn tail was recovered");
     assert!(
-        !store.get_records_by_type("layout").contains(&newest_layout),
+        !store.get_records_by_type("layout").unwrap().contains(&newest_layout),
         "the torn record is gone"
     );
     assert!(store.get_record(newest_layout).unwrap().is_none());

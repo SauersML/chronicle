@@ -10,7 +10,11 @@
   - **Unchanged:** existing stores keep opening, and `records.log` keeps its
     format. Earlier releases ignore `records.idx` and open these stores.
 - **Rust callers:** `RecordLog::max_sequences` is gone, and so are
-  `RecordIndex::load` and `save`, which were deprecated and did nothing.
+  `RecordIndex::load` and `save`, which were deprecated and did nothing, and
+  `RecordIndex::new`, `rebuild_from_log`, `add` and `rebuild_causation_for`,
+  which only the store used. The index's lookups, and the store's
+  `get_records_by_type`, `get_effects` and `get_links_to`, return a `Result`,
+  because they read a file.
   `StoreError::ChecksumMismatch` has a new field `offset`, and `StoreStats` a
   new field `log_checked_from`.
   - **Migration:** `RecordIndex::max_sequence` gives a branch's highest

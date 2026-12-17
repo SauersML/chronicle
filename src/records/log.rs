@@ -224,13 +224,13 @@ impl RecordLog {
             Some(index) => {
                 // The scan saves rows, and only for records on the disk.
                 fsync(&file, None)?;
-                RecordIndex::load(index, file_size, |offset| {
+                RecordIndex::load(index, path, file_size, |offset| {
                     file.seek(SeekFrom::Start(offset))?;
                     let record = Self::read_record_bounded(&mut file, file_size - offset)?;
                     Ok((record, file.stream_position()?))
-                })?
+                })
             }
-            None => RecordIndex::new(path)?,
+            None => RecordIndex::in_memory(),
         };
 
         let checked_from = index.log_end();
@@ -733,7 +733,11 @@ impl RecordLog {
     ///
     /// Without `keep_payload` the payload is checked and left out, so a scan
     /// allocates nothing for it, however large it is.
-    fn read_record_inner<R: Read>(file: &mut R, bound: Option<u64>, keep_payload: bool) -> Result<Record> {
+    pub(super) fn read_record_inner<R: Read>(
+        file: &mut R,
+        bound: Option<u64>,
+        keep_payload: bool,
+    ) -> Result<Record> {
         #[cfg(test)]
         RECORD_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
 
@@ -1034,9 +1038,9 @@ impl RecordLog {
 const SCAN_BUFFER_BYTES: usize = if cfg!(test) { 61 } else { 4 << 20 };
 
 /// Counts bytes read, so a buffered pass knows each record's end offset.
-struct Counted<R> {
-    inner: R,
-    read: u64,
+pub(super) struct Counted<R> {
+    pub(super) inner: R,
+    pub(super) read: u64,
 }
 
 impl<R: Read> Read for Counted<R> {
