@@ -193,6 +193,13 @@ impl FieldIndexes {
         self.by_branch.remove(&branch);
     }
 
+    /// Remove the fields `branch` registered for the states that `ended` names.
+    pub(super) fn remove_ended(&mut self, branch: BranchId, ended: impl Fn(&str) -> bool) {
+        if let Some(fields) = self.by_branch.get_mut(&branch) {
+            fields.retain(|(state_id, _), _| !ended(state_id));
+        }
+    }
+
     /// Save which fields are registered, unless the file already holds them
     /// at `version`. Returns whether it encoded them.
     ///

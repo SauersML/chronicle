@@ -210,10 +210,20 @@ impl RecordLog {
         assert!(self.find.set(Box::new(find)).is_ok(), "a log finds its records in one way");
     }
 
+    /// Where the record `id` is, `None` if the log holds none.
+    pub(crate) fn place_of(&self, id: RecordId) -> Result<Option<u64>> {
+        self.find.get().ok_or(StoreError::NotInitialized)?(id)
+    }
+
+    /// The ID of the record at `offset`.
+    pub(crate) fn id_at(&self, offset: u64) -> Result<RecordId> {
+        let (head, _) = self.head_at(offset)?;
+        Ok(RecordId(u64::from_le_bytes(head[6..14].try_into().expect("eight bytes"))))
+    }
+
     /// The record `id`, `None` if the log holds none.
     pub(crate) fn read_by_id(&self, id: RecordId) -> Result<Option<Record>> {
-        let find = self.find.get().ok_or(StoreError::NotInitialized)?;
-        let Some(offset) = find(id)? else { return Ok(None) };
+        let Some(offset) = self.place_of(id)? else { return Ok(None) };
         let record = self.read_at(offset)?;
         if record.id != id {
             return Err(StoreError::Corruption(format!(
