@@ -96,13 +96,15 @@ for (let at = 0; at < log.length;) {
   at += 38; const type = log.toString('utf8', at + 2, at + 2 + log.readUInt16LE(at)); at += 2 + log.readUInt16LE(at) + 1;
   const size = log.readUInt32LE(at); at += 4; const from = at; at += size;
   at += 2 + 8 * log.readUInt16LE(at); at += 2 + 8 * log.readUInt16LE(at); at += 4;
-  let name = type;
+  let name = type, op = '';
   if (type === 'state_update') {
     const key = log.indexOf('state_id', from); if (key < 0 || key > from + 200) throw new Error(`no state's name: ${log.toString('latin1', from, from + 80)}`);
     const p = key + 8, c = log[p], short = (c & 0xe0) === 0xa0; if (!short && c !== 0xd9) throw new Error(`a name that starts with ${c}`);
     name = short ? log.toString('utf8', p + 1, p + 1 + (c & 31)) : log.toString('utf8', p + 2, p + 2 + log[p + 1]);
+    const o = log.indexOf('operation', p) + 9; if (o < p || o > p + 200 || log[o] !== 0x81) throw new Error(`no operation: ${log.toString('latin1', from, from + 200)}`);
+    op = log.toString('utf8', o + 2, o + 2 + (log[o + 1] & 31));
   }
-  records.push({ start, from, end: from + size, name });
+  records.push({ start, from, end: from + size, name, op });
 }
 const store = JsStore.open({ path: storePath });
 const entries = store.getStateJson('framework/inference-log');
@@ -118,7 +120,10 @@ const byState = {}; for (const r of records) (byState[r.name] ??= [0, 0]).forEac
 console.log(`log ${log.length} bytes, ${records.length} records, ${entries.length} log entries, ${bodies.wire.length} bodies in blobs`);
 console.log('states:', Object.entries(byState).sort((a, b) => b[1][1] - a[1][1]).slice(0, 14).map(([k, [n, b]]) => `${k} ${n} x, ${b} B`).join('; '));
 // What the inference log itself holds of small requests and answers must not count as found.
-for (const r of records) if (r.name === 'framework/inference-log') log.fill(0, r.from, r.end);
+const kept = {}, blank = {};
+for (const r of records) { const raw = r.name !== 'framework/inference-log' && ['Append', 'AppendMany', 'Edit'].includes(r.op), into = raw ? kept : blank; into[`${r.name} ${r.op}`] = (into[`${r.name} ${r.op}`] ?? 0) + r.end - r.from; if (!raw) log.fill(0, r.from, r.end); }
+const top = o => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 9).map(([k, n]) => `${k} ${n}`).join('; ');
+console.log('looked in:', top(kept)); console.log('left out: ', top(blank));
 
 const recordAt = place => { let a = 0, b = records.length; while (b - a > 1) { const m = (a + b) >> 1; if (records[m].start <= place) a = m; else b = m; } return a; };
 const kinds = [[/\/(thinking|signature)$/, 'thinking'], [/^\/system/, 'system prompt'], [/^\/tools/, 'tool definitions'], [/cache_control|cacheControl/, 'cache marks'], [/\/source\/data$|\/data$/, 'image'], [/\/input$/, 'tool input'], [/\/content\/\*\/content(\/\*\/text)?$/, 'tool result'], [/^\/messages\/\*\/content(\/\*\/text)?$/, 'text']];
@@ -140,7 +145,7 @@ for (const [form, list] of Object.entries(bodies)) {
     const tally = {}, from = {}, samples = {}; const total = [0, 0, 0], back = [0, 0, 0, 0, 0], used = new Set(); let copies = 0;
     const where = list.map(([, b]) => spans(b));
     for (const [k, s, e, kind, place] of found) {
-      total[kind] += e - s; if (kind === 0) { copies++; const r = records[recordAt(place)]; used.add(`${k} ${r.start}`); const far = list[k][0] - place; back[[2 ** 16, 2 ** 18, 2 ** 20, 2 ** 22, Infinity].findIndex(x => far <= x)] += e - s; from[r.name] = (from[r.name] ?? 0) + e - s; }
+      total[kind] += e - s; if (kind === 0) { copies++; const r = records[recordAt(place)]; used.add(`${k} ${r.start}`); const far = list[k][0] - place; back[[2 ** 16, 2 ** 18, 2 ** 20, 2 ** 22, Infinity].findIndex(x => far <= x)] += e - s; const w = `${r.name} ${r.op}`; from[w] = (from[w] ?? 0) + e - s; }
       let left = e - s;
       for (const [a, z, what] of where[k]) { const n = Math.min(e, z) - Math.max(s, a); if (n > 0) { (tally[what] ??= [0, 0, 0])[kind] += n; left -= n; if (kind === 2 && what !== 'image' && n > 3) (samples[what] ??= []).push([n, list[k][1].toString('utf8', Math.max(0, s - 25), Math.min(e, s + 70) + 15)]); } }
       if (left) (tally['JSON around'] ??= [0, 0, 0])[kind] += left;
