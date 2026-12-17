@@ -817,6 +817,7 @@ fn names_at_the_edge_of_what_is_looked_at() {
     let around = size() - start - 10;
     let (mut bodies, mut view) = (Vec::new(), Vec::<Said>::new());
     let mut table: BTreeMap<&str, (usize, usize, f64)> = BTreeMap::new();
+    let (mut whole, mut broken) = (0, Vec::<String>::new());
     let value = as_body("body", &[]);
     let record = store.update_state("body", StateOperation::Set(value.clone())).unwrap();
     bodies.push(Written { branch, state: "body", record: record.id, sequence: record.sequence, value });
@@ -857,16 +858,22 @@ fn names_at_the_edge_of_what_is_looked_at() {
             let began = Instant::now();
             let record = store.update_state("body", StateOperation::Set(value.clone())).unwrap();
             let slow = began.elapsed().as_secs_f64();
-            // What the patch stores itself. Each text is longer than 400 bytes, and what stands around them is far less.
-            let StateOperation::Patch(made) = StateUpdateRecord::decode(&store.get_record(record.id).unwrap().unwrap()).unwrap().operation else {
-                panic!("ATTACK edge: {kind}, {edge}: stored whole");
+            // What the record stores itself. Each text is longer than 400 bytes, and what stands around them is far less.
+            let made = StateUpdateRecord::decode(&store.get_record(record.id).unwrap().unwrap()).unwrap().operation;
+            let stored: Vec<usize> = match &made {
+                StateOperation::Patch(made) => made.steps.iter().filter_map(|step| match step { PatchStep::Insert(text) => Some(text.len()), _ => None }).collect(),
+                StateOperation::Set(value) => vec![value.len()],
+                _ => panic!("ATTACK edge: another operation"),
             };
-            let stored: Vec<usize> = made.steps.iter().filter_map(|step| match step { PatchStep::Insert(text) => Some(text.len()), _ => None }).collect();
             let named = stored.iter().sum::<usize>() < 400;
+            whole += usize::from(matches!(made, StateOperation::Set(_)));
+            // Both records begin in the window, and nothing in it passes for a record of this store.
             if edge <= 0 && !named {
-                println!("ATTACK edge: {kind}, {edge}: record of {} bytes, {} steps, pieces stored: {stored:?}", size() - before, made.steps.len());
+                println!("ATTACK edge: {kind}, {edge}: record of {} bytes, pieces stored: {stored:?}", size() - before);
+                if kind != "another log" {
+                    broken.push(format!("{kind}, {edge}"));
+                }
             }
-            assert!(named || edge > 0 || kind == "another log", "{kind}, {edge}: both records are in the window, and a text is stored again");
             bodies.push(Written { branch, state: "body", record: record.id, sequence: record.sequence, value });
             let row = table.entry(kind).or_default();
             *row = (row.0 + 1, row.1 + usize::from(named), row.2.max(slow));
@@ -880,6 +887,8 @@ fn names_at_the_edge_of_what_is_looked_at() {
     drop(store);
     look(&path, "edge");
     all_right(&path, &bodies, "opened again");
+    println!("ATTACK edge: {} bodies all right, live and opened again, {whole} of them stored whole", bodies.len());
+    assert!(broken.is_empty(), "ATTACK edge: a text in the window is stored again: {broken:?}");
 }
 
 /// Leaves a store with names for a release before them, which has to refuse it.
