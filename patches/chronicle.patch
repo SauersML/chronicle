@@ -15,18 +15,18 @@ index ab5beae..b39cd58 100644
  memmap2 = "0.9"
 diff --git a/changelog.d/number-digits.fixed.md b/changelog.d/number-digits.fixed.md
 new file mode 100644
-index 0000000..eefb3c9
+index 0000000..0f8db55
 --- /dev/null
 +++ b/changelog.d/number-digits.fixed.md
 @@ -0,0 +1,5 @@
 +- Fractional numbers come back as they were written. About one in ten was read
-+  as the number next to it, differing in the last digit or two (0.1 + 0.2, for
-+  example), in every JSON value the store returned, and a list stored the
-+  changed number in its next full copy. A value that a store has already
++  as the number next to it (0.09090909090909091 as
++  0.09090909090909093), in every JSON value the store returned, and a list
++  stored the changed number in its next full copy. A value that a store has already
 +  written again this way keeps the changed digit: what it was isn't recorded.
 diff --git a/tests/number_digits.rs b/tests/number_digits.rs
 new file mode 100644
-index 0000000..1caacc7
+index 0000000..2a2b21e
 --- /dev/null
 +++ b/tests/number_digits.rs
 @@ -0,0 +1,78 @@
@@ -49,7 +49,7 @@ index 0000000..1caacc7
 +        state ^= state << 17;
 +        state
 +    };
-+    let mut numbers = vec![0.1 + 0.2, f64::MIN_POSITIVE, 5e-324, f64::MAX, -0.0];
++    let mut numbers = vec![0.09090909090909091, f64::MIN_POSITIVE, 5e-324, f64::MAX, -0.0];
 +    while numbers.len() < COUNT {
 +        let unit = (next() >> 11) as f64 / (1u64 << 53) as f64;
 +        let number = match numbers.len() % 4 {

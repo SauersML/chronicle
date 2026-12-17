@@ -44,7 +44,7 @@ jobs:
       - if: '!cancelled()'
         run: |
           cargo test --test number_digits 2>&1 | tail -15
-          git stash push -q Cargo.toml && (cargo test --test number_digits 2>&1 | tail -15 || true); git stash pop -q && grep -n '^serde_json' Cargo.toml
+          git diff Cargo.toml > ../switch.diff && git checkout -q Cargo.toml && (cargo test --test number_digits 2>&1 | tail -15 || true); git apply ../switch.diff && grep -n '^serde_json' Cargo.toml
           cargo test --no-fail-fast 2>&1 | grep -E '^test .*FAILED|^error|panicked|test result|Running'
         shell: bash -eo pipefail {0}
         working-directory: ch
