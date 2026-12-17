@@ -283,8 +283,17 @@ fn a_list_copy_counts_as_a_full_snapshot() {
     assert!(store.get_chain_stats("s").unwrap().unwrap().has_full_snapshot);
     let main = store.get_compaction_stats("s").unwrap();
     assert!(main.last_full_snapshot_offset.is_some());
-    // A branch at an older moment finds the same copy, with the caches gone.
-    for (name, at, changes, len) in [("at the copy", copy.sequence, 0, 30), ("after it", after, 1, 33)] {
+    // A branch at an older moment finds the same copy, also from behind a newer one.
+    for (name, at, changes, len) in [
+        ("at the copy", copy.sequence, 0, 30),
+        ("after it", after, 1, 33),
+        ("at the copy, behind another", copy.sequence, 0, 30),
+        ("after it, behind another", after, 1, 33),
+    ] {
+        if name == "at the copy, behind another" {
+            store.compact_state("s").unwrap().unwrap();
+            append(&store, 40..45);
+        }
         store.create_branch_at(name, "main", at).unwrap();
         store.switch_branch(name).unwrap();
         let branch = store.get_compaction_stats("s").unwrap();
