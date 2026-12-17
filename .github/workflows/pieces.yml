@@ -27,7 +27,8 @@ jobs:
       - run: |
           git apply ../try/.github/pieces/framework.patch
           cp ../try/.github/pieces/first.mjs .
-          npm ci
+          npm install
+          npm ls @animalabs/chronicle
           npm run build
           mkdir made-up
           WORK_DIR="$PWD/made-up" node first.mjs
