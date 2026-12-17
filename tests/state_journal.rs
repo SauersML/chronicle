@@ -183,6 +183,7 @@ fn a_small_change_leaves_state_bin_alone() {
     assert!(whole.len() > 100_000, "{}", whole.len());
     let some = StateSelection { state_ids: vec!["state-7".into()], state_prefixes: vec![] };
     store.create_branch_with_states("small", None, &some).unwrap();
+    register(&store, "new", StateStrategy::Snapshot);
     set(&store, "state-3", "1");
     store.checkpoint().unwrap();
     let journal = read(dir.path(), "state.journal");
@@ -194,6 +195,8 @@ fn a_small_change_leaves_state_bin_alone() {
         let small = store.get_branch("small").unwrap().id;
         assert_eq!(store.get_state_on(small, "state-7").unwrap().unwrap(), b"0");
         assert_eq!(store.get_state_on(small, "state-3").unwrap(), None);
+        let again = StateRegistration { id: "new".into(), strategy: StateStrategy::Snapshot, initial_value: None };
+        assert!(matches!(store.register_state(again), Err(StoreError::StateExists(_))));
         store.sync().unwrap();
         store.checkpoint().unwrap();
     }

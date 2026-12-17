@@ -210,16 +210,17 @@ const READERS: usize = 8;
 
 /// Items side by side in a list that one read of the log takes.
 struct Part<'a> {
-    items: &'a [&'a Item],
+    /// Each with its index in the list.
+    items: &'a [(usize, &'a Item)],
     read: Range<u64>,
     /// Where they go, with a comma between them.
     into: &'a mut [u8],
 }
 
 /// How many of `items` one read takes from the first on, and what it reads.
-fn one_read(items: &[&Item]) -> (usize, Range<u64>) {
+fn one_read(items: &[(usize, &Item)]) -> (usize, Range<u64>) {
     let mut read = 0..0;
-    for (i, item) in items.iter().enumerate() {
+    for (i, (_, item)) in items.iter().enumerate() {
         let Item::Logged { offset, len, .. } = item else { continue };
         let end = offset + u64::from(*len);
         if read.is_empty() {
@@ -242,14 +243,14 @@ impl Part<'_> {
             log.ok_or(StoreError::NotInitialized)?.read_range(self.read.start, buffer)?;
         }
         let mut to = 0;
-        for item in self.items {
+        for (index, item) in self.items {
             let bytes = match item {
                 Item::Held(bytes) => &bytes[..],
+                Item::Lost { at } => return Err(StoreError::DamagedItem { index: *index, offset: *at }),
                 Item::Logged { offset, len, crc } => {
                     let bytes = &buffer[(offset - self.read.start) as usize..][..*len as usize];
-                    let got = crc32fast::hash(bytes);
-                    if got != *crc {
-                        return Err(StoreError::ChecksumMismatch { expected: *crc, got, offset: None });
+                    if crc32fast::hash(bytes) != *crc {
+                        return Err(StoreError::DamagedItem { index: *index, offset: *offset });
                     }
                     bytes
                 }
@@ -268,6 +269,8 @@ pub(super) enum Item {
     /// CRC-32 when the record was read. Nothing rewrites a record.
     Logged { offset: u64, len: u32, crc: u32 },
     Held(Arc<[u8]>),
+    /// Named by a table that is damaged. The log holds the table at `at`.
+    Lost { at: u64 },
 }
 
 impl Item {
@@ -275,6 +278,7 @@ impl Item {
         match self {
             Item::Logged { len, .. } => *len as usize,
             Item::Held(bytes) => bytes.len(),
+            Item::Lost { .. } => 0,
         }
     }
 }
@@ -401,6 +405,54 @@ impl StateItems {
         Ok(Some(item))
     }
 
+    /// The items at `indexes`, `None` for one past the end. Read in the order
+    /// the log has them.
+    pub(super) fn get_many(&self, indexes: &[usize]) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut wanted: Vec<(usize, &Item)> = indexes.iter().filter_map(|&i| Some((i, self.item(i)?))).collect();
+        wanted.sort_by_key(|(i, item)| (if let Item::Logged { offset, .. } = item { *offset } else { 0 }, *i));
+        wanted.dedup_by_key(|(i, _)| *i);
+        let mut text = Vec::new();
+        let spans = self.read_items(&wanted, &mut text)?;
+        let found: HashMap<usize, Range<usize>> = wanted.iter().map(|(i, _)| *i).zip(spans).collect();
+        Ok(indexes.iter().map(|i| found.get(i).map(|span| text[span.clone()].to_vec())).collect())
+    }
+
+    /// The items that read, as a JSON array, and the indexes of the others.
+    pub(crate) fn undamaged(&self) -> Result<(Vec<u8>, Vec<usize>)> {
+        let mut json = vec![b'['];
+        let mut damaged = Vec::new();
+        let mut add = |start: usize, end: usize| {
+            let before = json.len();
+            match self.read_into(start, end, &mut json) {
+                Ok(_) => {
+                    json.push(b',');
+                    Ok(true)
+                }
+                Err(StoreError::DamagedItem { .. }) => {
+                    json.truncate(before);
+                    Ok(false)
+                }
+                Err(error) => Err(error),
+            }
+        };
+        for start in (0..self.len).step_by(CHUNK) {
+            let end = (start + CHUNK).min(self.len);
+            if add(start, end)? {
+                continue;
+            }
+            for index in start..end {
+                if !add(index, index + 1)? {
+                    damaged.push(index);
+                }
+            }
+        }
+        if json.len() > 1 {
+            json.pop();
+        }
+        json.push(b']');
+        Ok((json, damaged))
+    }
+
     /// Items `start..end`, clamped to the length, as a JSON array.
     pub fn to_json(&self, start: usize, end: usize) -> Result<Vec<u8>> {
         let mut json = vec![b'['];
@@ -446,10 +498,15 @@ impl StateItems {
     /// Append items `start..end`, clamped to the length, to `text` with commas
     /// between them. Returns where each one is in it.
     pub(super) fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
+        self.read_items(&(start..).zip(self.entries(start, end)).collect::<Vec<_>>(), text)
+    }
+
+    /// `read_into` for any items, each with its index.
+    fn read_items(&self, items: &[(usize, &Item)], text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
         let mut to = text.len();
-        let spans: Vec<Range<usize>> = self
-            .entries(start, end)
-            .map(|item| {
+        let spans: Vec<Range<usize>> = items
+            .iter()
+            .map(|(_, item)| {
                 let span = to..to + item.len();
                 to = span.end + 1;
                 span
@@ -460,7 +517,6 @@ impl StateItems {
         text.resize(to, b',');
 
         // The items by what one read of the log takes.
-        let items: Vec<&Item> = self.entries(start, end).collect();
         let mut parts: Vec<Part> = Vec::new();
         let mut rest = &mut text[from..];
         let mut first = 0;

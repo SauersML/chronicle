@@ -128,12 +128,14 @@ impl List<'_> {
             for table in side_by_side {
                 let bytes;
                 (bytes, rest) = rest.split_at(table.len as usize);
-                let got = crc32fast::hash(bytes);
-                if got != table.crc {
-                    return Err(StoreError::ChecksumMismatch { expected: table.crc, got, offset: None });
-                }
                 let count = CHUNK.min(self.count - blocks.len() * CHUNK);
-                blocks.push((*table, table.items(bytes, count).ok_or_else(unreadable)?));
+                let items = if crc32fast::hash(bytes) == table.crc {
+                    table.items(bytes, count).ok_or_else(unreadable)?
+                } else {
+                    // Only these items are lost, and the list says so when one is read.
+                    vec![Item::Lost { at: table.at }; count]
+                };
+                blocks.push((*table, items));
             }
         }
         Ok(blocks)
@@ -185,12 +187,13 @@ enum Entry<'a> {
     New(&'a [u8]),
 }
 
-impl<'a> From<&'a Item> for Entry<'a> {
-    fn from(item: &'a Item) -> Self {
-        match item {
+impl<'a> Entry<'a> {
+    fn of((index, item): (usize, &'a Item)) -> Result<Self> {
+        Ok(match item {
             Item::Logged { offset, len, crc } => Entry::Logged { offset: *offset, len: *len, crc: *crc },
             Item::Held(bytes) => Entry::New(bytes),
-        }
+            Item::Lost { at } => return Err(StoreError::DamagedItem { index, offset: *at }),
+        })
     }
 }
 
@@ -204,13 +207,13 @@ impl Writer {
         self.count += count;
     }
 
-    fn block<'a>(&mut self, items: impl Iterator<Item = Entry<'a>>) {
+    fn block<'a>(&mut self, items: impl Iterator<Item = Result<Entry<'a>>>) -> Result<()> {
         let start = self.tables.len();
         // Where an item right behind the last one would stand, in the log and
         // in `new`. A comma is between them.
         let mut next = [0u64; 2];
         for item in items {
-            let (own, offset, len, crc) = match item {
+            let (own, offset, len, crc) = match item? {
                 Entry::Logged { offset, len, crc } => (0, offset, len, crc),
                 Entry::New(bytes) => {
                     if !self.new.is_empty() {
@@ -231,6 +234,7 @@ impl Writer {
         let table = &self.tables[start..];
         put(&mut self.blocks, (table.len() as u64) << 1 | 1);
         self.blocks.extend_from_slice(&crc32fast::hash(table).to_le_bytes());
+        Ok(())
     }
 
     fn len(&self) -> usize {
@@ -254,7 +258,7 @@ pub(crate) fn snapshot(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<
     for (block, table) in items.blocks() {
         match table {
             Some(table) => copy.keep(table, block.len()),
-            None => copy.block(block.iter().map(Entry::from)),
+            None => copy.block((copy.count..).zip(block).map(Entry::of))?,
         }
     }
     Ok(Some(copy.finish(Copied::Snapshot)))
@@ -309,7 +313,7 @@ pub(crate) fn list_copy(
                 }
                 match old.blocks().nth(i) {
                     Some((items, Some(table))) if items.len() == block.len() => copy.keep(table, block.len()),
-                    Some((items, _)) => copy.block(items[..block.len()].iter().map(Entry::from)),
+                    Some((items, _)) => copy.block((start..).zip(&items[..block.len()]).map(Entry::of))?,
                     None => return Ok(None),
                 }
                 continue;
@@ -342,9 +346,9 @@ pub(crate) fn list_copy(
             return Ok(None);
         }
         copy.block(block.iter().zip(&found).map(|(value, found)| match found.and_then(|i| old.item(i)) {
-            Some(item) => Entry::from(item),
-            None => Entry::New(value),
-        }));
+            Some(item) => Entry::of((start, item)),
+            None => Ok(Entry::New(value)),
+        }))?;
     }
     Ok((copy.len() < text.len()).then(|| copy.finish(copied)))
 }

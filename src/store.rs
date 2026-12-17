@@ -2222,6 +2222,24 @@ impl Store {
             .get_state_items_by_ordinal(branch_id, state_id, ordinals)
     }
 
+    /// What is left of a list with damaged items: those that read, as a JSON
+    /// array, and the indexes of the others. Any other read that includes a
+    /// damaged item fails with [`StoreError::DamagedItem`], which names it.
+    /// `None` where the state has no value or isn't a list.
+    pub fn get_undamaged_items(&self, state_id: &str) -> Result<Option<(Vec<u8>, Vec<usize>)>> {
+        self.get_undamaged_items_on(self.branches.current_id(), state_id)
+    }
+
+    /// `get_undamaged_items` against the given branch.
+    pub fn get_undamaged_items_on(
+        &self,
+        branch_id: BranchId,
+        state_id: &str,
+    ) -> Result<Option<(Vec<u8>, Vec<usize>)>> {
+        self.branch_by_id(branch_id)?;
+        self.state.get_state_items(branch_id, state_id)?.map(|items| items.undamaged()).transpose()
+    }
+
     /// Get the last N items from an AppendLog state.
     ///
     /// Reads back from the head only as far as it needs, decoding each

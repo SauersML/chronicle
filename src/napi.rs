@@ -347,7 +347,7 @@ pub struct JsStoreConfig {
 #[napi(object)]
 pub struct JsStateRegistration {
     pub id: String,
-    pub strategy: String, // "snapshot" | "append_log"
+    pub strategy: String, // "snapshot" | "append_log" | "list"
     pub delta_snapshot_every: Option<i64>,
     pub full_snapshot_every: Option<i64>,
     pub initial_value: Option<Buffer>,
@@ -426,6 +426,15 @@ pub struct JsIndexEqQuery {
 pub struct JsValueCount {
     pub value: String,
     pub count: u32,
+}
+
+/// What `getUndamagedItems` returns.
+#[napi(object)]
+pub struct JsUndamagedItems {
+    /// The items that read, as a JSON array.
+    pub items: Buffer,
+    /// The indexes of the others.
+    pub damaged: Vec<i64>,
 }
 
 /// State info returned to JavaScript.
@@ -1767,6 +1776,20 @@ impl JsStore {
                 .transpose()
             })
             .collect()
+    }
+
+    /// What is left of a list with damaged items: those that read, as a JSON
+    /// array, and the indexes of the others. Any other read that includes a
+    /// damaged item throws `ChecksumMismatch` and names it. `null` where the
+    /// state has no value or isn't a list.
+    #[napi]
+    pub fn get_undamaged_items(&self, state_id: String) -> Result<Option<JsUndamagedItems>> {
+        let (store, branch) = self.target()?;
+        let found = store.get_undamaged_items_on(branch, &state_id).map_err(to_napi_error)?;
+        Ok(found.map(|(items, damaged)| JsUndamagedItems {
+            items: items.into(),
+            damaged: damaged.into_iter().map(|index| index as i64).collect(),
+        }))
     }
 
     /// Get the last N items from an AppendLog state.
