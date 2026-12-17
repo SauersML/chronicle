@@ -2293,7 +2293,8 @@ impl StateManager {
             )));
         }
         saved.deleted = needed.deleted;
-        saved.needed = (needed.number, needed.end);
+        // A kill may have come before `branches.bin` named the state.bin here.
+        saved.needed = (needed.number, needed.end).max((saved.number, 0));
         if saved.reach() >= saved.needed {
             return Ok(());
         }

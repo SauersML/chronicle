@@ -448,6 +448,32 @@ fn a_lost_last_line_is_noticed_unless_the_log_gives_it_back() {
     assert_eq!(read(&path, "state.bin"), read(&updated, "state.bin"), "all of it went to one journal");
 }
 
+/// A kill between a new `state.bin` and `branches.bin` leaves one that nothing
+/// names. The store goes on with it, so from the next save on it can't be lost.
+#[test]
+fn a_state_bin_that_a_kill_left_is_named_by_the_next_save() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    set(&store, "state-1", "1");
+    store.checkpoint().unwrap();
+    let before = read(&path, "branches.bin");
+    register(&store, "list", StateStrategy::List);
+    store.checkpoint().unwrap();
+    let copy = killed(&path, &dir.path().join("copy"));
+    fs::write(copy.join("branches.bin"), before).unwrap();
+
+    let store = Store::open(config(&copy)).unwrap();
+    set(&store, "state-1", "2");
+    store.checkpoint().unwrap();
+    drop(store);
+    for file in ["state.bin", "state.journal"] {
+        fs::rename(copy.join(file), copy.join(format!("moved-{file}"))).unwrap();
+    }
+    let refused = Store::open(config(&copy)).err().expect("a store without its state files opened");
+    assert!(matches!(refused, StoreError::MixedFiles(_)), "{refused}");
+}
+
 #[test]
 fn files_that_dont_belong_together_are_refused() {
     let dir = TempDir::new().unwrap();
