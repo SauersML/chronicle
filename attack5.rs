@@ -937,3 +937,37 @@ fn headers_under_a_saved_index() {
     assert!(fs::metadata(path.join("records.idx")).is_ok_and(|file| file.len() > 0), "the premise: a saved index");
     crate::header::attack(&path, "whole values, saved index", &mut die, 100, until, &|_, _| {});
 }
+
+/// Read times alone: a body after 200 patches, with the index in memory and after the store was closed and opened again.
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn read_times() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let written = long_chain(dir.path(), 200, 7, 2_000);
+    for name in ["plain", "names"] {
+        let path = dir.path().join(name);
+        // Without its files, an open reads the log and keeps the index in memory.
+        for file in ["records.idx", "records.rows"] {
+            drop(fs::remove_file(path.join(file)));
+        }
+        for how in ["index in memory", "closed once and opened again"] {
+            let store = open(&path);
+            let index: Vec<u64> = ["records.idx", "records.rows"].iter().map(|file| fs::metadata(path.join(file)).map_or(0, |file| file.len())).collect();
+            let time = |body: &Written| {
+                let began = Instant::now();
+                assert!(store.get_state_at_record("body", body.record).unwrap() == body.value);
+                began.elapsed().as_secs_f64() * 1000.0
+            };
+            let very_first = time(&written[199]);
+            let middle = |n: usize| {
+                let mut times: Vec<f64> = (0..15).map(|_| time(&written[n])).collect();
+                times.sort_by(f64::total_cmp);
+                times[7]
+            };
+            println!(
+                "ATTACK read times, {name}, {how} (index files {index:?} B): very first read {very_first:.1} ms; then after 1 patch {:.1}, 100 patches {:.1}, 199 patches {:.1} ms",
+                middle(1), middle(100), middle(199)
+            );
+        }
+    }
+}
