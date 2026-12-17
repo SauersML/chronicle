@@ -1,11 +1,11 @@
-name: ended states in the list, and a first start (throwaway)
+name: endings that cost the same however many there are (throwaway)
 on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
 concurrency: { group: ts-changes, cancel-in-progress: false }
 jobs:
   tables:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -15,20 +15,22 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
       - if: '!cancelled()'
-        name: build our chronicle line with the patch
+        name: build our chronicle line, long lists, and both patches
         working-directory: chron
         timeout-minutes: 12
         run: |
-          git checkout -q 3a1d13b08b46c85feeb77610c0a5dcbba40c0e36 && git log -1 --format=%H && git apply ../patches/list-ended.patch
-          npm install --no-audit --no-fund > /dev/null && npm run build > ../chron.log 2>&1 || { tail -30 ../chron.log; exit 1; }
+          git checkout -q 7f0b99f9649fc383be4b560d82213202b668afb6 && git log -1 --format=%H && for each in long-lists list-ended endings-in-order; do git apply ../patches/$each.patch; done
+          npm install --no-audit --no-fund > /dev/null && npm run build > ../chron.log 2>&1 || { grep -A 14 -E "^(error|warning)" ../chron.log | head -120; exit 1; }
+          grep -A 8 "^warning" ../chron.log | head -30 || true
       - if: '!cancelled()'
         name: chronicle's tests around it
         working-directory: chron
-        timeout-minutes: 14
+        timeout-minutes: 18
         run: |
           node --test tests/ended-list.test.mjs tests/state-catalog.test.mjs tests/selective-lineage.test.mjs > ../node.log 2>&1 || red=1
           grep -E "^# (tests|pass|fail)|not ok|error:|expected|actual" ../node.log | head -40
-          cargo test --release --test ended_states --test selective_fork 2>&1 | tail -40
+          cargo test --lib --test ended_states --test selective_fork --test state_journal --test field_index_registrations --test branch_state_isolation --test crash_state_recovery --test convert > ../rust.log 2>&1 || red=1
+          grep -E "^(test result|error|failures:)|FAILED|panicked| left:| right:" ../rust.log | cut -c1-240 | head -60
           exit ${red:-0}
       - if: '!cancelled()'
         name: build the framework with the change
@@ -56,12 +58,30 @@ jobs:
         working-directory: af
         timeout-minutes: 8
         run: |
-          node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/ephemeral-usage.test.js dist/test/repeated-agent-names.test.js dist/test/config-switches.test.js dist/test/presentation-mandatory.test.js dist/test/state-scaling.test.js dist/test/state-scaling-e2e.test.js > ../OURS.log 2>&1 && echo "OURS GREEN" || { echo "OURS RED"; red=1; }
+          node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/ephemeral-usage.test.js dist/test/repeated-agent-names.test.js > ../OURS.log 2>&1 && echo "OURS GREEN" || { echo "OURS RED"; red=1; }
           grep -E '^# (tests|pass|fail|skipped)' ../OURS.log; grep -E -A 40 '^ *not ok' ../OURS.log | cut -c1-240 | head -120 || true
           exit ${red:-0}
       - if: '!cancelled()'
-        name: the first start with finished subagents left over
+        name: the first start with thousands of finished subagents left over
         working-directory: af
-        timeout-minutes: 14
+        timeout-minutes: 20
         run: |
-          cp -f ../patches/first-start.mjs dist/test/first-start.mjs && node dist/test/first-start.mjs
+          cp -f ../patches/first-start.mjs dist/test/first-start.mjs && node dist/test/first-start.mjs 2> ../first.err || red=1
+          grep -v -E "operator-log|dendrite|message-store" ../first.err | head -20 || true
+          exit ${red:-0}
+      - if: '!cancelled()'
+        name: the list's test is red with the ending's strategy
+        working-directory: chron
+        timeout-minutes: 6
+        run: |
+          sed -i 's/store.state.get_strategy(&state.id).or(state.strategy)/state.strategy/' src/napi.rs && git diff --stat
+          npm run build > ../old.log 2>&1 || { tail -20 ../old.log; exit 1; }
+          if node --test tests/ended-list.test.mjs > ../old-list.log 2>&1; then echo "GREEN without the repair: the test proves nothing"; exit 1; fi
+          grep -E "^# (tests|pass|fail)|holds now" ../old-list.log | head -5
+      - name: the full suite on our chronicle line, if all of that is green
+        working-directory: af
+        timeout-minutes: 15
+        run: |
+          node scripts/test-as-ci.mjs > ../WITH.log 2>&1 && echo "WITH GREEN" || { echo "WITH RED"; red=1; }
+          grep -E '^# (tests|pass|fail|skipped)|^ *not ok|^::error|^ +(error|expected|actual): ' ../WITH.log | cut -c1-300 | head -80 || true
+          exit ${red:-0}

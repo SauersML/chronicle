@@ -11,10 +11,10 @@ index d80e727..94384f8 100644
 +  `listStates(true)` gives them too. A store that never calls it is unchanged; after the
    first call, earlier releases refuse to open the store.
 diff --git a/src/napi.rs b/src/napi.rs
-index f25a7c2..684d364 100644
+index 70be49d..468f17e 100644
 --- a/src/napi.rs
 +++ b/src/napi.rs
-@@ -1831,8 +1831,9 @@ impl JsStore {
+@@ -1859,8 +1859,9 @@ impl JsStore {
      /// (`<namespace>/<other>/<name>`) stay. The ended ones leave `state.bin`, which
      /// every sync writes whole, and keep their values and history: reads,
      /// earlier moments and branches answer as before. A later write goes on
@@ -26,7 +26,7 @@ index f25a7c2..684d364 100644
      /// Releases without this method refuse to open the store afterwards.
      #[napi]
      pub fn end_states(&self, namespace: String) -> Result<i64> {
-@@ -2000,42 +2001,43 @@ impl JsStore {
+@@ -2028,42 +2029,47 @@ impl JsStore {
          Ok(result)
      }
  
@@ -81,7 +81,11 @@ index f25a7c2..684d364 100644
 +            let (strategy, head) = (store.state.get_strategy(&id), store.state.get_head(branch_id, &id));
 +            (id, strategy, head)
 +        });
-+        let ended = ended.into_iter().map(|state| (state.id, state.strategy, state.head));
++        let ended = ended.into_iter().map(|state| {
++            // Registered again since, it may have got another strategy.
++            let strategy = store.state.get_strategy(&state.id).or(state.strategy);
++            (state.id, strategy, state.head)
++        });
 +        Ok(ended
 +            .chain(registered)
 +            .map(|(id, strategy, head)| JsStateInfo {
@@ -104,10 +108,10 @@ index f25a7c2..684d364 100644
              .collect())
      }
 diff --git a/src/state/manager.rs b/src/state/manager.rs
-index f817c95..b94427f 100644
+index 365e7f5..cb36c7b 100644
 --- a/src/state/manager.rs
 +++ b/src/state/manager.rs
-@@ -1928,18 +1928,20 @@ impl StateManager {
+@@ -1926,18 +1926,20 @@ impl StateManager {
          self.field_indexes.write().remove_ended(branch_id, |id| namespace_of(id) == Some(namespace));
      }
  
@@ -132,7 +136,7 @@ index f817c95..b94427f 100644
      pub(crate) fn ended_after(&self, branch_id: BranchId, at: Sequence) -> Result<Vec<EndedState>> {
          match self.ending_list(branch_id)? {
              Some(list) => self.newest_ended(branch_id, list.after(at.0), |_| true),
-@@ -1947,21 +1949,21 @@ impl StateManager {
+@@ -1945,21 +1947,21 @@ impl StateManager {
          }
      }
  
@@ -161,10 +165,10 @@ index f817c95..b94427f 100644
  
 diff --git a/tests/ended-list.test.mjs b/tests/ended-list.test.mjs
 new file mode 100644
-index 0000000..b0ec153
+index 0000000..3367125
 --- /dev/null
 +++ b/tests/ended-list.test.mjs
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,50 @@
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
 +import { mkdtempSync } from 'node:fs';
@@ -202,11 +206,16 @@ index 0000000..b0ec153
 +  assert.deepEqual(job(), second);
 +  assert.deepEqual(job(true), all);
 +
++  // A program that starts again gives a state its strategy anew.
++  store.updateStateStrategy({ id: 'job/1/note', strategy: 'patch' });
++  const now = all.map(([id, strategy, items]) => [id, id === 'job/1/note' ? 'patch' : strategy, items]);
++  assert.deepEqual(job(true), now, 'the strategy that holds now, not the one at the end');
++
 +  // On another branch the states of job 2 go on, so their ids stay registered.
 +  store.createBranch('side');
 +  store.endStates('job/2');
-+  assert.deepEqual(job(true), all);
++  assert.deepEqual(job(true), now);
 +  store.appendToStateJson('job/1/log', { n: 3 });
-+  const longer = all.map(([id, strategy, items]) => [id, strategy, id === 'job/1/log' ? 3 : items]);
++  const longer = now.map(([id, strategy, items]) => [id, strategy, id === 'job/1/log' ? 3 : items]);
 +  assert.deepEqual(job(true), longer, 'one that a write took up again');
 +});

@@ -1,14 +1,16 @@
 diff --git a/changelog.d/end-agent-tables.changed.md b/changelog.d/end-agent-tables.changed.md
 new file mode 100644
-index 00000000..055b82cb
+index 00000000..fa4a4a00
 --- /dev/null
 +++ b/changelog.d/end-agent-tables.changed.md
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,11 @@
 +- With a chronicle that has `endStates`, the tables of an agent that has ended
 +  and had a namespace of its own leave the store's checkpoint. It kept the 11
 +  to 15 tables of every subagent for good and is written whole at every save.
-+  The first start ends those of all earlier subagents too. They read as
-+  before, the store search finds them, and a resumed agent goes on from them.
++  The first start ends those of all earlier subagents and conversation agents
++  too, which can take some seconds where there are many thousands. They read
++  as before, the store search finds them, and a resumed agent goes on from
++  them.
 +  - **Going back:** updating chronicle alone turns this on, at the next start
 +    or the first subagent that finishes. A chronicle without `endStates` then
 +    refuses to open the store. The converter of the newer chronicle writes a
@@ -80,7 +82,7 @@ index 00000000..8c00731b
 +  return (store as unknown as { listStates(ended: boolean): StateInfo[] }).listStates(true);
 +}
 diff --git a/src/framework.ts b/src/framework.ts
-index 478b60a0..cbc8602d 100644
+index 478b60a0..b26d3292 100644
 --- a/src/framework.ts
 +++ b/src/framework.ts
 @@ -241,6 +241,7 @@ import { coverTest, covers, readMarkThrough, type MarkedRow, type ReadMark } fro
@@ -91,16 +93,27 @@ index 478b60a0..cbc8602d 100644
  
  /** An MCPL tool call refused because its server isn't in the registry: one
   *  closed for good, one removed, or one whose connect failed without
-@@ -12136,7 +12137,7 @@ export class AgentFramework {
+@@ -12136,14 +12137,15 @@ export class AgentFramework {
      if (problem === 'not a record') throw refuse(`are ${jsonKind(usage)}, not a usage record`);
      if (problem === 'totals') throw refuse(`are a record whose totals aren't token counts`);
      if (problem === 'byAgent') throw refuse(`are a record whose byAgent isn't a list`);
 -    const states = new Set(this.store.listStates().map((state) => state.id));
-+    const states = new Set(allTables(this.store).map((state) => state.id));
++    // Listed only for a name that isn't configured: the list holds the tables of every subagent there ever was.
++    let listed: Set<string> | undefined;
++    const inStore = (id: string): boolean => (listed ??= new Set(allTables(this.store).map((state) => state.id))).has(id);
      const persistent = (name: string): boolean => configured.includes(name) ||
-       states.has(`agents/${name}/context`) || states.has(`conversations/${name}/context`);
+-      states.has(`agents/${name}/context`) || states.has(`conversations/${name}/context`);
++      inStore(`agents/${name}/context`) || inStore(`conversations/${name}/context`);
      this.usageTracker = new UsageTracker({
-@@ -13972,6 +13973,7 @@ export class AgentFramework {
+       emitTrace: (e: UsageUpdatedEvent) => this.emitTrace({ ...e }),
+       restored: usage as PersistedUsageState,
+-      wasEphemeral: (name) =>
+-        (states.has(`subagent/${name}/context`) || name === EPHEMERAL_USAGE_NAME) && !persistent(name),
++      wasEphemeral: (name) => !persistent(name) && (name === EPHEMERAL_USAGE_NAME || inStore(`subagent/${name}/context`)),
+     });
+   }
+ 
+@@ -13972,6 +13974,7 @@ export class AgentFramework {
          record.orphaned?.reason ?? parent.ended?.reason ?? 'stopped',
        );
      }
@@ -108,7 +121,7 @@ index 478b60a0..cbc8602d 100644
    }
  
    /** An agent whose spawner has ended, and its first adoption candidate, are told; the trace says so. */
-@@ -14023,6 +14025,35 @@ export class AgentFramework {
+@@ -14023,6 +14026,36 @@ export class AgentFramework {
      this.store.appendToStateJson(AGENT_REGISTRY_ENDED_ID, record);
    }
  
@@ -127,8 +140,9 @@ index 478b60a0..cbc8602d 100644
 +   * At a start, once the configured agents are back and what the restart cut
 +   * off is settled: end the tables of finished agents that the store still
 +   * holds in its saves, because they ended before it could, or because a late
-+   * write or a crash left them there. `subagent/` is told by its name, since
-+   * the oldest have no record any more. An agent in use keeps its own.
++   * write or a crash left them there. Subagents and conversation agents are
++   * told by their namespace, since the oldest have no record any more. An
++   * agent in use keeps its own.
 +   */
 +  private endLeftoverTables(): void {
 +    const held = namespacesHeld(this.store);
@@ -137,14 +151,14 @@ index 478b60a0..cbc8602d 100644
 +    const finished = new Set(this.registry.endedHistory().map((record) => record.ownSlot?.namespace));
 +    for (const namespace of held) {
 +      if (inUse.has(namespace)) continue;
-+      if (namespace.startsWith('subagent/') || finished.has(namespace)) endTables(this.store, namespace);
++      if (/^(subagent|conversations)\//.test(namespace) || finished.has(namespace)) endTables(this.store, namespace);
 +    }
 +  }
 +
    /**
     * A requested change was put back in the registry's memory: the recovery
     * files, each written before the branch-local store, are rewritten from it
-@@ -14338,6 +14369,7 @@ export class AgentFramework {
+@@ -14338,6 +14371,7 @@ export class AgentFramework {
      }
  
      for (const mail of this.registry.listMail()) this.deliverHeldMail(mail);
@@ -152,7 +166,7 @@ index 478b60a0..cbc8602d 100644
    }
  
    /**
-@@ -14881,6 +14913,8 @@ export class AgentFramework {
+@@ -14881,6 +14915,8 @@ export class AgentFramework {
          // The identity ends with its run. Whatever it spawned is settled by
          // the registry's rules (attention tenants end, task work is orphaned).
          this.settleEndedAgent(this.registry.end(agent.name, run.endReason ?? 'failed', run.endedBy, { record: true }));
@@ -162,7 +176,7 @@ index 478b60a0..cbc8602d 100644
      }
    }
 diff --git a/test/dendrite-lifecycle.test.ts b/test/dendrite-lifecycle.test.ts
-index e72ee9bb..4969aa73 100644
+index e72ee9bb..07797271 100644
 --- a/test/dendrite-lifecycle.test.ts
 +++ b/test/dendrite-lifecycle.test.ts
 @@ -16,6 +16,7 @@ import {
@@ -189,7 +203,7 @@ index e72ee9bb..4969aa73 100644
      });
      frameworks.push(framework);
      return framework;
-@@ -841,6 +843,86 @@ describe('Dendrite restart', () => {
+@@ -841,6 +843,88 @@ describe('Dendrite restart', () => {
      );
    });
  
@@ -223,13 +237,15 @@ index e72ee9bb..4969aa73 100644
 +
 +    failing = false;
 +    framework = undefined;
-+    // A subagent from before the registry, which has no record of it.
-+    store.registerState({ id: 'subagent/old/messages', strategy: 'append_log' });
-+    store.appendToStateJson('subagent/old/messages', { text: 'long ago' });
++    // From before the registry, which has no record of them.
++    for (const old of ['subagent/old', 'conversations/old']) {
++      store.registerState({ id: `${old}/messages`, strategy: 'append_log' });
++      store.appendToStateJson(`${old}/messages`, { text: 'long ago' });
++    }
 +    for (const start of ['the next start', 'the one after it']) {
 +      const again = await process(new GateModule(), { subconscious });
 +      assert.ok(again.getAgent('Subconscious'), `premise: it is back at ${start}`);
-+      assert.deepEqual(namespaces(), ['subagent/job', 'subagent/old'], `${start}: no resident's, and none that is in use again`);
++      assert.deepEqual(namespaces(), ['conversations/old', 'subagent/job', 'subagent/old'], `${start}: no resident's, and none that is in use again`);
 +      await again.stop();
 +    }
 +  });
