@@ -2019,6 +2019,31 @@ impl JsStore {
         Ok(state.map(Buffer::from))
     }
 
+    /// Get the value a state had right after one of its changes, named by the
+    /// `id` of its record, which `setState` and the other changes return.
+    /// The read starts at that record. So it takes as long for an old change
+    /// as for a new one, and damage in a newer record doesn't reach it, while
+    /// `getStateAt` comes from the newest one.
+    /// Throws `InvalidOperation` unless the record is a change of this state
+    /// and the current branch sees it: it's one of its own, or was written on
+    /// a branch it comes from, before they parted. A branch made without the
+    /// state sees those too. A record from beyond a branch that has been
+    /// deleted is refused as well, since nothing says any more where they
+    /// parted. Throws `RecordNotFound` if no record has this ID, and
+    /// `Corruption`, which names the record, where damage keeps the value from
+    /// being read.
+    #[napi]
+    pub fn get_state_at_record(&self, state_id: String, record_id: String) -> Result<Buffer> {
+        let (store, branch) = self.target()?;
+        let id: u64 = record_id
+            .parse()
+            .map_err(|_| coded(ErrorCode::InvalidOperation, "Invalid record ID"))?;
+        let state = store
+            .get_state_at_record_on(branch, &state_id, RecordId(id))
+            .map_err(to_napi_error)?;
+        Ok(state.into())
+    }
+
     /// Get state as JSON at a specific sequence (historical access).
     #[napi]
     pub fn get_state_json_at(
