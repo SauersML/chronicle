@@ -136,6 +136,9 @@ struct Unsynced {
 #[cfg(test)]
 thread_local! {
     static OPEN_FSYNC_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// How long the log was that this thread last fsynced.
+    static FSYNCED_LEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl RecordLog {
@@ -504,7 +507,14 @@ impl RecordLog {
         if OPEN_FSYNC_FAILURES.with(|failures| failures.replace(failures.get().saturating_sub(1)) > 0) {
             return Err(std::io::Error::other("injected fsync failure"));
         }
-        file.sync_all()
+        Self::sync_all(file)
+    }
+
+    fn sync_all(file: &File) -> std::io::Result<()> {
+        file.sync_all()?;
+        #[cfg(test)]
+        FSYNCED_LEN.set(file.metadata()?.len());
+        Ok(())
     }
 
     /// fsync the log file.
@@ -517,7 +527,7 @@ impl RecordLog {
                 return Err(std::io::Error::other("injected fsync failure"));
             }
         }
-        file.sync_all()
+        Self::sync_all(file)
     }
 
     /// Peek the record id the next `append` will assign, without consuming it.
@@ -1450,6 +1460,29 @@ mod tests {
         *log.fsync_failures.lock() = 1;
         log.sync().unwrap();
         assert_eq!(*log.fsync_failures.lock(), 1, "it asked for an fsync");
+    }
+
+    #[test]
+    fn a_sync_covers_what_another_handle_wrote_before_the_open() {
+        let dir = TempDir::new().unwrap();
+        for (indexed, torn) in [(false, ""), (false, "REC\0torn"), (true, ""), (true, "REC\0torn")] {
+            let path = dir.path().join(format!("{indexed} {}", torn.len()));
+            FSYNCED_LEN.set(0);
+            let writer = RecordLog::open(&path).unwrap();
+            append_byte(&writer, 1).unwrap();
+            let size = writer.size();
+            assert!(size > 0 && FSYNCED_LEN.get() == 0, "the premise: written, and never synced");
+            OpenOptions::new().append(true).open(&path).unwrap().write_all(torn.as_bytes()).unwrap();
+
+            let log = if indexed {
+                RecordLog::open_indexed(&path, path.with_extension("idx")).unwrap().0
+            } else {
+                RecordLog::open(&path).unwrap()
+            };
+            log.sync().unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+            assert_eq!(FSYNCED_LEN.get(), size, "indexed: {indexed}, torn: {torn:?}");
+        }
     }
 
     #[test]
