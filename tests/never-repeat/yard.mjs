@@ -477,6 +477,9 @@ async function power(images, plain) {
         if (!refuses) count('power', result.behind ? 'of the opened ones, the newest record number is below the promised one' : 'of the opened ones, NO lower record number');
         if (!noticed) { missed++; say(`MISSED power ${detail}`); }
       }
+      if (result.tells) { count('power', `it says that something saved is missing, and promised bytes are ${gone ? 'gone' : 'NOT gone'}`); if (!gone) say(`SAYS MISSING without a loss: power ${detail}: ${result.tells}`); }
+      else if (gone && !/^it does not open/.test(result.bad ?? '')) count('power', 'promised bytes are gone, it opens and says nothing');
+      if (other) { const [here, there] = [result, other].map(one => !/^it does not open/.test(one.bad ?? '')); if (here !== there) { count('power', here ? 'opens here, refused by the other package' : 'refused here, opens in the other package'); say(`ONE OPENS, ONE REFUSES: power ${detail}: ${(here ? other : result).bad.slice(0, 200)}`); } }
       if (!compare('power', result, other, detail)) return;
       if (mode === 'hole' && result.bad?.startsWith('it does not open')) { count('power', 'a hole: it refuses to open'); return; }
       note('power', result, detail);

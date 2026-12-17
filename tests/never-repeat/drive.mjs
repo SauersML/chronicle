@@ -246,7 +246,7 @@ export function acknowledged(lines) {
 /** The check, and beside it a second witness that reads no state: by how much the newest record number of all branches lies below the promised one. */
 export async function check(params) {
   const seen = {}, result = await checked(params, seen);
-  return { ...result, ...(seen.behind > 0 && { behind: seen.behind }), ...(seen.entriesGone && { entriesGone: seen.entriesGone }), ...(seen.unreadable?.length && { unreadable: seen.unreadable }) };
+  return { ...result, ...(seen.behind > 0 && { behind: seen.behind }), ...(seen.tells && { tells: seen.tells }), ...(seen.entriesGone && { entriesGone: seen.entriesGone }), ...(seen.unreadable?.length && { unreadable: seen.unreadable }) };
 }
 async function checked({ module, store: path, config, acks, lines = readFileSync(acks, 'utf8').split('\n').filter(Boolean), history = 12, power = false }, seen) {
   const JsStore = load(module);
@@ -256,6 +256,8 @@ async function checked({ module, store: path, config, acks, lines = readFileSync
     return said.synced < 0 && !said.opened ? { unborn: error.message } : { bad: `it does not open: ${error.message}` };
   }
   try {
+    // A build may say by itself that something saved is missing.
+    seen.tells = store.recovery?.()?.missing;
     const listed = store.listBranches(), names = listed.map(one => one.name).sort();
     seen.behind = Math.max(0, ...[...said.seqs].filter(([i]) => i <= said.synced).map(([, seq]) => seq)) - Math.max(0, ...listed.map(one => Number(one.head)));
     const found = {};
