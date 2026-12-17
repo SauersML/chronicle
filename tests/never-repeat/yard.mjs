@@ -182,6 +182,8 @@ async function damage() {
 // ---- kills ----
 const tally = {}, bad = [], where = {};
 let silent = 0, missed = 0;
+/** Rounds that checked less than they were asked to. They prove nothing, so they may not end green. */
+const tooFew = [];
 const proven = { message: 0, entry: 0 };
 /** In how many images the log alone held a promise of each kind. What never rested on it can't go missing with it. */
 const rested = { message: 0, entry: 0 };
@@ -419,7 +421,9 @@ async function kills() {
     return;
   }
   if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost && !missed ? 0 : 1; }
-  else { say(lost ? `K: ${lost} BAD` : 'K: always opened, nothing synced was missing'); if (lost || missed) process.exitCode = 1; }
+  else { say(lost ? `K: ${lost} BAD` : tooFew.length ? 'K: NO RESULT, too little was checked' : 'K: always opened, nothing synced was missing'); if (lost || missed) process.exitCode = 1; }
+  for (const one of tooFew) say(`TOO FEW CASES, ${one}`);
+  if (tooFew.length) process.exitCode = 1;
 }
 
 /** A power loss keeps what was synced and any part of the rest. The images come from a recording of the writer's calls. */
@@ -441,7 +445,7 @@ async function power(images, plain) {
     // The stretch that matters: somebody was told "saved", the log alone holds it, and nothing has synced the log since.
     const look = { root: store, acks, line: line => { if (line.startsWith('s ')) open = syncs.lone[told++]; }, at: (_, i, name, on) => { last = i; if (['fsync', 'fdatasync'].includes(name) && on.endsWith('/records.log')) open = false; if (open) exposed.push(i); } };
     try { follow(calls, look); } catch (error) { say(`power: NOT COVERED: ${error.message}`); return; }
-    const many = Math.min(60, images - n * 60);
+    const many = Math.min(60, images - (n - Number(o.first)) * 60);
     say(`life ${n}: ${exposed.length} of ${last + 1} calls lie in the stretch in which only the log holds what was promised`);
     // As many again in that stretch, since chance alone seldom gets there. The first ones stay where they always were.
     const chosen = new Map([...(exposed.length ? Array.from({ length: many }, (_, j) => [exposed[Math.floor(rand('exposed', n, j) * exposed.length)], 60 + j]) : []), ...Array.from({ length: many }, (_, j) => [Math.floor(rand('image', n, j) * last), j])]);
@@ -522,6 +526,8 @@ async function power(images, plain) {
     }));
     wipe(record);
   }
+  // Two cuts may fall on the same call and count once.
+  if (!((tally.power?.images ?? 0) >= images * 0.9)) { tooFew.push(`power: ${tally.power?.images ?? 0} images instead of at least ${images}`); }
   say(`power: ${Object.entries(tally.power ?? {}).map(([name, n]) => `${name} ${n}`).join(', ')}`);
 }
 

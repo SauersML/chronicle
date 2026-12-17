@@ -4,9 +4,12 @@
 //   bun host-start.mjs --host=<...> --dir=<...> --watchdog=300 --gib=4 --slow=10
 // The second form fills the log first and limits how fast the host can read it, so that its first big read is still
 // going on when a watchdog that waits 300 s for an answer kills it. It then counts how long the next starts take.
+//   bun host-start.mjs --host=<...> --dir=<...> --empty
+// The third form asks whether a host starts on a store whose last record stops in its head, with zeros behind it, as a power
+// cut can leave it: once for every journal that the framework loads, and first with the zeros alone, which must not matter.
 // Every host here is one this script started, on a made-up store of its own, against the fake provider below.
 import { spawn, spawnSync } from 'node:child_process';
-import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, truncateSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { connect } from 'node:net';
@@ -29,6 +32,14 @@ if (process.argv[2] === '--read') {
   console.log(JSON.stringify({ ids, messages, summaries: lists('summaries').map(list => list.map(slim)), chunks: lists('chunks').map(list => list.map(slim)) }));
   store.close();
   process.exit(0);
+}
+if (process.argv[2] === '--half') {
+  // One more record that nobody syncs, and then the process is gone, as if the power had failed.
+  const store = chronicleOf(process.argv[3]).open({ path: process.argv[4] });
+  store.sync();
+  console.log(statSync(join(process.argv[4], 'records.log')).size);
+  store.appendJson(process.argv[5], { made: 'up' });
+  process.kill(process.pid, 'SIGKILL');
 }
 if (process.argv[2] === '--fill') {
   const store = chronicleOf(process.argv[3]).open({ path: process.argv[4] });
@@ -79,7 +90,7 @@ await new Promise(done => server.listen(0, '127.0.0.1', done));
 const recipe = join(base, 'recipe.json');
 writeFileSync(recipe, JSON.stringify({ name: 'Start test', agent: { name: 'agent', provider: 'openai-compatible', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'zz-model', systemPrompt: 'made-up words', maxTokens: 1000, contextBudgetTokens: 20_000,
   strategy: { type: 'autobiographical', compressionModel: 'zz-summary', headWindowTokens: 0, recentWindowTokens: 600, targetChunkTokens: 200, mergeThreshold: 3 } },
-  modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false } }));
+  modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: process.argv.includes('--empty') } }));
 
 const until = async (what, check, limit = 60_000) => { for (const end = Date.now() + limit; Date.now() < end; await sleep(10)) { const got = await check(); if (got) return got; } throw new Error(`timed out: ${what}`); };
 const running = new Set();
@@ -161,6 +172,41 @@ function judge(data, where, { whole = false } = {}) {
   if (wrong) note('BAD messages are missing or doubled', `${where}: ${wrong}`); else note(`ok, all messages, ${where.replace(/ \(.*/, '')}`);
   if (whole) { const bad = faults(got); if (bad.length) note('BAD the memories disagree after a clean stop', `${where}: ${bad.length}, ${bad.slice(0, 3).join('; ')}`); else note('ok, the memories agree after a clean stop'); }
   return got;
+}
+
+if (process.argv.includes('--empty')) {
+  const data = join(base, 'data');
+  let host = launch(data);
+  said(`a new host answers after ${await host.answers()} ms`);
+  for (let i = 0; i < 4; i++) await host.turn();
+  await sleep(1500);
+  await host.stop();
+  const dist = join(root, 'node_modules/@animalabs/agent-framework/dist/src');
+  const types = readdirSync(dist, { recursive: true }).filter(name => name.endsWith('.js')).flatMap(name => [...readFileSync(join(dist, name), 'utf8').matchAll(/const \w+_RECORD_TYPE = ['"]([^'"]+)['"]/g)].map(one => one[1]));
+  if (types.length < 3) throw new Error(`premise: the framework's journals were not found: ${types}`);
+  said(`the framework's journals: ${types.join(', ')}`);
+  let n = 0;
+  for (const type of [null, ...types]) {
+    const own = join(base, `own-${n++}`), name = type ?? 'zeros alone, the control';
+    clone(data, own);
+    const store = storeOf(own), log = join(store, 'records.log');
+    const { signal, stdout, stderr } = spawnSync('bun', [me, '--half', root, store, type ?? 'made-up/journal'], { encoding: 'utf8' });
+    if (signal !== 'SIGKILL') throw new Error(`premise: the last write: ${stderr.slice(-400)}`);
+    const synced = Number(stdout.trim()), size = statSync(log).size, bytes = readFileSync(log);
+    if (bytes.toString('latin1', synced, synced + 4) !== 'REC\0' || size <= synced) throw new Error(`premise: one record behind byte ${synced} of ${size}`);
+    truncateSync(log, type ? synced + 40 + bytes.readUInt16LE(synced + 38) : synced);
+    truncateSync(log, size + 5000);
+    host = launch(own);
+    const what = {};
+    try { what.starts = `answers after ${await host.answers(90_000)} ms`; } catch (error) { what.starts = `DOES NOT START: ${error.message.slice(-900)}`; }
+    if (what.starts.startsWith('answers')) try { await host.turn(); what.model = 'a message reaches the model and is answered'; } catch (error) { what.model = `NO MODEL CALL: ${error.message.slice(0, 200)}`; }
+    await host.kill();
+    said(`${name}: ${what.starts}; ${what.model ?? 'no message was tried'}`);
+    const words = readFileSync(`${own}.out`, 'utf8').split('\n').filter(line => /JSON|journal|error|unreadable|refus/i.test(line)).slice(0, 12);
+    for (const line of words) said(`    it says: ${line.slice(0, 400)}`);
+    if (!type && !what.model?.startsWith('a message')) { said('CONTROL FAILED: with zeros alone it has to start and to answer'); process.exit(1); }
+  }
+  process.exit(0);
 }
 
 const data = join(base, 'data');

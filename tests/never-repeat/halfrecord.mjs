@@ -175,7 +175,9 @@ if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state'
 }
 
 // The images of real recordings that a power-cut round kept: the same check by every build, before and after the cut.
-if (o.kept) for (const image of existsSync(o.kept) ? readdirSync(o.kept) : []) {
+const images = o.kept && existsSync(o.kept) ? readdirSync(o.kept) : [];
+if (o.kept && !images.length) { say('NO RESULT: there is no kept image to look at'); red++; }
+for (const image of images) {
   const from = join(o.kept, image), { heard, config, result } = JSON.parse(readFileSync(join(from, 'readers.json'), 'utf8'));
   const log = readFileSync(join(from, 'store', 'records.log')), all = records(log), last = all.at(-1);
   say(`\n=== ${image}: ${all.length} whole records. The last one: type ${last.type || '(none)'}, content ${last.length} bytes, begins at ${last.at}; the log is ${log.length} bytes. Then: ${JSON.stringify(result.unreadable ?? result.bad ?? 'right')}`);
