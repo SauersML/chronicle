@@ -350,6 +350,36 @@ fn a_copy_that_differs_never_becomes_a_store() {
 }
 
 #[test]
+fn a_last_record_that_lost_its_payload_is_cut_from_the_copy_too() {
+    let dir = TempDir::new().unwrap();
+    let [from, copy, again] = ["from", "copy", "again"].map(|name| dir.path().join(name));
+    fill(&open(&from).unwrap());
+    let moments = every_moment(&from);
+    open(&from).unwrap().append(RecordInput::json("note", &[1, 2]).unwrap()).unwrap();
+    // A power cut brought it back as zeros, from its payload's length on.
+    let path = from.join("records.log");
+    let mut log = fs::read(&path).unwrap();
+    let at = log.windows(4).rposition(|bytes| bytes == b"REC\0").unwrap();
+    log.truncate(at + 38 + 2 + "note".len() + 1);
+    log.extend([0; 4 + 2 + 2 + 4]);
+
+    fs::write(&path, [&log[..], &[0; 30]].concat()).unwrap();
+    assert!(convert(&from, &again, PATCHES).is_err());
+    assert!(open(&again).is_err(), "a copy that stopped isn't a store");
+
+    fs::write(&path, &log).unwrap();
+    let before = bytes(&from);
+    convert(&from, &copy, PATCHES).unwrap();
+    assert!(before == bytes(&from), "the store is only read");
+    for path in [&from, &copy] {
+        assert!(open(path).unwrap().recovery().is_some());
+        assert!(moments == every_moment(path));
+    }
+    convert(&from, &again, PATCHES).unwrap();
+    assert!(moments == every_moment(&again));
+}
+
+#[test]
 fn a_copy_is_made_beside_a_writer_goes_on_after_a_stop_and_is_no_store_until_it_is_whole() {
     let dir = TempDir::new().unwrap();
     let [first, whole, patches] = ["first", "whole", "patches"].map(|name| dir.path().join(name));
