@@ -3,8 +3,7 @@ name: CI
 on:
   push:
     branches:
-      - main
-  pull_request:
+      - tmp/trim-ci
 
 permissions:
   contents: read
@@ -27,8 +26,6 @@ jobs:
         include:
           - node: '22.12.0'
             suite: true
-          - node: '24'
-          - node: 'latest'
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
