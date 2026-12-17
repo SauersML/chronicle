@@ -29,6 +29,13 @@ def records(log):
         yield at, named, spot + 4, bytes(log[at + 40:named]), ident, sequence, length, struct.unpack_from('<I', log, spot)[0]
         at = spot + 4
 
+def unfinished(log, one):
+    """Empty, where no empty content can be: JSON and MessagePack (0 and 1) have none, nor has a change of a state. An empty raw
+    record (2) can be meant, unless zeros go on behind it."""
+    _, named, end, kind, _, _, length, checksum = one
+    if length or checksum or any(log[named + 1:end]): return False
+    return log[named] != 2 or kind == b'state_update' or (end < len(log) and zeros(log, end))
+
 def zeros(log, begin):
     return all(not any(log[at:at + (1 << 20)]) for at in range(begin, len(log), 1 << 20))
 
@@ -44,9 +51,9 @@ def main():
         many, empty, last = 0, [], None
         for one in records(log):
             many += 1; last = one
-            if one[6] == 0 and one[7] == 0 and not any(log[one[1]:one[2]]): empty.append(one)
+            if unfinished(log, one): empty.append(one)
         size = len(log)
-        if not empty: print(f'NO: {many} records, and none of them is empty. This is not that case.'); return 1
+        if not empty: print(f'NO: {many} records, and none of them is unfinished. This is not that case.'); return 1
         begin, named, end, kind, ident, sequence, _, _ = empty[-1]
         print(f'record {ident} (number {sequence}, type {kind.decode(errors="replace")!r}) at byte {begin} has no content')
         if empty[-1] is not last or not zeros(log, end):

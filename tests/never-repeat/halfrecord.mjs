@@ -62,6 +62,11 @@ if (process.argv[2] === '--write') {
   if (last === 'a whole state') store.setStateJson('whole', { n: 'last', text: 'made up '.repeat(9) });
   process.kill(process.pid, 'SIGKILL');
 }
+if (process.argv[2] === '--later') {
+  const store = load(process.argv[3]).open({ path: process.argv[4] });
+  store.appendJson(JOURNAL, { n: 'later', text: 'later' }); store.sync(); store.close();
+  process.exit(0);
+}
 if (process.argv[2] === '--look') {
   const JsStore = load(process.argv[3]);
   writeFileSync(process.argv[5], JSON.stringify(readFileSync(process.argv[4], 'utf8').split('\n').filter(Boolean).map(path => look(JsStore, path))));
@@ -95,7 +100,7 @@ if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state'
   if (record.at !== promised || record.end !== log.length) throw new Error(`premise: one record behind the sync, ${promised}, ${JSON.stringify(record)}, ${log.length}`);
   const body = record.named - record.at + 5;
   say(`\n=== the last record is ${last}, never synced: ${log.length - promised} bytes, its type ends at byte ${record.named - record.at}, its content begins at ${body}`);
-  const spots = Array.from({ length: body + 12 }, (_, n) => n);
+  const spots = Array.from({ length: body + 12 }, (_, n) => n), older = [];
   for (const [name, where] of builds) {
     const paths = spots.map(n => {
       const path = join(DIR, `${name}-${n}`);
@@ -125,7 +130,7 @@ if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state'
     const hit = seen.map((one, n) => (one.journal?.includes('UNREADABLE') || one.empty ? n : -1)).filter(n => n >= 0);
     const after = { fresh: [], opened: [], 'went on': [] }, said = {};
     for (const n of hit) for (const state of ['fresh', 'opened', 'went on']) {
-      const path = join(DIR, `${name}-${n}-${state.replace(' ', '-')}`);
+      const path = join(DIR, `${name}-${n}-try-${state.replace(' ', '-')}`);
       if (state === 'fresh') { cpSync(store, path, { recursive: true }); truncateSync(join(path, 'records.log'), promised + n); truncateSync(join(path, 'records.log'), log.length + 5000); } else cpSync(state === 'opened' ? `${paths[n]}-opened` : paths[n], path, { recursive: true });
       const cut = tail(path, state === 'went on' ? '--hide' : '--cut'), word = cut.stdout.includes('CUT:') ? 'cuts' : cut.stdout.includes('HIDDEN:') ? 'hides' : cut.stdout.includes('NO:') ? 'says NO' : `FAILS ${cut.stderr.slice(-200)}`;
       said[`${state}: ${word}`] = (said[`${state}: ${word}`] ?? 0) + 1;
@@ -136,10 +141,19 @@ if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state'
       said[`${state}, then opened: right`] = good;
       if (good < list.length) { red++; const one = clean.find(each => each.refuses || each.fails || each.loads?.startsWith('STOPS') || !each.journal.startsWith(right.journal) || (!more && each.empty)) ?? clean[0]; say(`${name}: ${state}, cut, but then: ${JSON.stringify(one).slice(0, 400)}`); }
     }
+    // A store that the first build opened and wrote on has the unfinished record in its middle. The others have to open it, and all behind it stays.
+    if (where === builds[0][1]) for (const n of hit) { const path = join(DIR, `older-${n}`); cpSync(paths[n], path, { recursive: true }); older.push(path); }
+    else if (older.length) {
+      const copies = older.map((from, n) => { const path = join(DIR, `${name}-older-${n}`); cpSync(from, path, { recursive: true }); return path; });
+      const seen = looks(where, copies), kept = seen.filter(one => !one.refuses && !one.fails && one.journal.replace(/ ?UNREADABLE \(\d+ bytes\)/g, '') === `${right.journal} later` && JSON.parse(one.messages).length === 6 && one.later?.journal.endsWith('later later'));
+      say(`${name}: ${kept.length} of ${seen.length} stores that ${builds[0][0]} opened and wrote on open, with everything in them`);
+      if (kept.length < seen.length) { red++; say(`FAILS there: ${JSON.stringify(seen.find(one => !kept.includes(one))).slice(0, 500)}`); }
+    }
     if (hit.length) say(`${name}: the tool on these ${hit.length}: ${JSON.stringify(said)}`);
     for (const path of readdirSync(DIR)) if (path.startsWith(`${name}-`)) gone(join(DIR, path));
   }
   gone(store);
+  for (const path of older) gone(path);
 }
 
 // The images of real recordings that a power-cut round kept: the same check by every build, before and after the cut.
@@ -147,10 +161,13 @@ if (o.kept) for (const image of existsSync(o.kept) ? readdirSync(o.kept) : []) {
   const from = join(o.kept, image), { heard, config, result } = JSON.parse(readFileSync(join(from, 'readers.json'), 'utf8'));
   const log = readFileSync(join(from, 'store', 'records.log')), all = records(log), last = all.at(-1);
   say(`\n=== ${image}: ${all.length} whole records. The last one: type ${last.type || '(none)'}, content ${last.length} bytes, begins at ${last.at}; the log is ${log.length} bytes. Then: ${JSON.stringify(result.unreadable ?? result.bad ?? 'right')}`);
-  for (const [name, where] of builds) for (const cut of [false, true]) {
+  for (const [name, where] of builds) for (const way of ['as it was left', '--cut', '--hide']) {
     const path = join(DIR, 'image');
     cpSync(join(from, 'store'), path, { recursive: true });
-    const word = cut ? tail(path, '--cut').stdout.trim().split('\n').at(-1) : 'as it was left';
+    // Hiding is for a store that went on: it is opened and written to first.
+    const cut = way !== 'as it was left';
+    if (way === '--hide') { const went = run(process.execPath, [me, '--later', where, path]); if (went.status !== 0) { red++; say(`${name}: FAILS to go on: ${went.stderr.slice(-400)}`); } }
+    const word = `${way === '--hide' ? 'after it went on, ' : ''}${cut ? tail(path, way).stdout.trim().split('\n').at(-1) : way}`;
     const params = join(DIR, 'params.json');
     writeFileSync(params, JSON.stringify({ module: where, store: path, config, acks: '', lines: heard, power: true }));
     const got = run(process.execPath, ['--max-old-space-size=8000', o.drive, 'check', params]);
