@@ -470,6 +470,16 @@ try {
   assert.equal(copy.kind, 'List', 'the premise: the store ends with a list copy');
   bothToolsStop(inPlaces, 'a list copy', `of kind List at offset ${copy.record}, `);
   if (process.platform !== 'win32') refuses(inPlaces, 'a store with a list copy', 'MANIFEST names format features');
+  const patched = join(scratch, 'patched');
+  const table = JsStore.create({ path: patched });
+  table.registerState({ id: WHOLE, strategy: 'patch' });
+  const rows = Array.from({ length: 100 }, (_, n) => `a row of some length ${n}`);
+  for (const last of [1, 2]) table.setStateJson(WHOLE, { rows, last });
+  table.close();
+  const patch = updates(patched).at(-1);
+  assert.equal(patch.kind, 'Patch', 'the premise: the store ends with a patch');
+  bothToolsStop(patched, 'a patch', `of kind Patch at offset ${patch.record}, `);
+  if (process.platform !== 'win32') refuses(patched, 'a store with a patch', 'MANIFEST names format features');
   const unread = 'Field';
   assert.ok(unread in notRead, `the premise: tools/chronicle_payload.py names ${unread} as not read`);
   const firstSetting = held.find(({ state }) => state === 'settings');
