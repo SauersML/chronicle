@@ -6,7 +6,7 @@ const sumOf = blob => (blob ? hash(blob) : 'missing');
 export const lostBlobs = (store, model) => model.blobs.filter(one => sumOf(store.getBlob(one.hash)) !== one.sum).length;
 
 export function judge(store, config) {
-  const { model, inflight } = replay(config);
+  const { model, inflight, skipped } = replay(config);
   const { shows, heads, found } = observed(store, config, inflight?.i);
   const recovered = store.recovery?.() ?? null;
   const without = difference(expected(model, inflight?.i), shows);
@@ -24,8 +24,8 @@ export function judge(store, config) {
   const blobs = lostBlobs(store, model);
   if (blobs) return { wrong: `${blobs} blobs are missing` };
   // The states of a crowd are not in `shows`, so a set in flight is looked for here.
-  let crowd = crowdFaults(store, config, seen);
-  if (crowd && inflight?.op.kind === 'tint' && !crowdFaults(store, config, apply(model, inflight.op, {}))) { crowd = null; landed = { head: heads[inflight.op.on] }; }
+  let crowd = crowdFaults(store, config, seen, skipped);
+  if (crowd && inflight?.op.kind === 'tint' && !crowdFaults(store, config, apply(model, inflight.op, {}), skipped)) { crowd = null; landed = { head: heads[inflight.op.on] }; }
   const other = crowd ?? fillerFaults(store, config) ?? burstFaults(store, config, seen);
   return other ? { wrong: other } : { landed, recovered };
 }

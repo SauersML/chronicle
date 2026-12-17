@@ -75,9 +75,11 @@ for (; next < config.until; next++) {
   if (config.full?.to === next) rmSync(ballast);
   const op = choose(config, next, model);
   say({ i: next, begin: op.kind });
+  if (config.dieBefore === next) process.kill(process.pid, 'SIGKILL');
   if (config.mark?.at === next) writeFileSync(config.mark.file, '');
   try {
     const result = run(store, model, op);
+    if (config.dieUnsaid === next) process.kill(process.pid, 'SIGKILL');
     say({ i: next, ok: { ...result, log: size('records.log'), idx: size('records.idx'), ...((op.kind === 'sync' || config.burst) && { state: saved() }) } });
     if (config.copies?.[next]) {
       const { status, stderr } = spawnSync('cp', [...(process.platform === 'darwin' ? ['-c', '-R'] : ['-a', '--reflink=always']), config.store, config.copies[next]], { encoding: 'utf8' });

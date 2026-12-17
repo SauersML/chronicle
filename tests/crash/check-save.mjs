@@ -6,7 +6,7 @@ import { apply, burstFaults, choose, crowdFaults, difference, expected, fillerFa
 import { replay } from './acks.mjs';
 
 const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-const { models } = replay(config, { steps: true });
+const { models, skipped } = replay(config, { steps: true });
 const JsStore = load(config.module);
 const said = {};
 const told = error => `${error.code ?? ''} ${error.message}`.slice(0, 240);
@@ -15,7 +15,7 @@ function look(store, moments) {
   const { shows, heads } = observed(store, config);
   let why = null;
   const at = moments.find(model => {
-    const wrong = difference(expected(model), shows) ?? crowdFaults(store, config, model);
+    const wrong = difference(expected(model), shows) ?? crowdFaults(store, config, model, skipped);
     why ??= wrong;
     return !wrong;
   });

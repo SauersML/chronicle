@@ -126,13 +126,13 @@ OPS.tint = { weight: 0, args: ({ states, all }, i) => ({ k: tintOf(i, states), n
 export const crowdOwn = (b, states) => [0, 1, 2].map(j => (b * 13 + j * 301) % states);
 const busyCalls = config => Array.from({ length: config.burst }, (_, j) => BURST_FROM + j).filter(i => !config.crowd || !(tinted(i, config.crowd) || batched(i, config.crowd)));
 
-/** What is wrong with the crowd's states: all of main's, and a sample of each other branch's. */
-export function crowdFaults(store, { crowd, seed }, model) {
+/** What is wrong with the crowd's states: all of main's, and a sample of each other branch's. `skipped` are the calls that a kill cut off before they changed anything. */
+export function crowdFaults(store, { crowd, seed }, model, skipped) {
   if (!crowd) return null;
   const current = store.currentBranch().name;
   const on = name => { if ('view' in store) return store.view(name); store.switchBranch(name); return store; };
   const last = new Map();
-  for (let i = BURST_FROM; i <= (model.branches.main.states.tint ?? -1); i++) if (tinted(i, crowd)) last.set(tintOf(i, crowd.states), i);
+  for (let i = BURST_FROM; i <= (model.branches.main.states.tint ?? -1); i++) if (tinted(i, crowd) && !skipped.has(i)) last.set(tintOf(i, crowd.states), i);
   const wrong = (name, k, want) => { const got = on(name).getStateJson(crowdId(k)); return canonical(got ?? null) === canonical(want) ? null : `state ${k} of branch ${name}: expected ${canonical(want)}, found ${canonical(got ?? null)}`; };
   try {
     for (let k = 0; k < crowd.states; k++) { const fault = wrong('main', k, { k, n: last.get(k) ?? -1 }); if (fault) return fault; }

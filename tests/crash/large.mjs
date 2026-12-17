@@ -3,6 +3,8 @@
 //     [--gib 6] [--size 1200] [--rounds gap,index,between,after,early,ops] [--times 1] [--chain] [--sets <MB of state.bin> [--batches]] [--damage <n> --main <package>]
 // With --sets the burst sets small states instead of appending to a list, so it makes no delta snapshot. `index` then means
 // that state.bin is being written, since nothing changes the field indexes, and `between` does not exist.
+// The rounds `begun` and `written`, with --sets, kill right before and right after one call's write; `closed` ends in an orderly way.
+// With --chain each version then works on what each version opened, and opens it again. `--made` names the maker of the store.
 // With --batches a list also gets a long batch now and then, in the burst and after it.
 // With --damage the log of the round `gap` is also damaged n times where state.bin is older than records.idx: an open
 // replays those state changes, though it may not check them first. `--main` opens the same damaged stores for comparison. It may refuse or throw, but not show less and stay silent.
@@ -14,12 +16,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { lines, replay } from './acks.mjs';
-import { BURST_FROM, kinds, load, rng, views } from './model.mjs';
+import { BURST_FROM, crowdId, kinds, load, rng, views } from './model.mjs';
 
 const { values: options } = parseArgs({ options: { build: { type: 'string' }, plain: { type: 'string' }, forgets: { type: 'string' }, dir: { type: 'string' },
-  gib: { type: 'string', default: '6' }, size: { type: 'string', default: '1200' }, rounds: { type: 'string', default: 'gap,index,between,after,early,ops' }, times: { type: 'string', default: '1' }, chain: { type: 'boolean', default: false }, sets: { type: 'string' }, batches: { type: 'boolean', default: false }, damage: { type: 'string', default: '0' }, main: { type: 'string' } } });
+  gib: { type: 'string', default: '6' }, size: { type: 'string', default: '1200' }, rounds: { type: 'string', default: 'gap,index,between,after,early,ops' }, times: { type: 'string', default: '1' }, chain: { type: 'boolean', default: false }, sets: { type: 'string' }, batches: { type: 'boolean', default: false }, damage: { type: 'string', default: '0' }, main: { type: 'string' }, made: { type: 'string' } } });
 if (Number(options.damage) && !options.main) throw new Error('--damage needs --main');
 if (options.sets && options.rounds.includes('between')) throw new Error('--sets has no round `between`');
+if (!options.sets && /begun|written/.test(options.rounds)) throw new Error('`begun` and `written` need --sets');
 if (options.batches && !options.sets) throw new Error('--batches needs --sets');
 const ASKED = options.batches ? ['bulk'] : [];
 const [BUILD, PLAIN] = [options.build, options.plain].map(path => realpathSync(path));
@@ -51,12 +54,13 @@ const node = (script, config, options) => {
 const sizes = store => readdirSync(store).filter(name => statSync(join(store, name)).isFile()).map(name => `${name} ${statSync(join(store, name)).size}`).join(', ');
 
 const base = join(dir, 'base');
-const first = { ...common, module: PLAIN, seed: 0, store: base, acks: join(dir, 'base-acks'), until: 0, create: true };
+const first = { ...common, module: options.made ? realpathSync(options.made) : PLAIN, seed: 0, store: base, acks: join(dir, 'base-acks'), until: 0, create: true };
 const { status } = spawnSync(...node('./writer.mjs', first, { stdio: 'inherit' }));
 if (status !== 0) throw new Error(`making the store ended with ${status}`);
 common.base = lines(first).find(line => line.made).made;
 if (common.crowd) common.crowd.branches = lines(first).find(line => line.made).crowd;
-say(`made by plain: ${sizes(base)}`);
+say(`made by ${options.made ? 'the one named' : 'plain'}: ${sizes(base)}`);
+const baseLog = statSync(join(base, 'records.log')).size;
 // The file whose writing the round `index` watches, and whose change shows that a save is through.
 const WATCHED = options.sets ? 'state.bin' : 'state-indexes.bin';
 const indexSize = statSync(join(base, WATCHED)).size;
@@ -92,6 +96,27 @@ function fieldsOf(log, from, to) {
 }
 // The log's checksum covers only the payload, so damage to these goes unnoticed on main as well.
 const UNCHECKED = ['flags', 'type', 'timestamp', 'encoding', 'causes', 'links'];
+/** The records written since the store was made that name crowd state `k`: place, sequence and value, straight from the log's bytes. */
+function named(store, k) {
+  const log = join(store, 'records.log');
+  const bytes = Buffer.alloc(statSync(log).size - baseLog);
+  const file = openSync(log, 'r');
+  readSync(file, bytes, 0, bytes.length, baseLog);
+  closeSync(file);
+  const id = Buffer.from(crowdId(k));
+  const found = [];
+  for (let start = 0; start + 45 <= bytes.length;) {
+    if (bytes.toString('latin1', start, start + 4) !== 'REC\0') return `${found.join(', ')}; no record starts at ${baseLog + start}`;
+    let at = start + 40 + bytes.readUInt16LE(start + 38) + 1;
+    at += 4 + bytes.readUInt32LE(at);
+    at += 2 + 8 * bytes.readUInt16LE(at);
+    at += 2 + 8 * bytes.readUInt16LE(at) + 4;
+    const record = bytes.subarray(start, at);
+    if (record.includes(id)) found.push(`n ${/"n":(-?\d+)/.exec(record.toString('latin1'))?.[1]} with sequence ${record.readBigUInt64LE(14)} at ${baseLog + start}`);
+    start = at;
+  }
+  return found.join(', ') || 'none';
+}
 const AIMS = ['payload', 'id', 'sequence', 'branch', 'payload', 'payload length', 'checksum', 'a page of zeros', 'type', 'cut'];
 const fault = got => got.aborted ?? got.refused ?? got.readError ?? got.wrong ?? got.closeError;
 const ino = path => { try { return statSync(path).ino; } catch { return null; } };
@@ -105,7 +130,7 @@ const saves = states.filter((line, n) => n && line.ok.state !== states[n - 1].ok
 const CROSSING = saves[0];
 say(`in ${BURST} appends with a sync at every tenth, state.bin was saved ${saves.length} times, first at call ${CROSSING}; log growth ${Math.round((states.at(-1).ok.log - states[0].ok.log) / 1024)} KiB`);
 rmSync(whole.store, { recursive: true, force: true });
-if (!(CROSSING > BURST_FROM + 100)) throw new Error('this build saves the state files at nearly every sync, or never in the burst: nothing here would test what it is for');
+if (/gap|index|between|after/.test(options.rounds) && !(CROSSING > BURST_FROM + 100)) throw new Error('this build saves the state files at nearly every sync, or never in the burst: nothing here would test what it is for');
 for (let time = 1; time <= Number(options.times); time++) for (const round of options.rounds.split(',')) {
   const r = rng(`${round}/${time}`, 0);
   const name = `${round} ${time}`;
@@ -114,12 +139,16 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
   for (const old of ['store', 'mark', 'acks', 'by-build', 'by-plain', 'by-main', 'by-forgets']) rmSync(join(dir, old), { recursive: true, force: true });
   clone(base, store);
   const config = { ...common, module: BUILD, seed: time, store, acks: join(dir, 'acks'), until: BURST_FROM + BURST + 1000, create: false };
-  if (round === 'gap') config.dieAfter = CROSSING - 1 - r.int(8);
+  // One set of a small state without a sync of its own; the first is the call that the kill of 17 December met.
+  let call;
+  const pick = () => { call = time === 1 ? 3063 : BURST_FROM + 1000 + r.int(BURST / 3); while (call % 10 === 0 || call % 200 === 55) call++; return call; };
+  const alone = { gap: () => ({ dieAfter: CROSSING - 1 - r.int(8) }), begun: () => ({ dieBefore: pick() }), written: () => ({ dieUnsaid: pick() }), closed: () => ({ until: pick() }) }[round]?.();
+  if (alone) Object.assign(config, alone);
   else config.mark = { file: mark, at: round === 'early' ? BURST_FROM + r.int(BURST / 3) : round === 'ops' ? BURST_FROM + BURST + r.int(300) : CROSSING };
   const child = spawn(...node('./writer.mjs', config, { stdio: ['ignore', 'ignore', 'inherit'] }));
   const ended = new Promise(resolve => child.on('exit', (code, signal) => resolve(signal ?? code)));
-  let hit = 'by itself, between two calls';
-  if (round !== 'gap') {
+  let hit = { begun: 'right before a call wrote', written: 'right after a call wrote', closed: 'closed in an orderly way' }[round] ?? 'by itself, between two calls';
+  if (!alone) {
     let left = false;
     ended.then(() => { left = true; });
     while (!existsSync(mark) && !left) await new Promise(resolve => setTimeout(resolve, 2));
@@ -154,9 +183,12 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
   const begun = new Map(lines(config).filter(line => line.begin).map(line => [line.i, line.begin]));
   if (options.batches) gap.batches = said.slice(save + 1).filter(line => begun.get(line.i) === 'bulk').length;
   say(`${name}: ended with ${how}, ${hit}; ${said.length} calls had returned, ${inflight ? `one ${inflight.op.kind} had not` : 'none was running'}; since state.bin was last saved: ${gap.updates} calls, ${gap.KiB} KiB of log${options.batches ? `, ${gap.batches} long batches` : ''}; left: ${sizes(store)}`);
-  if (how !== 'SIGKILL' || hit.startsWith('BAD')) { note('BAD the kill was not as planned', { name, how, hit }); continue; }
+  if (how !== (round === 'closed' ? 0 : 'SIGKILL') || hit.startsWith('BAD')) { note('BAD the kill was not as planned', { name, how, hit }); continue; }
   if (round === 'gap' && gap.updates < CROSSING - BURST_FROM - 20) { note('BAD the build saved within the gap, so this is not what it is meant to test', { name, gap }); continue; }
   if (round === 'gap' && options.batches && !gap.batches) { note('BAD no long batch was in the log alone, so this is not what it is meant to test', { name, gap }); continue; }
+  const tint = inflight?.op.kind === 'tint' ? inflight.op.args : null;
+  if (tint) say(`${name}: call ${inflight.i} was in flight and sets state ${tint.k} to n ${tint.n}; the log names that state in: ${named(store, tint.k)}`);
+  if ((round === 'begun' || round === 'written') && (inflight?.i !== call || !tint || named(store, tint.k).includes(`n ${call} `) !== (round === 'written'))) note('BAD the kill was not as planned', { name, call, inflight: inflight?.i });
   for (const [who, module] of [['build', BUILD], ['plain', PLAIN]]) {
     const copy = join(dir, `by-${who}`);
     clone(store, copy);
@@ -164,16 +196,23 @@ for (let time = 1; time <= Number(options.times); time++) for (const round of op
     say(`${name}: opened by ${who} in ${got.openMs} ms, peak ${got.peakMiB} MiB: ${fault(got) ?? 'every acknowledged call is there'}${got.rebuilt ? `; indexes registered again: ${got.rebuilt}` : ''}`);
     note(fault(got) ? `BAD ${round}, opened by ${who}` : `ok, ${round}, opened by ${who}${got.rebuilt ? ', an index had to be registered again' : ''}`, { name, hit, gap, ...got });
     if (fault(got) || !options.chain) continue;
-    // The other one takes over what this one opened and closed, works on it, and hands it back.
-    const other = who === 'build' ? PLAIN : BUILD;
-    const acks = join(dir, `acks-${who}`);
-    copyFileSync(config.acks, acks);
-    if (inflight) appendFileSync(acks, `\n${JSON.stringify(got.landed && inflight.op.kind !== 'blob' ? { i: inflight.i, ok: got.landed } : { i: inflight.i, lost: true })}\n`);
-    const next = { ...config, module: other, store: copy, acks, mark: undefined, dieAfter: undefined, until: (inflight?.i ?? last.i) + 60 };
-    const wrote = spawnSync(...node('./writer.mjs', next, { encoding: 'utf8' }));
-    const back = wrote.status === 0 ? check(next, module, copy) : { aborted: wrote.stderr.slice(0, 300) };
-    const chain = `${round}, opened by ${who}, written by ${who === 'build' ? 'plain' : 'build'}, opened by ${who}`;
-    note(fault(back) ? `BAD ${chain}` : `ok, ${chain}`, { name, ...back });
+    if (inflight) say(`${name}: opened by ${who}, call ${inflight.i} ${got.landed ? 'is there' : 'is not there'}`);
+    // Each of the two takes over what this one opened and closed, works on it, and hands it back.
+    for (const [by, other] of [['build', BUILD], ['plain', PLAIN]]) {
+      const copy = join(dir, 'by-chain');
+      rmSync(copy, { recursive: true, force: true });
+      clone(join(dir, `by-${who}`), copy);
+      const acks = join(dir, 'acks-chain');
+      copyFileSync(config.acks, acks);
+      if (inflight) appendFileSync(acks, `\n${JSON.stringify(got.landed && inflight.op.kind !== 'blob' ? { i: inflight.i, ok: got.landed } : { i: inflight.i, lost: true })}\n`);
+      const next = { ...config, module: other, store: copy, acks, mark: undefined, dieAfter: undefined, dieBefore: undefined, dieUnsaid: undefined, until: (inflight?.i ?? last.i) + 60 };
+      const wrote = spawnSync(...node('./writer.mjs', next, { encoding: 'utf8' }));
+      const back = wrote.status === 0 ? check(next, module, copy) : { aborted: wrote.stderr.slice(0, 300) };
+      const chain = `${round}, opened by ${who}, written by ${by}, opened by ${who}`;
+      const state = /^state (\d+) of branch main/.exec(back.wrong ?? '')?.[1] ?? tint?.k;
+      if (state !== undefined) say(`${name}: written by ${by}, opened by ${who}: ${fault(back) ?? 'right'}; the log names state ${state} in: ${named(copy, Number(state))}`);
+      note(fault(back) ? `BAD ${chain}` : `ok, ${chain}`, { name, ...back });
+    }
   }
   if (round === 'gap' && Number(options.damage)) {
     const grew = said.findLastIndex((line, i) => i && line.ok.idx !== said[i - 1].ok.idx);
