@@ -5,14 +5,18 @@ use parking_lot::Mutex;
 use same_file::Handle;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Starts the name of every staging file: a save writes one beside its
 /// checkpoint and renames it over the checkpoint.
 pub(crate) const STAGING_PREFIX: &str = ".chronicle-checkpoint-";
+
+/// How long a note may wait for the disk. The system takes up to half a
+/// minute by itself.
+const NOTE_SYNCED_WITHIN: Duration = Duration::from_secs(1);
 
 /// How many symbolic links a save follows to the file it replaces. Linux
 /// bounds a path lookup the same way, failing with ELOOP.
@@ -38,6 +42,12 @@ struct SavedCheckpoint {
     /// The caller's count of changes to the saved value, if it gave one
     /// (`save_versioned`): the same count again means the same bytes.
     version: Option<u128>,
+    /// Its length without a note.
+    whole: u64,
+    /// When this writer last synced the file.
+    synced: Instant,
+    /// Whether its note was written after that.
+    note_waits: bool,
     identity: Handle,
     stamp: FileStamp,
 }
@@ -136,10 +146,65 @@ impl Checkpoint {
             path: path.to_owned(),
             digest: None,
             version: None,
+            whole: stamp.len,
+            synced: Instant::now(),
+            note_waits: false,
             identity: Handle::from_file(file)?,
             stamp,
         });
         Ok(true)
+    }
+
+    /// Write `note` behind the bytes that this writer last saved at `path`,
+    /// over its last note. It is synced only if the file wasn't within the last
+    /// second: a power loss can leave an older note, or a torn one. Does
+    /// nothing where the file isn't as this writer left it.
+    pub(crate) fn note(&self, path: &Path, note: &[u8]) -> io::Result<()> {
+        let mut saved = self.saved.lock();
+        // Put back at the end: after an error, the next save replaces the file.
+        let Some(mut noted) = saved.take().filter(|previous| previous.still_published(path)) else {
+            return Ok(());
+        };
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        file.seek(SeekFrom::Start(noted.whole))?;
+        file.write_all(note)?;
+        #[cfg(test)]
+        NOTES.set((NOTES.get().0 + 1, NOTES.get().1, NOTES.get().2));
+        noted.note_waits = noted.synced.elapsed() < NOTE_SYNCED_WITHIN;
+        if !noted.note_waits {
+            Self::sync_note(&file)?;
+            noted.synced = Instant::now();
+        }
+        drop(file);
+        (noted.digest, noted.version) = (None, None);
+        noted.stamp = FileStamp::read(fs::metadata(path)?)?;
+        *saved = Some(noted);
+        Ok(())
+    }
+
+    fn sync_note(file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            let (written, synced, failures) = NOTES.get();
+            if failures > 0 {
+                NOTES.set((written, synced, failures - 1));
+                return Err(io::Error::other("injected fsync failure"));
+            }
+            NOTES.set((written, synced + 1, 0));
+        }
+        file.sync_data()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pretend_synced(&self, at: Instant) {
+        self.saved.lock().as_mut().unwrap().synced = at;
+    }
+
+    /// Whether the last note has waited long enough that writing it again
+    /// syncs it.
+    pub(crate) fn note_is_due(&self) -> bool {
+        let saved = self.saved.lock();
+        saved.as_ref().is_some_and(|saved| saved.note_waits && saved.synced.elapsed() >= NOTE_SYNCED_WITHIN)
     }
 
     /// `save`, remembering that the bytes are the value at `version` (see
@@ -222,6 +287,9 @@ impl Checkpoint {
                     path: path.to_owned(),
                     digest: Some(digest),
                     version,
+                    whole: stamp.len,
+                    synced: Instant::now(),
+                    note_waits: false,
                     identity,
                     stamp,
                 });
@@ -578,6 +646,9 @@ fn flush_device_of(_directory: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
+    /// How many notes this thread wrote, how many it synced, and how many of
+    /// its next syncs of one fail.
+    pub(crate) static NOTES: std::cell::Cell<(u32, u32, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
     static FLUSHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -694,6 +765,23 @@ mod tests {
     use std::io::{Read, Write};
     use std::process::Command;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_note_is_synced_once_the_file_was_not_for_a_second() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("branches.bin");
+        let checkpoint = Checkpoint::default();
+        checkpoint.save(&path, &[b"whole"]).unwrap();
+        let note_when_synced_at = |at: Instant| {
+            checkpoint.pretend_synced(at);
+            checkpoint.note(&path, b" and its note").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"whole and its note");
+            checkpoint.saved.lock().as_ref().unwrap().synced != at
+        };
+        // In the future, so that a slow machine doesn't make it a second ago.
+        assert!(!note_when_synced_at(Instant::now() + Duration::from_secs(60)));
+        assert!(note_when_synced_at(Instant::now() - NOTE_SYNCED_WITHIN));
+    }
 
     #[test]
     fn unchanged_checkpoint_skips_publication_but_changed_bytes_replace_it() {

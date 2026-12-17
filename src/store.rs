@@ -1,7 +1,7 @@
 //! Main Store struct tying all components together.
 
 use crate::blobs::BlobStorage;
-use crate::branches::BranchManager;
+use crate::branches::{BranchManager, Held};
 use crate::error::{Result, StoreError};
 use crate::records::{RecordIndex, RecordLog, RecoveryReport};
 use crate::state::{
@@ -170,6 +170,12 @@ struct WriteState {
 
     /// State updates recorded since the last save.
     unsaved_updates: u32,
+
+    /// The ID of the newest of them, 0 for none.
+    unsaved_change: u64,
+
+    /// The log length up to which `branches.bin` names what the log holds.
+    named_to: u64,
 
     /// The branch creation or deletion whose own checkpoint is running.
     /// Subscribers hear of it once that checkpoint succeeds.
@@ -1826,6 +1832,7 @@ impl Store {
             self.state.note_list_tables(branch.id, state_id, offset, tables);
         }
         write.unsaved_updates = write.unsaved_updates.saturating_add(1);
+        write.unsaved_change = record.id.0;
 
         // Update branch head
         self.branches.update_head(branch.id, next_seq)?;
@@ -3751,9 +3758,12 @@ impl Store {
     /// open replays the updates from the log. What the log doesn't hold is
     /// published by the next call all the same: a new field index, a deleted
     /// branch's heads leaving `state.bin`, and a file that is gone or
-    /// replaced. In a store that keeps a `state.journal`, a call adds the heads
-    /// that changed to it once the log has grown by 1 MiB, or by 10,000 state
-    /// updates, and publishes the rest only for a change the log doesn't hold.
+    /// replaced. A call that leaves the three writes behind the end of
+    /// `branches.bin` how many records the log holds and which is the newest,
+    /// so that an open notices if the disk lost it. In a store that keeps a
+    /// `state.journal`, a call adds the heads that changed to it once the log
+    /// has grown by 1 MiB, or by 10,000 state updates, and publishes the rest
+    /// only for a change the log doesn't hold.
     /// [`Store::checkpoint`] and a drop always publish. A failure to
     /// save `state-indexes.bin` is only logged: it says which fields are
     /// registered for searches, and `register_state_field_index` registers a
@@ -3873,7 +3883,16 @@ impl Store {
                 // from the log.
                 self.state.save_journaled()?;
                 write.unsaved_updates = 0;
+                write.unsaved_change = 0;
                 write.checkpoint_due = self.log.size() + JOURNAL_LOG_BYTES;
+            }
+            if self.log.size() > write.named_to || self.branches.note_is_due() {
+                self.branches.note_held(Held {
+                    records: self.index.count() as u64,
+                    newest: self.index.max_id(),
+                    change: write.unsaved_change,
+                })?;
+                write.named_to = self.log.size();
             }
         }
         let in_sync = |error: std::io::Error| std::io::Error::new(error.kind(), format!("sync: {error}"));
@@ -4057,6 +4076,8 @@ impl Store {
         let purged = self.state.purge_retired_branches();
         write.checkpoint_required = false;
         write.unsaved_updates = 0;
+        write.unsaved_change = 0;
+        write.named_to = self.log.size();
         let saved = self.state.saved_len().unwrap_or(0);
         write.checkpoint_due = if journaled {
             self.log.size() + JOURNAL_LOG_BYTES
@@ -4405,8 +4426,8 @@ impl Store {
     /// One sentence on the saved records that the log lacks, if any are
     /// missing. `branches.bin` and `state.bin` are saved only once the log is
     /// synced, so it held every record they name. The open asks before it cuts
-    /// off a torn tail, which can be what is left of one. Refuses when a head
-    /// in `state.bin` points at one.
+    /// off a torn tail, which can be what is left of one. A sync that saves
+    /// neither notes what the log holds. Refuses when a state change is missing.
     fn missing_records(
         log: &Path,
         branches: &BranchManager,
@@ -4414,27 +4435,32 @@ impl Store {
         index: &RecordIndex,
     ) -> Result<Option<String>> {
         let newest = index.max_sequences();
+        let mut known = 0;
         let mut missing: Vec<_> = branches
             .list_branches()
             .into_iter()
             .filter_map(|branch| {
                 let held = newest.get(&branch.id).copied().max(branch.branch_point).map_or(0, |held| held.0);
                 let lost = branch.head.0.checked_sub(held).filter(|lost| *lost > 0)?;
+                known += lost;
                 Some(format!("the last {lost} of branch '{}', after its sequence {held}", branch.name))
             })
             .collect();
+        missing.sort();
+        let held = branches.held().filter(|held| held.newest > index.max_id());
+        let lost = held.map_or(0, |held| held.records.saturating_sub(index.count() as u64).max(1));
+        if lost > known {
+            missing.insert(0, format!("the last {lost} of the log"));
+        }
         let heads = state.validate_offsets(index.log_end());
         let named = match &heads {
             Ok(()) if missing.is_empty() => return Ok(None),
             // `branches.bin` is older than they are, so nothing says how many.
             Err(StoreError::Corruption(head)) if missing.is_empty() => head.clone(),
-            _ => {
-                missing.sort();
-                missing.join("; ")
-            }
+            _ => missing.join("; "),
         };
         let missing = format!("{} lacks records that a sync had saved: {named}", log.display());
-        if heads.is_err() {
+        if heads.is_err() || held.is_some_and(|held| held.change > index.max_id()) {
             return Err(StoreError::Corruption(format!(
                 "{missing}. This open cut nothing off the log. If this is a copy made while a program had the store open, close the store and copy all of it again. Otherwise put the whole store back from a backup, or see \"Missing saved records\" in Chronicle's README for opening it with what the log still holds"
             )));
@@ -5081,6 +5107,74 @@ mod tests {
         let retrieved = store.get_record(record.id).unwrap().unwrap();
         assert_eq!(retrieved.id, record.id);
         assert_eq!(retrieved.payload, record.payload);
+    }
+
+    fn a_second_ago() -> std::time::Instant {
+        std::time::Instant::now() - std::time::Duration::from_secs(1)
+    }
+
+    /// A store whose last sync was over a second ago and left its note to the
+    /// system.
+    fn store_with_a_waiting_note(dir: &TempDir) -> Store {
+        let store = Store::create(test_config(dir)).unwrap();
+        let (id, strategy) = ("list".to_string(), crate::types::StateStrategy::List);
+        store.register_state(StateRegistration { id, strategy, initial_value: None }).unwrap();
+        store.checkpoint().unwrap();
+        // In the future, so that a slow machine doesn't sync the note at once.
+        store.branches.pretend_synced(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        store.append(RecordInput::raw("event", vec![7])).unwrap();
+        store.sync().unwrap();
+        assert!(!store.branches.note_is_due());
+        store.branches.pretend_synced(a_second_ago());
+        assert!(store.branches.note_is_due());
+        store
+    }
+
+    #[test]
+    fn a_pause_syncs_the_waiting_note_once_and_then_writes_nothing() {
+        use crate::atomic_file::NOTES;
+        let dir = TempDir::new().unwrap();
+        let store = store_with_a_waiting_note(&dir);
+        NOTES.set((0, 0, 0));
+        store.sync().unwrap();
+        assert_eq!(NOTES.get(), (1, 1, 0));
+
+        let files = || {
+            let files = std::fs::read_dir(&store.config.path).unwrap().map(|entry| entry.unwrap().path());
+            let read = |path: PathBuf| {
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                (std::fs::read(&path).unwrap(), modified, path)
+            };
+            files.filter(|path| path.is_file()).map(read).collect::<Vec<_>>()
+        };
+        let left = files();
+        for _ in 0..60 {
+            store.branches.pretend_synced(a_second_ago());
+            store.sync().unwrap();
+        }
+        assert_eq!(NOTES.get(), (1, 1, 0), "an idle sync wrote or synced a note");
+        assert!(files() == left, "an idle sync wrote a file");
+    }
+
+    #[test]
+    fn a_note_that_could_not_be_synced_is_made_good_by_the_next_sync() {
+        use crate::atomic_file::NOTES;
+        let dir = TempDir::new().unwrap();
+        let store = store_with_a_waiting_note(&dir);
+        let noted = || {
+            let saved = std::fs::read(store.config.path.join("branches.bin")).unwrap();
+            saved[saved.len() - 32..].starts_with(b"HLD\0")
+        };
+        NOTES.set((0, 0, 1));
+        let refused = store.sync().unwrap_err().to_string();
+        assert!(refused.contains("injected fsync failure"), "{refused}");
+        assert!(noted() && !store.branches.is_saved());
+
+        // A second fsync can succeed although the bytes are lost, so the file
+        // is written anew.
+        store.sync().unwrap();
+        assert!(!noted() && store.branches.is_saved());
+        assert_eq!(NOTES.get(), (1, 0, 0));
     }
 
     // One pass both validates the log and indexes it.
@@ -7344,6 +7438,30 @@ mod tests {
         for (branch, items) in [("child", "[1,2]"), ("second", "[1,2,3]"), ("main", "[1,2,3]")] {
             let id = store.get_branch(branch).unwrap().id;
             assert_eq!(store.get_state_on(id, "items").unwrap().unwrap(), items.as_bytes(), "{branch}");
+        }
+    }
+
+    #[test]
+    fn a_sync_names_no_record_before_the_log_is_synced() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let store = Store::create(config.clone()).unwrap();
+        let strategy = crate::types::StateStrategy::List;
+        store.register_state(StateRegistration { id: "items".into(), strategy, initial_value: None }).unwrap();
+        let named = || std::fs::read(config.path.join("branches.bin")).unwrap();
+        let append = || store.append(RecordInput::raw("event", b"one".to_vec())).unwrap();
+        store.checkpoint().unwrap();
+        let mut before = named();
+        for _ in 0..2 {
+            append();
+            *store.log.fsync_failures.lock() = 1;
+            assert!(matches!(store.sync(), Err(StoreError::DurabilityLost(_))));
+            assert_eq!(named(), before);
+            store.sync().unwrap();
+            assert_ne!(named(), before);
+            before = named();
+            store.sync().unwrap();
+            assert_eq!(named(), before, "the log hasn't grown");
         }
     }
 
