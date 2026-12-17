@@ -16,34 +16,18 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: mine }
       - uses: actions/checkout@v4
-        with: { path: 4e572fc5, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b }
-      - uses: actions/checkout@v4
-        with: { path: 3a1d13b0, ref: 3a1d13b08b46c85feeb77610c0a5dcbba40c0e36 }
-      - name: headers and numbers, 4e572fc5
+        with: { path: 5002460f, ref: 5002460f3517375d86a37b9cb79550666213f17b }
+      - name: headers and numbers, 5002460f
         if: always()
         run: |
-          cp mine/header.rs 4e572fc5/src/header.rs
-          printf '\n#[cfg(test)]\nmod header;\n' >> 4e572fc5/src/lib.rs
-          cat mine/compiled_from.rs >> 4e572fc5/src/lib.rs
-          if grep -q 'fn save_at' 4e572fc5/src/branches/manager.rs; then
-            cp mine/attack5.rs 4e572fc5/src/attack.rs
-            printf '\n#[cfg(test)]\nmod attack;\n' >> 4e572fc5/src/lib.rs
-            CHECKSUM_COVERS_ALL=0 bash mine/attack.sh 4e572fc5 chronicles_own_tool --release
-            true
+          cp mine/header.rs 5002460f/src/header.rs
+          printf '\n#[cfg(test)]\nmod header;\n' >> 5002460f/src/lib.rs
+          cat mine/compiled_from.rs >> 5002460f/src/lib.rs
+          if grep -q 'fn save_at' 5002460f/src/branches/manager.rs; then
+            cp mine/attack5.rs 5002460f/src/attack.rs
+            printf '\n#[cfg(test)]\nmod attack;\n' >> 5002460f/src/lib.rs
+            CHECKSUM_COVERS_ALL=1 bash mine/attack.sh 5002460f header --release
+            bash mine/attack.sh 5002460f attack::an_id_that --release
           else
-            bash mine/attack.sh 4e572fc5 chronicles_own_tool --release
-          fi
-      - name: headers and numbers, 3a1d13b0
-        if: always()
-        run: |
-          cp mine/header.rs 3a1d13b0/src/header.rs
-          printf '\n#[cfg(test)]\nmod header;\n' >> 3a1d13b0/src/lib.rs
-          cat mine/compiled_from.rs >> 3a1d13b0/src/lib.rs
-          if grep -q 'fn save_at' 3a1d13b0/src/branches/manager.rs; then
-            cp mine/attack5.rs 3a1d13b0/src/attack.rs
-            printf '\n#[cfg(test)]\nmod attack;\n' >> 3a1d13b0/src/lib.rs
-            CHECKSUM_COVERS_ALL=0 bash mine/attack.sh 3a1d13b0 chronicles_own_tool --release
-            true
-          else
-            bash mine/attack.sh 3a1d13b0 chronicles_own_tool --release
+            bash mine/attack.sh 5002460f header:: --release
           fi
