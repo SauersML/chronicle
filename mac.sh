@@ -1,4 +1,4 @@
-# The Mac's part of saves.yml: 'why' (about 40 minutes) or 'rule' (about 80). Every case gets a fresh clone of the store.
+# The Mac's part of saves.yml: 'why' (about 40 minutes) or 'rule' (about 130). Every case gets a fresh clone of the store.
 set -eu
 sw_vers -productVersion; sysctl -n hw.memsize
 bun add @animalabs/chronicle@0.6.0
@@ -22,8 +22,8 @@ if [ $1 = why ]; then
     for b in plain with99; do one $b due cache0 why 260 $r; done
   done
 else
-  for r in 1 2 3; do
-    order="with99 plain"; if [ $r = 2 ]; then order="plain with99"; fi
+  for r in 1 2 3 4 5; do
+    order="with99 plain"; if [ $((r % 2)) = 0 ]; then order="plain with99"; fi
     for c in "due cache0" "done cache0" "done asis"; do for b in $order; do one $b $c copy 240 $r; done; done
   done
 fi

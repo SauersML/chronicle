@@ -20,8 +20,8 @@
 //   "good" = the new build's peak is at most a quarter above that of 0.6.0, and it doesn't keep climbing: in the stretch before the copy (from minute
 //            5 on) and in the stretch after it (from 5 minutes after it on) the median of the last five minutes is at most 0.10 GB above
 //            the median of the first five.
-// The rule once more, fixed on 17 December before any of its runs: the limits stay, every case runs three times for both builds on each of two Macs, in
-// alternating order, and the middle one of the three counts. The run of that morning (one each: 0.54 against 0.41 GB) doesn't count towards it.
+// The rule once more, fixed on 17 December before any of its runs: the limits stay, every case runs five times for both builds on each of two Macs, in
+// alternating order, and the middle one of the five counts. There is no sixth run. The run of that morning (one each: 0.54 against 0.41 GB) doesn't count towards it.
 //   a. MallocLargeCache=0, with and without a full copy: the new build's peak is at most 1.25 times that of 0.6.0 and at most 1 GB.
 //   b. without a full copy, with MallocLargeCache=0 and without: the new build's peak is at most 0.10 GB above its start.
 // Mode 'why': does the new build hold on to memory that 0.6.0 gives back before the copy, or is it only when it is given back? The same work as 'copy',

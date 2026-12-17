@@ -1,4 +1,4 @@
-name: the memory rule, three runs per case
+name: the memory rule, five runs per case
 on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
 jobs:
@@ -34,7 +34,7 @@ jobs:
     needs: check
     strategy: { fail-fast: false, matrix: { machine: [2, 3] } }
     runs-on: macos-26
-    timeout-minutes: 150
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
