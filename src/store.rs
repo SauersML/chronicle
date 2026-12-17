@@ -524,7 +524,7 @@ impl Store {
         let mut state = StateManager::load(config.path.join("state.bin"))?;
         let branches = BranchManager::load(config.path.join("branches.bin"))?;
         Self::refuse_an_emptied_log(&config.path, &log, &state)?;
-        state.refuse_unknown_branches(branches.next_id())?;
+        state.refuse_lost_lines(branches.needed())?;
         let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
         blobs.remove_staging_files();
 
@@ -3621,7 +3621,7 @@ impl Store {
             if due {
                 // Of the branches only their heads moved, which an open takes
                 // from the log.
-                self.state.save_journaled(self.branches.next_id())?;
+                self.state.save_journaled()?;
                 write.unsaved_updates = 0;
                 write.checkpoint_due = self.log.size() + JOURNAL_LOG_BYTES;
             }
@@ -3742,17 +3742,18 @@ impl Store {
         self.index.save(RecordIndex::BLOCK_LOG_BYTES);
         // Sync small metadata files (O(states) and O(branches), typically tiny).
         // The state files are on the disk before `branches.bin` is replaced: an
-        // open refuses a branch that they don't know, so no crash may leave one.
+        // open refuses ones that end before what it names.
         let journaled = write.features & FEATURE_JOURNAL != 0;
-        if journaled {
-            self.state.save_journaled(self.branches.next_id())?;
+        let needed = if journaled {
+            Some(self.state.save_journaled()?)
         } else {
             self.state.save()?;
-        }
+            None
+        };
         #[cfg(test)]
         self.run_test_hook("checkpoint: branch list");
         write.branch_list_save_began = true;
-        self.branches.save_selecting(current)?;
+        self.branches.save_selecting(current, needed)?;
         // Deleted branches are now gone from branches.bin, so their chain
         // heads can go too (see `StateManager::retire_branch` for why not
         // before). They drop out of state.bin at the next sync.

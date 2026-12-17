@@ -328,43 +328,120 @@ fn a_full_journal_becomes_a_new_state_bin() {
     assert_eq!(store.get_state("state-100").unwrap().unwrap(), b"0");
 }
 
-/// The last line cut or torn is a save that never ended. The log gives the
-/// updates again. A branch it brought isn't in the log, so if `branches.bin`
-/// lists that branch, its states are lost, and the open says so.
+/// The last line cut, damaged or gone with the whole file. Updates are in the
+/// log, so an open gives them again. What a new branch starts with isn't, nor
+/// is a registration or a strategy: `branches.bin` says that it was there, and
+/// the open refuses. Before `branches.bin` was saved, it never happened.
 #[test]
-fn a_lost_last_line_never_makes_a_branch_look_empty() {
+fn a_lost_last_line_is_noticed_unless_the_log_gives_it_back() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("store");
     let store = journaled(&path, 20);
+    let first = store.append(chronicle::RecordInput::raw("event", b"1".to_vec())).unwrap();
     set(&store, "state-1", "1");
     store.checkpoint().unwrap();
-    let start = read(&path, "state.journal").len();
+    let mut images = 0;
+    // A copy whose journal ends before `line`, in it, or with it damaged.
+    let mut damaged = |from: &Path, line: usize| -> Vec<(String, PathBuf)> {
+        let whole = read(from, "state.journal");
+        assert!(line < whole.len());
+        let mut journals: Vec<_> =
+            [line, line + 5, whole.len() - 1].map(|cut| (format!("cut at {cut} of {}", whole.len()), whole[..cut].to_vec())).into();
+        for at in [line, line + 6, line + 13, whole.len() - 1] {
+            let mut bytes = whole.clone();
+            bytes[at] ^= 1;
+            journals.push((format!("byte {at} of {}", whole.len()), bytes));
+        }
+        let copies = journals.into_iter().map(|(what, bytes)| {
+            images += 1;
+            let copy = killed(from, &dir.path().join(format!("image-{images}")));
+            fs::write(copy.join("state.journal"), bytes).unwrap();
+            (what, copy)
+        });
+        copies.collect()
+    };
+    let refused = |copy: &Path, what: &str| {
+        let error = Store::open(config(copy)).err().unwrap_or_else(|| panic!("{what}: opened"));
+        assert!(matches!(error, StoreError::Corruption(_)), "{what}: {error}");
+        assert!(error.to_string().contains("branches.bin was saved after"), "{what}: {error}");
+    };
+    let without_journal = |from: &Path, to: &str| {
+        let copy = killed(from, &dir.path().join(to));
+        fs::rename(copy.join("state.journal"), copy.join("moved")).unwrap();
+        copy
+    };
+
+    let line = read(&path, "state.journal").len();
     set(&store, "state-1", "2");
     store.checkpoint().unwrap();
     let updated = killed(&path, &dir.path().join("updated"));
-    store.create_branch("child", None).unwrap();
-    let branched = killed(&path, &dir.path().join("branched"));
-
-    for cut in [start, start + 5, read(&updated, "state.journal").len() - 1] {
-        let copy = killed(&updated, &dir.path().join(format!("updated-{cut}")));
-        fs::write(copy.join("state.journal"), &read(&updated, "state.journal")[..cut]).unwrap();
+    let gone = without_journal(&updated, "updated-gone");
+    for (what, copy) in damaged(&updated, line).into_iter().chain([("no journal".into(), gone)]) {
         for _ in 0..2 {
-            let store = Store::open(config(&copy)).unwrap();
-            assert_eq!(store.get_state("state-1").unwrap().unwrap(), b"2", "cut at {cut}");
+            let store = Store::open(config(&copy)).unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!(store.get_state("state-1").unwrap().unwrap(), b"2", "{what}");
         }
     }
 
-    let end = read(&updated, "state.journal").len();
-    for cut in [end, end + 5, read(&branched, "state.journal").len() - 1] {
-        let copy = killed(&branched, &dir.path().join(format!("branched-{cut}")));
-        fs::write(copy.join("state.journal"), &read(&branched, "state.journal")[..cut]).unwrap();
-        let refused = Store::open(config(&copy)).err().expect("the branch would show without its states");
-        assert!(refused.to_string().contains("branches.bin lists branches"), "{refused}");
-        // A kill between the line and the branch list: no branch, no loss.
-        fs::copy(updated.join("branches.bin"), copy.join("branches.bin")).unwrap();
-        let store = Store::open(config(&copy)).unwrap();
-        assert!(store.get_branch("child").is_none());
+    let there = |store: &Store, change: &str| match change {
+        "branch" | "branch at" => store.get_branch(change).is_some_and(|branch| {
+            assert_eq!(store.get_state_on(branch.id, "state-7").unwrap().unwrap(), b"0", "{change}");
+            true
+        }),
+        "register" => {
+            let again = StateRegistration { id: "new".into(), strategy: StateStrategy::Snapshot, initial_value: None };
+            matches!(store.register_state(again), Err(StoreError::StateExists(_)))
+        }
+        // No call gives a strategy, but the refusal of another kind names it.
+        _ => {
+            let refused = store.update_state_strategy("list", StateStrategy::Snapshot).unwrap_err().to_string();
+            assert!(refused.contains("(AppendLog") || refused.contains("(List"), "{refused}");
+            refused.contains("(AppendLog")
+        }
+    };
+    for change in ["branch", "branch at", "register", "strategy"] {
+        let before = killed(&path, &dir.path().join(format!("before {change}")));
+        let line = read(&path, "state.journal").len();
+        match change {
+            "branch" => drop(store.create_branch(change, None).unwrap()),
+            "branch at" => drop(store.create_branch_at(change, "main", first.sequence).unwrap()),
+            "register" => register(&store, "new", StateStrategy::Snapshot),
+            _ => store.update_state_strategy("list", APPEND_LOG).unwrap(),
+        }
+        let after = killed(&path, &dir.path().join(format!("after {change}")));
+        for (what, copy) in damaged(&after, line) {
+            refused(&copy, &format!("{change}, {what}"));
+            fs::copy(before.join("branches.bin"), copy.join("branches.bin")).unwrap();
+            let store = Store::open(config(&copy)).unwrap_or_else(|error| panic!("{change}, {what}: {error}"));
+            assert!(!there(&store, change), "{change}, {what}");
+        }
+        refused(&without_journal(&after, &format!("{change} gone")), change);
+
+        // Killed before `branches.bin` was saved, and opened again: then what
+        // the line holds shows, so from the next save on it can't be lost.
+        let shown = killed(&after, &dir.path().join(format!("shown {change}")));
+        fs::copy(before.join("branches.bin"), shown.join("branches.bin")).unwrap();
+        let reopened = Store::open(config(&shown)).unwrap();
+        if !change.starts_with("branch") {
+            assert!(there(&reopened, change), "{change}");
+            reopened.checkpoint().unwrap();
+            for (what, copy) in damaged(&shown, line) {
+                refused(&copy, &format!("{change}, shown, {what}"));
+            }
+        }
+
+        // An update after it: only that line is lost, and the log has it.
+        let line = read(&path, "state.journal").len();
+        let value = format!("\"after {change}\"");
+        set(&store, "state-1", &value);
+        store.checkpoint().unwrap();
+        for (what, copy) in damaged(&path, line) {
+            let store = Store::open(config(&copy)).unwrap_or_else(|error| panic!("after {change}, {what}: {error}"));
+            assert_eq!(store.get_state("state-1").unwrap().unwrap(), value.as_bytes(), "{change}, {what}");
+            assert!(there(&store, change), "after {change}, {what}");
+        }
     }
+    assert_eq!(read(&path, "state.bin"), read(&updated, "state.bin"), "all of it went to one journal");
 }
 
 #[test]
@@ -388,7 +465,8 @@ fn files_that_dont_belong_together_are_refused() {
         change(&copy);
         let refused = Store::open(config(&copy)).err().unwrap_or_else(|| panic!("{what}: opened"));
         assert!(matches!(refused, StoreError::Corruption(_)), "{what}: {refused}");
-        assert!(refused.to_string().contains("state."), "{what}: {refused}");
+        let named = if what.ends_with("branches.bin") { "branches.bin is damaged" } else { "state." };
+        assert!(refused.to_string().contains(named), "{what}: {refused}");
     };
     refusal("an older state.bin", &|copy| {
         fs::copy(early.join("state.bin"), copy.join("state.bin")).unwrap();
@@ -396,14 +474,33 @@ fn files_that_dont_belong_together_are_refused() {
     refusal("no state.bin", &|copy| {
         fs::rename(copy.join("state.bin"), copy.join("moved")).unwrap();
     });
+    refusal("a changed byte in branches.bin", &|copy| {
+        let mut bytes = read(copy, "branches.bin");
+        let at = bytes.windows(4).position(|name| name == b"main").unwrap();
+        bytes[at] = b'r';
+        fs::write(copy.join("branches.bin"), bytes).unwrap();
+    });
+    refusal("neither state file", &|copy| {
+        for file in ["state.bin", "state.journal"] {
+            fs::rename(copy.join(file), copy.join(format!("moved-{file}"))).unwrap();
+        }
+    });
     refusal("a changed byte in state.bin", &|copy| {
         let mut bytes = read(copy, "state.bin");
         let at = bytes.windows(8).position(|name| name == b"state-77").unwrap();
         bytes[at + 7] = b'8';
         fs::write(copy.join("state.bin"), bytes).unwrap();
     });
-    let store = Store::open(config(&path)).unwrap();
-    assert_eq!(store.get_state("state-1").unwrap().unwrap(), b"last");
+    // Both files from before: they lack only updates, and those are in the log.
+    let older = killed(&path, &dir.path().join("both older"));
+    for file in ["state.bin", "state.journal"] {
+        fs::copy(early.join(file), older.join(file)).unwrap();
+    }
+    for path in [&path, &older] {
+        let store = Store::open(config(path)).unwrap();
+        assert_eq!(store.get_state("state-1").unwrap().unwrap(), b"last");
+        assert_eq!(store.get_state("state-499").unwrap().unwrap(), round.to_string().as_bytes());
+    }
 }
 
 /// Every release opens a store that names no places, so its files stay as
