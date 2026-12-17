@@ -21,6 +21,7 @@
 //! few entries, and the two versions keep sharing every untouched chunk.
 
 use super::field_index::{ChunkValues, FieldIndexKind, FieldValues};
+use super::places::Table;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use lru::LruCache;
@@ -235,11 +236,13 @@ struct Chunk {
     /// The values searches read from these items, by field. They go when the
     /// items change, and a copy of the chunk, made to be changed, has none.
     fields: Mutex<Vec<(String, FieldIndexKind, Arc<FieldValues>)>>,
+    /// Where the log holds a table of these items. It goes as `fields` do.
+    table: OnceLock<Table>,
 }
 
 impl Clone for Chunk {
     fn clone(&self) -> Self {
-        Chunk { items: self.items.clone(), fields: Mutex::default() }
+        Chunk { items: self.items.clone(), ..Self::default() }
     }
 }
 
@@ -247,6 +250,7 @@ impl Chunk {
     fn items_mut(self: &mut Arc<Self>) -> &mut Vec<Item> {
         let chunk = Arc::make_mut(self);
         chunk.fields.get_mut().clear();
+        chunk.table.take();
         &mut chunk.items
     }
 
@@ -349,6 +353,35 @@ impl StateItems {
         Ok(json)
     }
 
+    pub(crate) fn is_canonical(&self) -> bool {
+        self.canonical
+    }
+
+    pub(super) fn item(&self, index: usize) -> Option<&Item> {
+        self.chunks.get(index / CHUNK)?.items.get(index % CHUNK)
+    }
+
+    /// The items by chunk, with where the log holds the chunk's table.
+    pub(super) fn blocks(&self) -> impl Iterator<Item = (&[Item], Option<&Table>)> {
+        self.chunks.iter().map(|chunk| (&chunk.items[..], chunk.table.get()))
+    }
+
+    /// Append up to `CHUNK` items whose table the log holds.
+    pub(super) fn push_block(&mut self, items: Vec<Item>, table: Table) {
+        if self.len % CHUNK != 0 {
+            return items.into_iter().for_each(|item| self.push(item));
+        }
+        self.len += items.len();
+        self.chunks.push(Arc::new(Chunk { items, table: table.into(), ..Chunk::default() }));
+    }
+
+    /// Note where a copy of this list put the table of each chunk.
+    pub(super) fn note_tables(&self, tables: Vec<Table>) {
+        for (chunk, table) in self.chunks.iter().zip(tables) {
+            let _ = chunk.table.set(table);
+        }
+    }
+
     fn entries(&self, start: usize, end: usize) -> impl Iterator<Item = &Item> + '_ {
         let end = end.min(self.len);
         (start.min(end)..end).map(move |i| &self.chunks[i / CHUNK].items[i % CHUNK])
@@ -356,7 +389,7 @@ impl StateItems {
 
     /// Append items `start..end`, clamped to the length, to `text` with commas
     /// between them. Returns where each one is in it.
-    fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
+    pub(super) fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
         text.reserve(self.entries(start, end).map(|item| item.len() + 1).sum());
         let mut spans = Vec::with_capacity(end.min(self.len).saturating_sub(start));
         // The part of the log read last, and where it starts there.
@@ -453,7 +486,7 @@ impl StateItems {
             chunks.push(if unchanged {
                 Arc::clone(chunk)
             } else {
-                Arc::new(Chunk { items, fields: Mutex::default() })
+                Arc::new(Chunk { items, ..Chunk::default() })
             });
         }
         Some(StateItems {
@@ -472,7 +505,7 @@ impl StateItems {
             _ => {
                 let mut items = Vec::with_capacity(16);
                 items.push(item);
-                self.chunks.push(Arc::new(Chunk { items, fields: Mutex::default() }));
+                self.chunks.push(Arc::new(Chunk { items, ..Chunk::default() }));
             }
         }
         self.len += 1;

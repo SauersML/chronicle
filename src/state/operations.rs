@@ -462,6 +462,10 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
 
             serde_json::to_vec(&obj).map_err(|e| StoreError::Serialization(e.to_string()))
         }
+
+        StateOperation::List(_) => Err(StoreError::InvalidOperation(
+            "a List names places in a store's log: read the operation with Store::get_state_update".into(),
+        )),
     }
 }
 

@@ -3,9 +3,10 @@
 
 use super::cache::{reserialized, Item, StateItems};
 use super::chain_walk::{ChainWalk, Reach, Step};
+use super::places::{List, Table};
 use crate::error::Result;
 use crate::records::RecordLog;
-use crate::types::PayloadEncoding;
+use crate::types::{Copied, PayloadEncoding, Record};
 use serde::Deserialize;
 use serde_bytes::Bytes;
 use serde_json::value::RawValue;
@@ -41,11 +42,22 @@ enum Operation<'a> {
     Snapshot(&'a Bytes),
     #[serde(borrow)]
     DeltaSnapshot(&'a Bytes),
+    #[serde(borrow)]
+    List(List<'a>),
+}
+
+/// The list copy that `record` holds, if it holds one.
+pub(super) fn list_in(record: &Record) -> Option<List<'_>> {
+    match rmp_serde::from_slice::<Update>(&record.payload).ok()?.operation {
+        Operation::List(list) => Some(list),
+        _ => None,
+    }
 }
 
 /// What an operation does to the list, with its items as they are kept.
 enum Change {
     Add(Vec<Item>),
+    AddBlocks(Vec<(Table, Vec<Item>)>),
     Remove(usize, usize),
     Replace(usize, Item),
 }
@@ -55,12 +67,16 @@ enum Change {
 /// list or doesn't materialize, and for a chain with a `Delta` or a record in
 /// the older JSON form. The caller then materializes the value, for its items
 /// or error.
-pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<StateItems>> {
+///
+/// With `hold_lone`, an item with few beside it in the log is kept in memory.
+pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64, hold_lone: bool) -> Result<Option<StateItems>> {
     // Whether an operation newer than the one being read changes the list. The
     // value is then serialized anew, each item in serde_json's own spelling.
     let mut changed = false;
     // Whether joining the items of a list written whole gives its text.
     let mut joins = false;
+    // Whether the walk ends at a list copy, whose items are in that spelling.
+    let mut copied = false;
     let walk = ChainWalk::decoding(log, head_offset, None, |record, offset, covered| {
         let update = match record.encoding {
             PayloadEncoding::MessagePack => rmp_serde::from_slice::<Update>(&record.payload).ok(),
@@ -70,25 +86,28 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
             return Ok(Step { prev: None, reach: Reach::Whole, value: None });
         };
         let reach = match update.operation {
-            Operation::Set(_) | Operation::Snapshot(_) => Reach::Whole,
-            Operation::DeltaSnapshot(_) => Reach::SinceSnapshot,
+            Operation::DeltaSnapshot(_) | Operation::List(List { copied: Copied::DeltaSnapshot, .. }) => {
+                Reach::SinceSnapshot
+            }
+            Operation::Set(_) | Operation::Snapshot(_) | Operation::List(_) => Reach::Whole,
             _ => Reach::Change,
         };
         changed |= !matches!(reach, Reach::Whole);
         // The walk leaves this one out: the newer snapshot holds its items.
         let left_out = covered && matches!(reach, Reach::Change);
-        let step = |value| Step { prev: update.prev_update_offset, reach, value };
+        let prev = update.prev_update_offset;
         if left_out {
-            return Ok(step(None));
+            return Ok(Step { prev, reach, value: None });
         }
 
         // The whole list takes a read of the log for each place it lies in, so
         // items with few beside them stay in memory.
-        let lone = match &update.operation {
-            Operation::Append(_) | Operation::Edit { .. } => true,
-            Operation::AppendMany(texts) => texts.len() < 16,
-            _ => false,
-        };
+        let lone = hold_lone
+            && match &update.operation {
+                Operation::Append(_) | Operation::Edit { .. } => true,
+                Operation::AppendMany(texts) => texts.len() < 16,
+                _ => false,
+            };
         let payload = RecordLog::payload_offset(record, offset);
         let item = |text: &[u8]| -> Option<Item> {
             if changed {
@@ -108,7 +127,7 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
             let items: Vec<&RawValue> = serde_json::from_slice(text).ok()?;
             items.iter().map(|raw| item(raw.get().as_bytes())).collect()
         };
-        Ok(step(match update.operation {
+        let value = match update.operation {
             Operation::Set(text) | Operation::Snapshot(text) => {
                 let items = if text.is_empty() { Some(Vec::new()) } else { list(text) };
                 items.map(|items| {
@@ -118,6 +137,10 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
                 })
             }
             Operation::DeltaSnapshot(text) => list(text).map(Change::Add),
+            Operation::List(list) => {
+                copied |= matches!(reach, Reach::Whole);
+                Some(Change::AddBlocks(list.read(log, &record.payload, payload)?))
+            }
             Operation::Append(text) => item(text).map(|item| Change::Add(vec![item])),
             Operation::AppendMany(texts) if !texts.is_empty() => {
                 texts.iter().map(|text| item(text)).collect::<Option<_>>().map(Change::Add)
@@ -125,7 +148,8 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
             Operation::AppendMany(_) => None,
             Operation::Redact { start, end } => Some(Change::Remove(start, end)),
             Operation::Edit { index, new_value } => item(new_value).map(|item| Change::Replace(index, item)),
-        }))
+        };
+        Ok(Step { prev, reach, value })
     });
     let mut changes = Vec::new();
     for change in walk {
@@ -136,11 +160,12 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
     }
 
     let mut items = StateItems::in_log(log);
-    items.canonical = changed;
-    items.joins_exactly = changed || joins;
+    items.canonical = changed || copied;
+    items.joins_exactly = changed || copied || joins;
     for change in changes.into_iter().rev() {
         match change {
             Change::Add(added) => added.into_iter().for_each(|item| items.push(item)),
+            Change::AddBlocks(blocks) => blocks.into_iter().for_each(|(table, block)| items.push_block(block, table)),
             Change::Remove(start, end) => items.remove_range(start, end),
             Change::Replace(index, item) => {
                 if !items.set(index, item) {
