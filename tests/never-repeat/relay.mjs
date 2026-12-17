@@ -5,7 +5,7 @@
 // Each process is recorded, and the disk is followed over all of them. Then the power goes after any call of the last one.
 // In between, one process may tear the end of the log, as a kill in the middle of a write does, and a sync may fail once.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,7 +46,9 @@ if (process.argv[2] === '--act') {
       // The front of a record whose content never arrived in full.
       const head = Buffer.alloc(40), type = Buffer.from(JOURNAL), length = Buffer.alloc(5);
       head.write('REC\0', 'latin1'); head[4] = 1; head.writeBigUInt64LE(1n << 30n, 6); head.writeBigUInt64LE(1n << 30n, 14); head.writeUInt16LE(type.length, 38); length.writeUInt32LE(5000, 1);
-      appendFileSync(join(path, 'records.log'), Buffer.concat([head, type, length, Buffer.from(TORN.repeat(20))]));
+      // It is on the disk already, as when the system wrote it out by itself. Otherwise it could never come back.
+      const end = openSync(join(path, 'records.log'), 'a');
+      writeSync(end, Buffer.concat([head, type, length, Buffer.from(TORN.repeat(20))])); fsyncSync(end); closeSync(end);
       say('t');
     }
     if (what === 'kill') process.kill(process.pid, 'SIGKILL');
@@ -206,14 +208,16 @@ const report = (name, { tally, bad }) => { if (!tally['with a promise']) { say(`
 const control = (name, { tally, bad }, sign) => { const caught = bad.filter(one => sign.test(one)).length; say(`${caught ? 'CONTROL as it should be' : 'CONTROL FAILED'}, ${name}: ${tally.images} images, ${caught} show it${caught ? `, for example ${bad.find(one => sign.test(one)).slice(0, 160)}` : ''}`); if (!caught) red++; };
 /** The syncs of the log in the last process: while it opened, and later. */
 const syncs = ({ parts, acks }) => { const calls = parts.at(-1), opened = calls.findIndex(call => call.name === 'write' && nameIn(call) === acks && textIn(call).startsWith('o')); return { calls, opened, opening: calls.slice(0, opened).filter(onLog), later: calls.slice(opened).filter(onLog) }; };
+// A log shorter than state.bin says makes the store refuse. Then the broken promise shows as well.
+const BROKEN = /promised and missing|it refuses to open/;
 const ALL = ['lost', 'cut', 'zeros', 'hole'], A = [['open'], ['first'], ['put', 12], ['sync'], ['put', 15], ['kill']];
 
 // 1. A writes and is killed. B only opens and syncs. Everything of A's is promised then.
 const one = record([A, [['open'], ['sync'], ['put', 4], ['kill']]]), first = syncs(one);
 say(`${o.name}: the second process synced the log ${first.opening.length} times while it opened and ${first.later.length} times in its sync()`);
 report('found and promised', cut(one, ALL));
-control('no sync of the log in the second process', cut(one, ['lost', 'cut'], call => !onLog(call)), /promised and missing/);
-if (!first.later.length) control('no sync of the log while it opens', cut(one, ['lost', 'cut'], call => !first.opening.includes(call)), /promised and missing/);
+control('no sync of the log in the second process', cut(one, ['lost', 'cut'], call => !onLog(call)), BROKEN);
+if (!first.later.length) control('no sync of the log while it opens', cut(one, ['lost', 'cut'], call => !first.opening.includes(call)), BROKEN);
 else say(`${o.name}: its sync() syncs the log itself, so nothing rests on the open alone`);
 
 // 2. The same with a torn end, which B's open cuts off.
@@ -227,19 +231,20 @@ control('no sync of the log after the cut', cut(two, ['lost'], call => !(onLog(c
 const plan = [['open'], ['put', 5], ['sync'], ['put', 5], ['sync'], ['kill']], whole = record([A, plan]);
 const failed = { tally: {}, bad: [] };
 let told = 0, places = 0;
+const silent = {};
 for (const name of ['fsync', 'fdatasync']) {
   const calls = whole.parts.at(-1), opened = syncs(whole).opened, before = calls.slice(0, opened).filter(call => call.name === name).length, all = calls.filter(call => call.name === name).length;
   for (let n = before + 1; n <= all; n++) {
     const run = record([A, plan], [name, n]), got = cut(run, ['lost', 'cut']);
     places++;
-    if (run.lines.some(line => line.startsWith('x '))) told++;
+    if (run.lines.some(line => line.startsWith('x '))) told++; else { const where = nameIn(calls.filter(call => call.name === name)[n - 1]).slice(whole.store.length) || 'the folder'; silent[where] = (silent[where] ?? 0) + 1; }
     for (const [what, many] of Object.entries(got.tally)) failed.tally[what] = (failed.tally[what] ?? 0) + many;
     failed.bad.push(...got.bad.map(text => `${name} ${n} fails, ${text}`));
     gone(run.room);
   }
 }
 if (!places) throw new Error('premise: there are syncs that can fail');
-say(`${o.name}: ${places} places where a sync can fail, ${told} times the caller was told`);
+say(`${o.name}: ${places} places where a sync can fail, ${told} times the caller was told${places > told ? `, not for ${JSON.stringify(silent)}` : ''}`);
 report('a sync that failed once', failed);
 
 // 4. Many saves with nothing new in the log, by a process that wrote and by one that only found the store.
