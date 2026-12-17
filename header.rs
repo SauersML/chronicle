@@ -1,7 +1,8 @@
 //! Throwaway: what one damaged byte in a record's header does, on made-up data. It uses only what 0.8.1 has too, so both can be asked the same.
+use crate::records::RecordLog;
 use crate::types::*;
 use crate::{Store, StoreConfig};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -126,6 +127,36 @@ pub(crate) fn history(path: &Path, die: &mut Die, turns: usize) {
         }
     }
     store.sync().unwrap();
+}
+
+/// Where the log's numbers don't go on as they should: IDs by one from record to record, sequences by one within a branch.
+/// With `points`, the branches of `branches.bin` and where each starts, a branch's first record is checked too, and a branch it lacks counts.
+fn out_of_step(bytes: &[u8], points: Option<&HashMap<u64, u64>>) -> BTreeMap<&'static str, usize> {
+    let mut found = BTreeMap::new();
+    let mut before: Option<u64> = None;
+    let mut heads: HashMap<u64, u64> = HashMap::new();
+    for start in starts(bytes) {
+        let [id, sequence, branch] = [6, 14, 22].map(|at| number(&bytes[start + at..start + at + 8]) as u64);
+        if before.is_some_and(|before| before.wrapping_add(1) != id) {
+            *found.entry("ID").or_default() += 1;
+        }
+        before = Some(id);
+        let last = heads.insert(branch, sequence).or_else(|| {
+            let points = points?;
+            if !points.contains_key(&branch) {
+                *found.entry("branch that branches.bin lacks").or_default() += 1;
+            }
+            points.get(&branch).copied()
+        });
+        if last.is_some_and(|last| last.wrapping_add(1) != sequence) {
+            *found.entry("sequence").or_default() += 1;
+        }
+    }
+    found
+}
+
+fn branch_points(store: &Store) -> HashMap<u64, u64> {
+    store.list_branches().iter().map(|branch| (branch.id.0, branch.branch_point.map_or(0, |at| at.0))).collect()
 }
 
 /// What a store answers, by question. An error is an answer that says so.
@@ -285,13 +316,28 @@ pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until
     let opened = open(&good).unwrap();
     let asked = questions(&opened, &bytes);
     let answers = ask(&opened, &asked, extra);
+    let points = branch_points(&opened);
     drop(opened);
+    println!("ATTACK numbers, {what}, undamaged: log alone {:?}, with branches.bin {:?}", out_of_step(&bytes, None), out_of_step(&bytes, Some(&points)));
+    // The last record has no later one to compare with.
+    for part in [3, 4, 5] {
+        let (name, range) = fields(&bytes, *starts.last().unwrap()).swap_remove(part);
+        let (mut alone, mut with) = (0, 0);
+        for _ in 0..each {
+            let mut bytes = bytes.clone();
+            bytes[range.start + die.below(8)] ^= 1 + die.below(255) as u8;
+            alone += usize::from(!out_of_step(&bytes, None).is_empty());
+            with += usize::from(!out_of_step(&bytes, Some(&points)).is_empty());
+        }
+        println!("ATTACK numbers, {what}, the last record, {name}: of {each} the log alone shows {alone}, with branches.bin {with}");
+    }
     let failed = answers.values().filter(|answer| answer.is_err()).count();
     println!("ATTACK header, {what}: {} records, {} bytes, {} questions, {failed} of them an error before any damage", starts.len(), bytes.len(), answers.len());
     let mut missed = Vec::new();
     for part in 0..fields(&bytes, 0).len() {
         let mut tally = Tally::default();
         let name = fields(&bytes, 0)[part].0;
+        let (mut alone, mut with) = (0, 0);
         let mut done = 0;
         while done < each {
             let range = fields(&bytes, starts[middle.start + die.below(middle.len())]).swap_remove(part).1;
@@ -305,6 +351,10 @@ pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until
             let mut bytes = bytes.clone();
             bytes[range.start + die.below(range.len())] ^= 1 + die.below(255) as u8;
             fs::write(hurt.join("records.log"), &bytes).unwrap();
+            if (3..6).contains(&part) {
+                alone += usize::from(!out_of_step(&bytes, None).is_empty());
+                with += usize::from(!out_of_step(&bytes, Some(&points)).is_empty());
+            }
             match catch_unwind(AssertUnwindSafe(|| open(&hurt).map(|store| ask(&store, &asked, extra)))) {
                 Err(_) => tally.panics += 1,
                 Ok(Err(_)) => tally.refused += 1,
@@ -326,6 +376,9 @@ pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until
             "ATTACK header, {what}, {part:02} {name}: refused {}, all right {}, only errors {}, silently different {} ({} of them with errors too), panics {} {:?}",
             tally.refused, tally.right, tally.says_so, tally.silent, tally.silent_with_errors, tally.panics, tally.how
         );
+        if (3..6).contains(&part) {
+            println!("ATTACK numbers, {what}, the same cases, {name}: of {each} the log alone shows {alone}, with branches.bin {with}");
+        }
         // For a format whose checksum covers the whole record. An open with a saved index doesn't read every record, so there an error will do.
         let noticed = if until == usize::MAX { tally.refused } else { tally.refused + tally.says_so };
         if std::env::var("CHECKSUM_COVERS_ALL").is_ok_and(|on| on == "1") && noticed < each {
@@ -343,4 +396,108 @@ fn whole_values() {
     let store = dir.path().join("store");
     history(&store, &mut die, 220);
     attack(&store, "whole values", &mut die, 100, usize::MAX, &|_, _| {});
+}
+
+/// Do the numbers go up by one in stores that nothing damaged?
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn numbers_of_healthy_stores() {
+    let mut found = BTreeMap::<&str, (usize, usize, BTreeMap<String, usize>)>::new();
+    let mut check = |what: &'static str, path: &Path| {
+        // Opening it shows that the store counts as healthy.
+        let store = open(path).unwrap_or_else(|error| panic!("{what}: {error}"));
+        let points = branch_points(&store);
+        drop(store);
+        let bytes = fs::read(path.join("records.log")).unwrap();
+        let entry = found.entry(what).or_default();
+        entry.0 += 1;
+        entry.1 += starts(&bytes).len();
+        for (how, numbers) in [("log alone", out_of_step(&bytes, None)), ("with branches.bin", out_of_step(&bytes, Some(&points)))] {
+            for (name, n) in numbers {
+                *entry.2.entry(format!("{how}, {name}")).or_default() += n;
+            }
+        }
+    };
+    for seed in 0..20 {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut die = Die(900 + seed);
+        let at = |name: &str| dir.path().join(name);
+        history(&at("closed"), &mut die, 200);
+        check("closed", &at("closed"));
+        let copy = |name: &str| {
+            copy_all(&at("closed"), &at(name));
+            at(name)
+        };
+
+        let path = copy("a branch from an earlier point");
+        let store = open(&path).unwrap();
+        let head = store.current_branch().head.0;
+        let name = store.current_branch().name;
+        let made = store.create_branch_at("earlier", &name, Sequence(head / 2)).unwrap().id;
+        let empty = store.create_empty_branch("empty", Some(&name)).unwrap().id;
+        go_on(&store, &mut die, &[store.current_branch().id, made, empty], 40);
+        drop(store);
+        check("branches from an earlier point, and an empty one", &path);
+
+        let store = open(&path).unwrap();
+        store.delete_branch("earlier").unwrap();
+        go_on(&store, &mut die, &[store.current_branch().id, empty], 20);
+        drop(store);
+        check("a branch deleted", &path);
+
+        let path = copy("compacted");
+        let store = open(&path).unwrap();
+        store.compact_all_states_on(store.current_branch().id).unwrap();
+        go_on(&store, &mut die, &[store.current_branch().id], 20);
+        drop(store);
+        check("states compacted", &path);
+
+        // A kill, then a power cut: state files from the last sync, a log that goes on, its end cut.
+        let path = copy("killed");
+        let store = open(&path).unwrap();
+        store.sync().unwrap();
+        copy_all(&path, &at("synced"));
+        let synced = fs::metadata(path.join("records.log")).unwrap().len() as usize;
+        go_on(&store, &mut die, &[store.current_branch().id], 40);
+        copy_all(&path, &at("kill"));
+        drop(store);
+        let log = fs::read(path.join("records.log")).unwrap();
+        fs::write(at("synced").join("records.log"), &log[..synced + die.below(log.len() - synced)]).unwrap();
+        for (what, path) in [("killed, then written on", at("kill")), ("end cut, then written on", at("synced"))] {
+            let store = open(&path).unwrap();
+            go_on(&store, &mut die, &[store.current_branch().id], 20);
+            drop(store);
+            check(what, &path);
+        }
+
+        // A write that fails, as on a full disk, and later ones that don't.
+        let path = copy("a failed write");
+        {
+            let sequence = open(&path).unwrap().current_branch().head.0;
+            let main = open(&path).unwrap().current_branch().id;
+            let log = RecordLog::open(path.join("records.log")).unwrap();
+            let write = |n: u64| log.append(RecordInput::raw("message", b"text".to_vec()), main, Sequence(sequence + n));
+            write(1).unwrap();
+            *log.write_failures.lock() = 1;
+            write(2).unwrap_err();
+            write(2).unwrap();
+            log.sync().unwrap();
+        }
+        check("a failed write, then others", &path);
+    }
+    for (what, (stores, records, numbers)) in found {
+        println!("ATTACK healthy, {what}: {stores} stores, {records} records, out of step: {numbers:?}");
+    }
+}
+
+fn go_on(store: &Store, die: &mut Die, branches: &[BranchId], turns: usize) {
+    for n in 0..turns {
+        let branch = branches[die.below(branches.len())];
+        let text = format!("\"on {n} {:x}\"", die.next()).into_bytes();
+        match die.below(3) {
+            0 => drop(store.append_on(branch, RecordInput::raw("message", text)).unwrap()),
+            1 => drop(store.update_state_on(branch, "body", StateOperation::Set(text)).unwrap()),
+            _ => drop(store.update_state_on(branch, "list", StateOperation::Append(text)).unwrap()),
+        }
+    }
 }
