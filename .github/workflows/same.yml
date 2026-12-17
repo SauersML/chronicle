@@ -38,16 +38,16 @@ jobs:
           done
       - name: headers, 0.8.1
         if: always()
-        run: bash mine/attack.sh v081 header:: --release
+        run: 'bash mine/attack.sh v081 header:: --release'
       - name: headers, new
         if: always()
-        run: bash mine/attack.sh new header --release
+        run: 'bash mine/attack.sh new header --release'
       - name: the seven that opened
         if: always()
-        run: bash mine/attack.sh v495 attack::a_crash_after --release
+        run: 'bash mine/attack.sh v495 attack::a_crash_after --release'
       - name: all attacks, new, release
         if: always()
-        run: bash mine/attack.sh new attack:: --release
+        run: 'bash mine/attack.sh new attack:: --release'
       - name: all attacks, new, debug
         if: always()
-        run: bash mine/attack.sh new attack::
+        run: 'bash mine/attack.sh new attack::'
