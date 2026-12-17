@@ -1,0 +1,49 @@
+name: context-manager suite at one commit (throwaway)
+on: { push: { branches: ['bench/cm-484'] } }
+permissions: { contents: read }
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: anima-research/context-manager, ref: bdbedfd39e882ac4869e46de6fa4691744d85162, persist-credentials: false }
+      - run: test "$(git rev-parse HEAD)" = bdbedfd39e882ac4869e46de6fa4691744d85162
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.12.0' }
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
+      - run: bash scripts/test-each-file.sh
+  floor-legs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs: { legs: '${{ steps.legs.outputs.legs }}' }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: anima-research/context-manager, ref: bdbedfd39e882ac4869e46de6fa4691744d85162, persist-credentials: false }
+      - run: test "$(git rev-parse HEAD)" = bdbedfd39e882ac4869e46de6fa4691744d85162
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.12.0' }
+      - id: legs
+        run: |
+          legs=$(node scripts/install-dependency-floors.mjs)
+          echo "legs=$legs" >> "$GITHUB_OUTPUT"
+  floors:
+    needs: floor-legs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { leg: '${{ fromJSON(needs.floor-legs.outputs.legs) }}' } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: anima-research/context-manager, ref: bdbedfd39e882ac4869e46de6fa4691744d85162, persist-credentials: false }
+      - run: test "$(git rev-parse HEAD)" = bdbedfd39e882ac4869e46de6fa4691744d85162
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.12.0' }
+      - run: npm ci
+      - env: { LEG: '${{ toJSON(matrix.leg) }}' }
+        run: node scripts/install-dependency-floors.mjs
+      - run: npm ls
+      - run: npx tsc --noEmit
+      - run: npm run build
+      - run: bash scripts/test-each-file.sh
