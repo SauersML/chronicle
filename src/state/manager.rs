@@ -640,7 +640,8 @@ impl StateManager {
                     return Err(StoreError::Corruption(format!(
                         "state '{}' on branch {:?} has chain offset {} at/past the valid log \
                          length {}; state metadata is newer than the durable log (torn tail or \
-                         corrupt state.bin)",
+                         corrupt state.bin). If this is a copy made while a program had the store open, \
+                         close the store and copy all of it again",
                         state_id, branch, offset, valid_len
                     )));
                 }
@@ -2282,14 +2283,17 @@ impl StateManager {
         if found >= needed {
             return Ok(());
         }
-        Err(StoreError::Corruption(format!(
-            "{} and the state.journal beside it lack what branches.bin was saved after: they are number {} with {} bytes, \
-             and it needs number {} with {}. So their end is damaged, or they are older. Restore the three files together",
-            self.path.display(),
-            found.0,
-            found.1,
-            needed.0,
-            needed.1,
+        if saved.journal.as_ref().is_some_and(|journal| !journal.is_there()) {
+            return Err(StoreError::Corruption(format!(
+                "{} is damaged at its end, in what branches.bin was saved after. If this is a copy made while a program \
+                 had the store open, close the store and copy all of it again. Otherwise put all of its files back from \
+                 one backup",
+                self.journal_path().display()
+            )));
+        }
+        Err(StoreError::MixedFiles(format!(
+            "{} and the state.journal beside it end before what branches.bin was saved after",
+            self.path.display()
         )))
     }
 

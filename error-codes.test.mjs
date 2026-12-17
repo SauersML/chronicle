@@ -39,7 +39,7 @@ test('ErrorCode lists every code, each named as its value', () => {
     'BlobNotFound', 'BranchExists', 'BranchNotFound', 'ChecksumMismatch', 'Corruption',
     'Deserialization', 'DurabilityLost', 'HashMismatch', 'InvalidFormat', 'InvalidOperation',
     'InvalidSequence', 'Io',
-    'Locked', 'NotInitialized', 'RecordNotFound', 'Serialization', 'StateExists',
+    'Locked', 'MixedFiles', 'NotInitialized', 'RecordNotFound', 'Serialization', 'StateExists',
     'StateNotRegistered', 'StoreClosed', 'StrategyMismatch', 'SubscriptionDropped',
     'SubscriptionNotFound', 'Transaction',
   ]);

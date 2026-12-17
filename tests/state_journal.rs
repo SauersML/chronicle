@@ -360,10 +360,14 @@ fn a_lost_last_line_is_noticed_unless_the_log_gives_it_back() {
         });
         copies.collect()
     };
-    let refused = |copy: &Path, what: &str| {
+    // Only bytes that are there can be damaged. Both say what to do.
+    let refused = |copy: &Path, line: usize, what: &str| {
         let error = Store::open(config(copy)).err().unwrap_or_else(|| panic!("{what}: opened"));
-        assert!(matches!(error, StoreError::Corruption(_)), "{what}: {error}");
-        assert!(error.to_string().contains("branches.bin was saved after"), "{what}: {error}");
+        let is_longer = fs::metadata(copy.join("state.journal")).is_ok_and(|found| found.len() > line as u64);
+        assert_eq!(matches!(error, StoreError::Corruption(_)), is_longer, "{what}: {error}");
+        assert_eq!(matches!(error, StoreError::MixedFiles(_)), !is_longer, "{what}: {error}");
+        assert!(error.to_string().contains("what branches.bin was saved after"), "{what}: {error}");
+        assert!(error.to_string().contains("lose the store and copy all of it again"), "{what}: {error}");
     };
     let without_journal = |from: &Path, to: &str| {
         let copy = killed(from, &dir.path().join(to));
@@ -410,12 +414,12 @@ fn a_lost_last_line_is_noticed_unless_the_log_gives_it_back() {
         }
         let after = killed(&path, &dir.path().join(format!("after {change}")));
         for (what, copy) in damaged(&after, line) {
-            refused(&copy, &format!("{change}, {what}"));
+            refused(&copy, line, &format!("{change}, {what}"));
             fs::copy(before.join("branches.bin"), copy.join("branches.bin")).unwrap();
             let store = Store::open(config(&copy)).unwrap_or_else(|error| panic!("{change}, {what}: {error}"));
             assert!(!there(&store, change), "{change}, {what}");
         }
-        refused(&without_journal(&after, &format!("{change} gone")), change);
+        refused(&without_journal(&after, &format!("{change} gone")), line, change);
 
         // Killed before `branches.bin` was saved, and opened again: then what
         // the line holds shows, so from the next save on it can't be lost.
@@ -426,7 +430,7 @@ fn a_lost_last_line_is_noticed_unless_the_log_gives_it_back() {
             assert!(there(&reopened, change), "{change}");
             reopened.checkpoint().unwrap();
             for (what, copy) in damaged(&shown, line) {
-                refused(&copy, &format!("{change}, shown, {what}"));
+                refused(&copy, line, &format!("{change}, shown, {what}"));
             }
         }
 
@@ -464,9 +468,13 @@ fn files_that_dont_belong_together_are_refused() {
         let copy = killed(&path, &dir.path().join(what));
         change(&copy);
         let refused = Store::open(config(&copy)).err().unwrap_or_else(|| panic!("{what}: opened"));
-        assert!(matches!(refused, StoreError::Corruption(_)), "{what}: {refused}");
-        let named = if what.ends_with("branches.bin") { "branches.bin is damaged" } else { "state." };
-        assert!(refused.to_string().contains(named), "{what}: {refused}");
+        if let Some((_, file)) = what.split_once("a changed byte in ") {
+            assert!(matches!(refused, StoreError::Corruption(_)), "{what}: {refused}");
+            assert!(refused.to_string().contains(&format!("{file} is damaged")), "{what}: {refused}");
+        } else {
+            assert!(matches!(refused, StoreError::MixedFiles(_)), "{what}: {refused}");
+            assert!(refused.to_string().contains("state.bin"), "{what}: {refused}");
+        }
     };
     refusal("an older state.bin", &|copy| {
         fs::copy(early.join("state.bin"), copy.join("state.bin")).unwrap();
@@ -501,6 +509,106 @@ fn files_that_dont_belong_together_are_refused() {
         assert_eq!(store.get_state("state-1").unwrap().unwrap(), b"last");
         assert_eq!(store.get_state("state-499").unwrap().unwrap(), round.to_string().as_bytes());
     }
+}
+
+/// A copy made while the store is written takes each file from a moment of its
+/// own. Whatever the mix, an open reads what the log holds, on every branch
+/// and with every registration that `branches.bin` was saved after, or it says
+/// that the store has to be copied again.
+#[test]
+fn files_from_different_moments_read_right_or_ask_for_a_new_copy() {
+    const FILES: [&str; 4] = ["records.log", "state.bin", "state.journal", "branches.bin"];
+    type Values = std::collections::BTreeMap<String, Vec<Option<Vec<u8>>>>;
+    let values = |store: &Store| -> Values {
+        let states = |id| (0..6).map(|n| store.get_state_on(id, &format!("state-{n}")).unwrap()).collect();
+        store.list_branches().into_iter().map(|branch| (branch.name, states(branch.id))).collect()
+    };
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    // The moments: without a journal, its first state.bin, a new branch, a new
+    // registration, the next state.bin, a branch less.
+    let steps: [&dyn Fn(); 6] = [
+        &|| {
+            (0..6).for_each(|n| set(&store, &format!("state-{n}"), "\"old\""));
+            store.create_branch("old", None).unwrap();
+        },
+        &|| register(&store, "list", StateStrategy::List),
+        &|| {
+            set(&store, "state-1", "1");
+            store.create_branch("child", None).unwrap();
+            store.switch_branch("child").unwrap();
+            set(&store, "state-2", "2");
+            store.switch_branch("main").unwrap();
+        },
+        &|| {
+            register(&store, "new", StateStrategy::Snapshot);
+            set(&store, "state-3", "3");
+        },
+        &|| {
+            (0..40).for_each(|n| set(&store, &format!("{n}{}", "x".repeat(2000)), "4"));
+            store.checkpoint().unwrap();
+            set(&store, "state-4", "4");
+        },
+        &|| {
+            store.delete_branch("old").unwrap();
+        },
+    ];
+    let moments: Vec<(PathBuf, Values)> = steps
+        .iter()
+        .enumerate()
+        .map(|(n, step)| {
+            step();
+            store.checkpoint().unwrap();
+            (killed(&path, &dir.path().join(format!("moment-{n}"))), values(&store))
+        })
+        .collect();
+    let wholes: std::collections::HashSet<_> = moments.iter().map(|(moment, _)| read(moment, "state.bin")).collect();
+    assert_eq!(wholes.len(), 3, "without a journal, the first with one, and the next");
+
+    let (mut opened, mut mixed, mut cut) = (0, 0, 0);
+    for n in 0..moments.len().pow(4) {
+        let from = [0, 1, 2, 3].map(|file| n / moments.len().pow(file) % moments.len());
+        let what = format!("{FILES:?} from {from:?}");
+        let image = TempDir::new().unwrap();
+        fs::create_dir_all(image.path().join("blobs")).unwrap();
+        for (file, from) in FILES.iter().chain(&["MANIFEST"]).zip(from.iter().chain(&from[..1])) {
+            let _ = fs::copy(moments[*from].0.join(file), image.path().join(file));
+        }
+        let store = match Store::open(config(image.path())) {
+            Ok(store) => store,
+            Err(error) => {
+                let text = error.to_string();
+                // A kill leaves the state files no older than `branches.bin`,
+                // and the log no older than they are.
+                let killed = from[0] >= from[1] && from[1] == from[2] && from[2] >= from[3];
+                assert!(!killed, "{what}: {text}");
+                assert!(text.contains("lose the store and copy all of it again"), "{what}: {text}");
+                match error {
+                    StoreError::MixedFiles(_) => mixed += 1,
+                    _ => {
+                        assert!(from[0] < from[1].max(from[2]), "{what}: {text}");
+                        cut += 1;
+                    }
+                }
+                continue;
+            }
+        };
+        opened += 1;
+        for (branch, found) in values(&store) {
+            // The branch as the log has it: when it was made, or at the log's end.
+            let shows = |(_, values): &(PathBuf, Values)| values.get(&branch).cloned();
+            let made = moments.iter().position(|moment| shows(moment).is_some()).unwrap();
+            let expected = moments[..=from[0].max(made)].iter().rev().find_map(shows).unwrap();
+            assert_eq!(found, expected, "{what}: {branch}");
+        }
+        for (id, since) in [("list", 1), ("new", 3)] {
+            let again = StateRegistration { id: id.into(), strategy: StateStrategy::Snapshot, initial_value: None };
+            let registered = matches!(store.register_state(again), Err(StoreError::StateExists(_)));
+            assert!(registered || from[3] < since, "{what}: {id} isn't registered");
+        }
+    }
+    assert!(opened > 100 && mixed > 100 && cut > 100, "{opened} opened, {mixed} mixed, {cut} with a log too short");
 }
 
 /// Every release opens a store that names no places, so its files stay as

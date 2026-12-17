@@ -141,11 +141,10 @@ impl Journal {
             // Left by a save that wrote the next state.bin, which holds all of it.
             Some(base) if number < base.reach.0 => return Ok((Some(Self::new(path, base)), Vec::new())),
             _ => {
-                return refuse(
-                    "continues another state.bin than the one beside it, so states may be missing there. Restore \
-                     the two files together"
-                        .into(),
-                )
+                return Err(StoreError::MixedFiles(format!(
+                    "{} continues another state.bin than the one beside it",
+                    path.display()
+                )))
             }
         };
         let mut lines = Vec::new();
