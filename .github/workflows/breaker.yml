@@ -13,7 +13,6 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 1
-      max-parallel: 2
       matrix:
         target: [{"name": "the converter, killed at every step", "tests": "step stop --turns 12 --most 30 --only kills --far /mnt/far\nstep stop --turns 40 --only kills --far /mnt/far", "builds": ""}, {"name": "the converter, a late one, a lost end, a writer, a full disk, a power cut", "tests": "step stop --turns 12 --only half,left,late,lost\nwhich=before stop --turns 12 --only late > \"$RUNNER_TEMP/before.txt\" 2>&1; grep -m3 -E \"BAD.*(changed a store that is in use|says done over)\" \"$RUNNER_TEMP/before.txt\" && echo \"=== CONTROL as it should be: before the repair, late is caught\" || { echo \"=== CONTROL FAILED: late\"; tail -20 \"$RUNNER_TEMP/before.txt\"; red=1; }\nstep stop --turns 12 --only power\nwhich=before stop --turns 12 --only power > \"$RUNNER_TEMP/before.txt\" 2>&1; grep -m3 -E \"BAD.*(it isn't there|doesn't open)\" \"$RUNNER_TEMP/before.txt\" && echo \"=== CONTROL as it should be: before the repair, power is caught\" || { echo \"=== CONTROL FAILED: power\"; tail -20 \"$RUNNER_TEMP/before.txt\"; red=1; }\nstep stop --turns 40 --only lost,beside,full,power --full /mnt/small", "builds": ""}]
     steps:
