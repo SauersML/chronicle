@@ -17,7 +17,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { acknowledged } from './drive.mjs';
-import { CALLS, MODES, follow, parse, withoutLoneLogSyncs, writeImage } from './images.mjs';
+import { CALLS, MODES, follow, loneLogSyncs, parse, writeImage } from './images.mjs';
 import { settings } from './life.mjs';
 
 const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
@@ -181,7 +181,7 @@ async function damage() {
 
 // ---- kills ----
 const tally = {}, bad = [], where = {};
-let silent = 0;
+let silent = 0, missed = 0;
 const count = (round, outcome) => { (tally[round] ??= {})[outcome] = (tally[round][outcome] ?? 0) + 1; };
 const note = (round, result, detail) => {
   if (result.bad || result.failed) { const opened = !/^it does not open/.test(result.bad ?? 'it does not open'); count(round, 'BAD'); if (opened) silent++; bad.push(`${round} ${detail}: ${result.bad ?? result.failed}`); if (bad.length <= 12 || (opened && silent <= 6)) say(`BAD ${bad.at(-1)}`.slice(0, 900)); return false; }
@@ -386,9 +386,10 @@ async function kills() {
   if (rounds.includes('convert')) await conversions(Math.round(total * (alone ? 1 : 0.1)));
   say(`answers: ${answers.all}, of these ${answers.late} had not arrived in full when the reading process ended. ${answers.came.slice(0, 12).join(' | ')}`);
   const lost = Object.values(tally).reduce((sum, one) => sum + (one.BAD ?? 0), 0);
+  if (missed) { say(`the check MISSED ${missed} images in which promised bytes were gone`); }
   if (lost) say(`of the ${lost} BAD, ${silent} opened, and something synced was missing or wrong; the others refuse to open`);
-  if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost ? 0 : 1; }
-  else { say(lost ? `K: ${lost} BAD` : 'K: always opened, nothing synced was missing'); if (lost) process.exitCode = 1; }
+  if (o.broken) { say(lost ? `CONTROL as it should be: the broken build was caught ${lost} times` : 'CONTROL FAILED: the broken build was not caught, so the rounds above prove nothing'); process.exitCode = lost && !missed ? 0 : 1; }
+  else { say(lost ? `K: ${lost} BAD` : 'K: always opened, nothing synced was missing'); if (lost || missed) process.exitCode = 1; }
 }
 
 /** A power loss keeps what was synced and any part of the rest. The images come from a recording of the writer's calls. */
@@ -401,19 +402,33 @@ async function power(images, plain) {
     const one = await killed('write', { ...plain, store, acks, config }, null, ['strace', '-f', '-y', '-xx', '-s', '8388608', '-o', record, '-e', `trace=${CALLS}`, ...preload]);
     if (one.code !== 0) { say(`power: the recorded life FAILED: ${one.err.slice(0, 400)}`); process.exitCode = 1; return; }
     let calls = parse(readFileSync(record, 'latin1'));
-    if (o.broken === 'lonelog') { const less = withoutLoneLogSyncs(calls, acks); calls = less.calls; say(`life ${n}: ${less.gone} of ${less.all} syncs of the log left out, those without a state file behind them`); }
-    let last = 0;
+    const syncs = loneLogSyncs(calls, acks);
+    if (o.broken === 'lonelog') { calls = syncs.less; say(`life ${n}: ${syncs.gone} of ${syncs.all} syncs of the log left out, those without a state file beside them`); }
+    say(`life ${n}: syncs of the log by who waits for them, [with the state files, the log alone]: ${JSON.stringify(syncs.who)}. Told "saved" ${syncs.lone.length} times, ${syncs.lone.filter(Boolean).length} of them by the log alone`);
+    let last = 0, told = 0, open = false;
+    const exposed = [];
     const lines = [], points = [];
-    try { follow(calls, { root: store, acks, line: () => {}, at: (_, i) => { last = i; } }); } catch (error) { say(`power: NOT COVERED: ${error.message}`); return; }
-    const chosen = new Map(Array.from({ length: Math.min(60, images - n * 60) }, (_, j) => [Math.floor(rand('image', n, j) * last), j]));
-    follow(calls, { root: store, acks, line: line => { lines.push(line); }, at: (disk, i) => {
+    // The stretch that matters: somebody was told "saved", the log alone holds it, and nothing has synced the log since.
+    const look = { root: store, acks, line: line => { if (line.startsWith('s ')) open = syncs.lone[told++]; }, at: (_, i, name, on) => { last = i; if (['fsync', 'fdatasync'].includes(name) && on.endsWith('/records.log')) open = false; if (open) exposed.push(i); } };
+    try { follow(calls, look); } catch (error) { say(`power: NOT COVERED: ${error.message}`); return; }
+    const many = Math.min(60, images - n * 60);
+    say(`life ${n}: ${exposed.length} of ${last + 1} calls lie in the stretch in which only the log holds what was promised`);
+    // As many again in that stretch, since chance alone seldom gets there. The first ones stay where they always were.
+    const chosen = new Map([...(exposed.length ? Array.from({ length: many }, (_, j) => [exposed[Math.floor(rand('exposed', n, j) * exposed.length)], 60 + j]) : []), ...Array.from({ length: many }, (_, j) => [Math.floor(rand('image', n, j) * last), j])]);
+    // What the last sync promised: the log up to here, byte for byte. It is read from the calls alone, so it checks the check as well.
+    const logPath = join(store, 'records.log');
+    let disk = null, promised = null, heardSyncs = 0;
+    follow(calls, { root: store, acks, line: line => { lines.push(line); if (line.startsWith('s ')) promised = { bytes: disk.live.get(logPath).data, lone: syncs.lone[heardSyncs++] }; }, at: (now, i) => {
+      disk = now;
       if (!chosen.has(i)) return;
       const j = chosen.get(i), mode = Object.keys(MODES)[j % 4], to = join(DIR, `image-${n}-${j}`);
       writeImage(disk, store, to, mode, { next: () => Math.random(), int: most => Math.floor(rand('part', n, j, most) * most) });
-      points.push({ to, mode, lines: lines.slice(), i });
+      const left = existsSync(join(to, 'records.log')) ? readFileSync(join(to, 'records.log')) : Buffer.alloc(0);
+      points.push({ to, mode, lines: lines.slice(), i, lone: promised?.lone, gone: Boolean(promised) && !left.subarray(0, promised.bytes.length).equals(promised.bytes) });
     } });
-    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i }) => {
+    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i, lone, gone }) => {
       count('power', 'images');
+      if (lone) count('power', 'cut after a promise that the log alone holds');
       const asked = { config, acks: '', lines: heard, power: true }, detail = `life ${n}, call ${i}, unsynced part ${mode}`;
       if (BESIDE) copy(to, `${to}-beside`);
       if (o.keep) copy(to, `${to}-as-left`);
@@ -428,6 +443,11 @@ async function power(images, plain) {
           say(`${detail}: kept as ${at}`);
         }
         wipe(`${to}-as-left`);
+      }
+      if (gone) {
+        const refuses = /^it does not open/.test(result.bad ?? ''), noticed = refuses || result.bad || result.failed;
+        count('power', `PROMISED BYTES GONE from the log${lone ? ' after a sync of the log alone' : ''}: ${refuses ? 'it refuses to open' : noticed ? 'it opens, and the check noticed' : 'it opens, and the check MISSED it'}`);
+        if (!noticed) { missed++; say(`MISSED power ${detail}`); }
       }
       if (!compare('power', result, other, detail)) return;
       if (mode === 'hole' && result.bad?.startsWith('it does not open')) { count('power', 'a hole: it refuses to open'); return; }

@@ -37,19 +37,36 @@ const write = (data, at, bytes) => {
 const replayed = (data, change) => change.cut === undefined ? write(data, change.at, change.bytes)
   : change.cut <= data.length ? data.subarray(0, change.cut) : write(data, change.cut, Buffer.alloc(0));
 
-/** Broken on purpose: a sync that writes no state file doesn't sync the log either. The calls without those, and how many they were. */
-export function withoutLoneLogSyncs(calls, acks) {
+/**
+ * Which syncs saved no state file, so that the log alone holds what they promised: `lone`, one answer for each sync in turn.
+ * `who` counts the syncs of the log by the operation that waits for them, as [with the state files, the log alone].
+ * `less` are the calls without the log's syncs in those, for a build that is broken on purpose. `gone` of `all` syncs of the log are missing there.
+ */
+export function loneLogSyncs(calls, acks) {
   const on = call => { const [, target] = /^\d+<([^>]*)>/.exec(call.args) ?? []; return target && nameOf(target); };
-  let [all, gone, saves] = [0, 0, false];
-  const left = [];
-  // From behind: what follows a sync of the log, up to the next answer to the caller, says whether the state files were saved with it.
-  for (const call of [...calls].reverse()) {
-    if (call.name === 'write' && on(call) === acks) saves = false;
-    if (call.path?.split('/').at(-1).startsWith('state.bin')) saves = true;
-    if (['fsync', 'fdatasync'].includes(call.name) && on(call)?.endsWith('/records.log')) { all++; if (!saves) { gone++; continue; } }
-    left.push(call);
+  const lone = [], less = [], who = {};
+  let [all, gone, since, waits] = [0, 0, [], 'opening'];
+  const close = () => {
+    const saves = since.some(call => call.path?.split('/').at(-1).startsWith('state.bin'));
+    for (const call of since) {
+      const log = ['fsync', 'fdatasync'].includes(call.name) && on(call)?.endsWith('/records.log');
+      if (log) { all++; (who[waits] ??= [0, 0])[saves ? 0 : 1]++; }
+      if (log && !saves) gone++; else less.push(call);
+    }
+    since = [];
+    return !saves;
+  };
+  for (const call of calls) {
+    if (call.name !== 'write' || on(call) !== acks) { since.push(call); continue; }
+    const alone = close();
+    less.push(call);
+    for (const line of bytesOf(strings(call.args)[0]).toString().split('\n').filter(Boolean)) {
+      if (line.startsWith('s ')) lone.push(alone);
+      waits = line.startsWith('b ') ? line.split(' ')[2] : line.startsWith('e') ? 'closing' : 'nobody';
+    }
   }
-  return { calls: left.reverse(), all, gone };
+  close();
+  return { lone, less, who, all, gone };
 }
 
 /** Follows the calls that touch `root`, and calls `at(disk, n)` after each one. `line(text)` gets what is written to `acks`. */
