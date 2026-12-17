@@ -46,7 +46,10 @@ jobs:
         working-directory: cm
         timeout-minutes: 14
       - if: '!cancelled()'
-        run: bash scripts/test-each-file.sh > ../suite.log 2>&1 || true; grep -nE '^(# (tests|pass|fail)|::error)|✖|^Running|^ *not ok' ../suite.log | grep -vE '# fail 0$' | tail -120; tail -5 ../suite.log
+        run: |
+          bash scripts/test-each-file.sh > ../suite.log 2>&1 && echo "SUITE GREEN" || echo "SUITE RED"
+          awk '/^# tests /{t+=$3} /^# pass /{p+=$3} /^# fail /{f+=$3} /^# skipped /{s+=$3} /^# cancelled /{c+=$3} END{print "suite: tests", t, "pass", p, "fail", f, "skipped", s, "cancelled", c}' ../suite.log
+          grep -nE '^ *not ok|^::error|^ +(error|expected|actual): ' ../suite.log | cut -c1-300 | head -100 || true
         working-directory: cm
       - if: '!cancelled()'
         run: git apply ../patches/agent-framework.patch && npm install && npm run build && npm run pretest && node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/dendrite-registry.test.js dist/test/usage-tracker.test.js 2>&1 | tail -140
