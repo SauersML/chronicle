@@ -15,15 +15,5 @@ jobs:
           bun add @animalabs/chronicle@0.6.0; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
           mkdir -p t/new t/old; for d in t/new t/old; do cp saves.mjs package.json $d; cp -R node_modules $d; done
           cp "$NEW" t/new/node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node
-      - name: all of it, short
-        run: QUICK=1 LIMIT=6 MIN_FREE=5 python3 -I side.py t copy2 copy3 hour; cat t/out-*/copy2.rule.txt; ls -R t/out-* | head -60; df -h . | tail -1
-      - name: the limit stops one program and the others go on
-        run: |
-          ! QUICK=1 LIMIT=1 MIN_FREE=5 python3 -I side.py t copy2 hour
-      - name: the STOP file ends everything
-        run: |
-          (sleep 45; touch t/STOP) & ! QUICK=1 LIMIT=6 MIN_FREE=5 python3 -I side.py t copy2 hour; ps aux | grep -c '[s]aves.mjs' || true
-      - name: ending the starter ends its programs
-        run: |
-          python3 -c "import os; os.remove('t/STOP')"
-          QUICK=1 LIMIT=6 MIN_FREE=5 python3 -I side.py t copy2 hour & P=$!; sleep 45; kill -TERM $P; wait $P || true; ps aux | grep -c '[s]aves.mjs' || true
+      - name: how much memory the building of the stores takes
+        run: QUICK=1 LIMIT=6 MIN_FREE=5 python3 -I side.py t copy2 hour

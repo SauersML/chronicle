@@ -106,7 +106,7 @@ def wait(name, p):
 
 
 def build_store(name, script, store, **env):
-    ok = wait(name, start(name, "old", script, ["build", store], MallocLargeCache="0", **env))
+    ok = wait(name, start(name, "old", script, ["build", store], MallocLargeCache="0", BUN_JSC_forceRAMSize="1073741824", **env))
     if ok:
         say(name, "|", ", ".join(f"{f} {os.path.getsize(store + '/' + f) / 1e6:.0f} MB" for f in sorted(os.listdir(store)) if os.path.getsize(store + "/" + f) > 1e6))
     return ok
