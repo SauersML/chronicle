@@ -4,7 +4,7 @@
 use chronicle::convert::{convert, copy_records, Form, Limits};
 use chronicle::{
     BranchId, RecordInput, Sequence, StateManager, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig,
-    TreeEntry,
+    StoreError, TreeEntry,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,8 +167,7 @@ fn ended_states_get_smaller_too_and_an_old_release_finds_them_again() {
         ("idle", StateStrategy::Snapshot),
     ];
     let dir = TempDir::new().unwrap();
-    let [first, copy, whole, back, again] =
-        ["first", "copy", "whole", "back", "again"].map(|name| dir.path().join(name));
+    let [first, copy, whole, back] = ["first", "copy", "whole", "back"].map(|name| dir.path().join(name));
     let write = |store: &Store, branch: BranchId, id: &str, n: usize| {
         let operation = if id.ends_with("list") || id.ends_with("log") {
             StateOperation::Append(format!(r#"{{"n":{n}}}"#).into_bytes())
@@ -216,7 +215,7 @@ fn ended_states_get_smaller_too_and_an_old_release_finds_them_again() {
     assert!(moments == moments_of(&copy, &ids));
     let index = |path: &Path| StateManager::load(path.join("state.bin")).unwrap();
     assert!(index(&copy).get_head(main, "job/0/table").is_none(), "an ended state stays out of state.bin");
-    assert_eq!(fs::read(copy.join("MANIFEST")).unwrap()[4..6], [2, 0b1110]);
+    assert_eq!(fs::read(copy.join("MANIFEST")).unwrap()[4..6], [2, 0b11110]);
 
     convert(&first, &whole, Form::Whole).unwrap();
     convert(&copy, &back, Form::Whole).unwrap();
@@ -241,15 +240,23 @@ fn ended_states_get_smaller_too_and_an_old_release_finds_them_again() {
 
     // All of them go on alike, and the old form can be converted again.
     for path in [&first, &copy, &back] {
+        let state = fs::read(path.join("state.bin")).unwrap();
         let store = open(path).unwrap();
         write(&store, main, "job/0/table", 20);
         write(&store, main, "job/4/log", 21);
         assert!(store.end_states("job/1").unwrap() > 0);
+        drop(store);
+        let journaled = state == fs::read(path.join("state.bin")).unwrap();
+        assert_eq!(journaled, path != &back, "only the journal says that job/1 ended again");
     }
-    convert(&back, &again, PATCHES).unwrap();
     let moments = moments_of(&first, &ids);
-    for path in [&copy, &back, &again] {
+    for path in [&copy, &back] {
         assert!(moments == moments_of(path, &ids));
+    }
+    for (from, to, form) in [(&back, "a", PATCHES), (&first, "b", PATCHES), (&copy, "c", Form::Whole)] {
+        let to = dir.path().join(to);
+        convert(from, &to, form).unwrap();
+        assert!(moments == moments_of(&to, &ids));
     }
 }
 
@@ -267,6 +274,58 @@ fn a_store_that_lacks_a_file_is_refused() {
     }
     convert(&from, &copy, PATCHES).unwrap();
     assert!(every_moment(&from) == every_moment(&copy));
+}
+
+#[test]
+fn a_store_with_a_journal_is_copied_with_all_of_it_or_not_at_all() {
+    const FILES: [&str; 2] = ["state.bin", "state.journal"];
+    let dir = TempDir::new().unwrap();
+    let [from, copy, again, back] = ["from", "copy", "again", "back"].map(|name| dir.path().join(name));
+    fill(&open(&from).unwrap());
+    let value = json(&rows(3, 0));
+    let add = |id: &str| {
+        let store = open(&from).unwrap();
+        store
+            .register_state(StateRegistration { id: id.into(), strategy: StateStrategy::Patch, initial_value: None })
+            .unwrap();
+        store.update_state(id, StateOperation::Set(value.clone())).unwrap();
+        drop(store);
+        FILES.map(|file| fs::read(from.join(file)).unwrap())
+    };
+    let older = add("late");
+    let newer = add("later");
+    assert!(older[0] == newer[0] && older[1].len() < newer[1].len(), "the premise: the journal grew");
+    let put = |files: &[Vec<u8>; 2]| {
+        for (file, bytes) in FILES.iter().zip(files) {
+            fs::write(from.join(file), bytes).unwrap();
+        }
+    };
+
+    put(&older);
+    let refused = convert(&from, &copy, PATCHES);
+    assert!(matches!(refused, Err(StoreError::MixedFiles(_))), "{refused:?}");
+    assert!(!copy.exists());
+
+    // A save that never finished.
+    let [state, mut journal] = newer;
+    journal.extend_from_slice(b"LNE\0 and no more");
+    put(&[state, journal]);
+    let before = bytes(&from);
+    convert(&from, &copy, PATCHES).unwrap();
+    assert!(before == bytes(&from), "the store is only read");
+    assert!(!copy.join("state.journal").exists());
+    let moments = every_moment(&copy);
+    convert(&copy, &again, PATCHES).unwrap();
+    convert(&copy, &back, Form::Whole).unwrap();
+    assert_eq!(fs::read(back.join("MANIFEST")).unwrap()[4..6], [2, 1], "only the feature for AppendMany");
+    for path in [&from, &again, &back] {
+        assert!(moments == every_moment(path));
+        let store = open(path).unwrap();
+        for id in ["late", "later"] {
+            assert!(store.get_state(id).unwrap().as_ref() == Some(&value));
+        }
+    }
+    assert!(!back.join("state.journal").exists());
 }
 
 #[test]

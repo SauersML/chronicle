@@ -3939,7 +3939,7 @@ impl Store {
     }
 
     /// The features that a store converted to patches names.
-    pub(crate) const CONVERTED: u64 = FEATURE_PATCH | FEATURE_LIST;
+    pub(crate) const CONVERTED: u64 = FEATURE_PATCH | FEATURE_LIST | FEATURE_JOURNAL;
 
     /// The features that a store converted to whole values keeps.
     pub(crate) const WHOLE: u64 = FEATURE_APPEND_MANY;

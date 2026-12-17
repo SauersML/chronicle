@@ -9,6 +9,7 @@
 //! read whole values. The store that is copied is only read.
 
 use crate::atomic_file::sync_directory_at;
+use crate::branches::BranchManager;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
@@ -85,16 +86,19 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
         fs::metadata(&file)
             .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", file.display())))?;
     }
+    let branches = BranchManager::load(from.join("branches.bin"))?;
+    let kept = StateManager::load(from.join("state.bin"))?;
+    kept.refuse_mixed_files(branches.needed())?;
     let states = every_state(from)?;
     let _to = claim(to)?;
     let (done, moved) = copy_log(from, to, form, &states)?;
     compare(from, to)?;
     let states = match form {
-        Form::Patches(_) => StateManager::load(from.join("state.bin"))?,
+        Form::Patches(_) => kept,
         Form::Whole => states,
     };
     states.save_moved(&to.join("state.bin"), &moved, matches!(form, Form::Whole))?;
-    copy_synced(&from.join("branches.bin"), &to.join("branches.bin"))?;
+    branches.save_at(to.join("branches.bin"))?;
     link_all(&from.join("blobs"), &to.join("blobs"))?;
     sync_directory_at(to)?;
     let features = match form {
@@ -475,7 +479,8 @@ mod tests {
         }
         let states = StateManager::load(from.join("state.bin")).unwrap();
         states.save_moved(&to.join("state.bin"), &moved, whole).unwrap();
-        for name in ["branches.bin", "MANIFEST", "LOCK"] {
+        BranchManager::load(from.join("branches.bin")).unwrap().save_at(to.join("branches.bin")).unwrap();
+        for name in ["MANIFEST", "LOCK"] {
             fs::copy(from.join(name), to.join(name)).unwrap();
         }
     }

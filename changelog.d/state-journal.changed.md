@@ -1,4 +1,4 @@
-- A store that holds a `list` state saves the state heads that changed, in the
+- A store with a `list` or `patch` state, or one that ended states, saves the state heads that changed, in the
   new file `state.journal`, and writes `state.bin` whole only once the journal
   has grown as large. Before, each new branch and each due `sync()` wrote every
   head of every branch again. An open reads both files. `branches.bin` says how

@@ -753,6 +753,13 @@ impl BranchManager {
         self.needed
     }
 
+    /// Save the branches at `path`, for a copy of the store whose state files
+    /// are new and have no journal.
+    pub(crate) fn save_at(mut self, path: PathBuf) -> Result<()> {
+        self.path = path;
+        self.save()
+    }
+
     /// Whether the file is there as this manager last saved it.
     pub(crate) fn is_saved(&self) -> bool {
         self.checkpoint.saved_len(&self.path).is_some()
