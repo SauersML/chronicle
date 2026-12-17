@@ -1,0 +1,180 @@
+diff --git a/changelog.d/close-releases-the-lock.fixed.md b/changelog.d/close-releases-the-lock.fixed.md
+new file mode 100644
+index 0000000..73daeda
+--- /dev/null
++++ b/changelog.d/close-releases-the-lock.fixed.md
+@@ -0,0 +1,4 @@
++- Closing a store releases its lock at once, also while the process is starting
++  another program. Before, that program held the lock through its copy of the
++  open file until it ran, so a store that was closed and opened again just then
++  could fail with `Locked`.
+diff --git a/src/convert.rs b/src/convert.rs
+index ffdd56c..acad3ba 100644
+--- a/src/convert.rs
++++ b/src/convert.rs
+@@ -13,11 +13,10 @@ use crate::branches::BranchManager;
+ use crate::error::{Result, StoreError};
+ use crate::records::RecordLog;
+ use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
+-use crate::store::Store;
++use crate::store::{Lock, Store};
+ use crate::types::{
+     Copied, Patch, PayloadEncoding, Record, RecordId, StateOperation, StateStrategy, StateUpdateRecord,
+ };
+-use fs2::FileExt;
+ use parking_lot::Mutex;
+ use serde::de::IgnoredAny;
+ use std::collections::HashMap;
+@@ -146,24 +145,23 @@ fn id_in(head: &[u8; 38]) -> RecordId {
+ 
+ /// Lock a store as `Store::open` does. A copy that nothing opened yet has no
+ /// such file.
+-fn lock(store: &Path) -> Result<File> {
++fn lock(store: &Path) -> Result<Lock> {
+     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(store.join("LOCK"))?;
+-    file.try_lock_exclusive().map_err(|_| StoreError::Locked)?;
+-    Ok(file)
++    Lock::take(file).map_err(|_| StoreError::Locked)
+ }
+ 
+ /// Lock `to` for a copy, and make it in the folder above where it is missing.
+-fn claim(to: &Path) -> Result<File> {
++fn claim(to: &Path) -> Result<Lock> {
+     match fs::create_dir(to) {
+         Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
+         _ => sync_directory_at(to.parent().filter(|above| !above.as_os_str().is_empty()).unwrap_or(Path::new(".")))?,
+     }
+-    let file = lock(to)?;
++    let lock = lock(to)?;
+     // Only now, as another run may have finished a store here until then.
+     if to.join("MANIFEST").exists() {
+         return Err(StoreError::InvalidOperation(format!("{} is a store already", to.display())));
+     }
+-    Ok(file)
++    Ok(lock)
+ }
+ 
+ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result<(Converted, Moved)> {
+diff --git a/src/store.rs b/src/store.rs
+index 55dbd81..664e623 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -202,8 +202,8 @@ pub struct Store {
+     /// Store configuration.
+     config: StoreConfig,
+ 
+-    /// Lock file for exclusive access.
+-    _lock_file: File,
++    /// Held for exclusive access.
++    _lock: Lock,
+ 
+     holders: Vec<PathBuf>,
+ 
+@@ -392,7 +392,7 @@ impl Store {
+ 
+         // The lock comes first, so a create aimed at a store another process
+         // has open writes nothing there before it fails (#34).
+-        let lock_file = Self::acquire_lock(&config.path)?;
++        let lock = Self::acquire_lock(&config.path)?;
+         if let Some(found) = Self::present_store_file(&config.path)? {
+             let manifest = config.path.join("MANIFEST");
+             return Err(StoreError::InvalidOperation(if found == "MANIFEST"
+@@ -466,7 +466,7 @@ impl Store {
+ 
+         Ok(Self {
+             config,
+-            _lock_file: lock_file,
++            _lock: lock,
+             holders,
+             log,
+             index,
+@@ -504,7 +504,7 @@ impl Store {
+         Self::verify_manifest(&config.path)?;
+ 
+         // Acquire lock
+-        let lock_file = Self::acquire_lock(&config.path)?;
++        let lock = Self::acquire_lock(&config.path)?;
+         let mut features = Self::verify_manifest(&config.path)?;
+         let holders = Self::holders("open", &config.path)?;
+ 
+@@ -721,7 +721,7 @@ impl Store {
+ 
+         Ok(Self {
+             config,
+-            _lock_file: lock_file,
++            _lock: lock,
+             holders,
+             log,
+             index,
+@@ -4592,7 +4592,7 @@ impl Store {
+     // created). A symlink is refused: its target can be replaced by a rename,
+     // leaving the lock on the old file while the next open locks the new one,
+     // so two processes could hold the store. A FIFO would hang the open.
+-    fn acquire_lock(path: &Path) -> Result<File> {
++    fn acquire_lock(path: &Path) -> Result<Lock> {
+         let lock_path = path.join("LOCK");
+         match fs::symlink_metadata(&lock_path) {
+             Ok(meta) if !meta.file_type().is_file() => {
+@@ -4619,9 +4619,7 @@ impl Store {
+             .truncate(false)
+             .open(&lock_path)?;
+ 
+-        lock_file.try_lock_exclusive().map_err(lock_error)?;
+-
+-        Ok(lock_file)
++        Lock::take(lock_file).map_err(lock_error)
+     }
+ }
+ 
+@@ -4653,6 +4651,27 @@ fn stamp_identity(
+     Ok(serde_json::to_vec(&item)?)
+ }
+ 
++/// A store's LOCK file, locked until this is dropped.
++///
++/// The lock belongs to the open file, not to one handle of it. A program that
++/// this process is just starting has a copy of the handle until it runs, so
++/// closing the file here could leave the store locked for that long.
++pub(crate) struct Lock(File);
++
++impl Lock {
++    pub(crate) fn take(file: File) -> std::io::Result<Self> {
++        file.try_lock_exclusive()?;
++        Ok(Self(file))
++    }
++}
++
++impl Drop for Lock {
++    fn drop(&mut self) {
++        // If this fails, closing the file still releases the lock.
++        let _ = FileExt::unlock(&self.0);
++    }
++}
++
+ /// What a failed `try_lock_exclusive` on LOCK means. fs2 reports another
+ /// holder of the lock (another process, or another open in this one) as its
+ /// contention error (EWOULDBLOCK, or ERROR_LOCK_VIOLATION on Windows), and
+@@ -5274,6 +5293,23 @@ mod tests {
+         }
+     }
+ 
++    /// A program that this process is just starting has such a copy.
++    #[test]
++    fn a_closed_store_isnt_locked_while_a_copy_of_its_lock_files_handle_is_open() {
++        let dir = TempDir::new().unwrap();
++        let config = StoreConfig { path: dir.path().join("store"), blob_cache_size: 10, create_if_missing: true };
++        let store = Store::create(config.clone()).unwrap();
++        let copy = store._lock.0.try_clone().unwrap();
++        assert!(matches!(Store::open(config.clone()), Err(StoreError::Locked)));
++        drop(store);
++
++        let store = Store::open(config.clone()).unwrap();
++        // The copy is of the first one's file, so it can't release this lock.
++        drop(copy);
++        assert!(matches!(Store::open(config), Err(StoreError::Locked)));
++        drop(store);
++    }
++
+     #[test]
+     fn only_another_holders_lock_is_reported_as_locked() {
+         assert!(matches!(

@@ -19,6 +19,10 @@ jobs:
         with: { path: f789035a, ref: f789035a7369dbd76f00898e0d2a3f292ddcac30 }
       - uses: actions/checkout@v4
         with: { path: 6df1fb77, ref: 6df1fb7733c0423057915af3fc2a044206bbe653 }
+      - uses: actions/checkout@v4
+        with: { path: lockfix, ref: 53deb545c77bfa15b4ebd4406f06aaaedbc672c9 }
+      - uses: actions/checkout@v4
+        with: { path: 4e572fc5, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b }
       - name: damage before the mend, f789035a
         if: always()
         run: |
@@ -51,3 +55,21 @@ jobs:
           cd 6df1fb77
           export CARGO_TARGET_DIR=$PWD/target
           cargo test --release --test text_from_the_log -- damage_to_a_message_that_left
+      - name: the lock released at closing, 53deb545 with lock.diff
+        if: always()
+        run: |
+          git -C lockfix apply --verbose ../mine/lock.diff
+          cat mine/compiled_from.rs mine/lock_count.rs >> lockfix/src/lib.rs
+          NONE_LOCKED=1 bash mine/attack.sh lockfix lock --release
+          cd lockfix
+          export CARGO_TARGET_DIR=$PWD/target
+          cargo test --release --test lock_file
+          sed -i 's/let _ = FileExt::unlock(&self.0);//' src/store.rs
+          git diff --stat
+          if cargo test --release --lib a_closed_store_isnt > out.txt 2>&1; then echo 'STILL GREEN WITHOUT THE UNLOCK'; exit 1; fi
+          grep -E '^error|panicked|test result' -A3 out.txt | head -20
+      - name: the lock in the last release, 4e572fc5
+        if: always()
+        run: |
+          cat mine/compiled_from.rs mine/lock_count.rs >> 4e572fc5/src/lib.rs
+          bash mine/attack.sh 4e572fc5 lock_held --release
