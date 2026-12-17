@@ -27,6 +27,8 @@ function records(log) {
   }
   return all;
 }
+/** How many empty records were synced, so they are no surprise. */
+const looked = { synced: Number(process.env.SYNCED_EMPTY ?? 0) };
 /** Opens a store and says what it holds, then writes to it, and opens it once more. */
 function look(JsStore, path) {
   const seen = {};
@@ -39,7 +41,8 @@ function look(JsStore, path) {
   try { store = JsStore.open({ path }); } catch (error) { return { refuses: error.message.replaceAll(path, 'PATH') }; }
   try {
     tell(store, seen);
-    seen.empty = records(readFileSync(join(path, 'records.log'))).filter(one => one.length === 0).map(one => one.type || '(no type)').join(' ');
+    seen.raw = store.getRecordIdsByType('made-up/raw').length;
+    seen.empty = records(readFileSync(join(path, 'records.log'))).filter(one => one.length === 0).slice(looked.synced).map(one => one.type || '(no type)').join(' ');
     store.close();
     cpSync(path, `${path}-opened`, { recursive: true });
     store = JsStore.open({ path });
@@ -55,9 +58,11 @@ if (process.argv[2] === '--write') {
   store.registerState({ id: 'messages', strategy: 'append_log', deltaSnapshotEvery: 50, fullSnapshotEvery: 100 });
   store.registerState({ id: 'whole', strategy: 'snapshot' });
   for (let n = 0; n < 5; n++) { store.appendToStateJson('messages', { n, text: 'made up '.repeat(n + 3) }); store.setStateJson('whole', { n }); store.appendJson(JOURNAL, { n }); }
+  if (last === 'a raw one, behind an empty raw one that was synced') store.append('made-up/raw', Buffer.alloc(0));
   store.sync();
   console.log(readFileSync(join(path, 'records.log')).length);
   if (last === 'a journal entry') store.appendJson(JOURNAL, { n: 'last', text: 'made up '.repeat(9) });
+  if (last.startsWith('a raw one')) store.append('made-up/raw', Buffer.from('made up '.repeat(9)));
   if (last === 'a message') store.appendToStateJson('messages', { n: 'last', text: 'made up '.repeat(9) });
   if (last === 'a whole state') store.setStateJson('whole', { n: 'last', text: 'made up '.repeat(9) });
   process.kill(process.pid, 'SIGKILL');
@@ -80,11 +85,12 @@ mkdirSync(DIR);
 const run = (command, args) => spawnSync(command, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
 const tail = (path, ...more) => run('python3', ['-I', o.tail, path, ...more]);
 const gone = path => { if (!path.startsWith(`${DIR}/`)) throw new Error(`not mine: ${path}`); rmSync(path, { recursive: true, force: true }); };
+let emptyOnes = 0;
 /** All these stores, looked at by one build in one process. */
 const looks = (where, paths) => {
   const list = join(DIR, 'list'), out = join(DIR, 'out');
   writeFileSync(list, paths.join('\n')); writeFileSync(out, '');
-  const child = run(process.execPath, [me, '--look', where, list, out]);
+  const child = spawnSync(process.execPath, [me, '--look', where, list, out], { encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, SYNCED_EMPTY: String(emptyOnes) } });
   if (child.status !== 0) throw new Error(`the looking process ended with ${child.signal ?? child.status}: ${child.stderr.slice(-600)}`);
   return JSON.parse(readFileSync(out, 'utf8'));
 };
@@ -92,8 +98,10 @@ let red = 0;
 const say = text => console.log(text);
 const ranges = list => list.reduce((all, n) => { const last = all.at(-1); if (last && last[1] === n - 1) last[1] = n; else all.push([n, n]); return all; }, []).map(([a, b]) => (a === b ? a : `${a}-${b}`)).join(', ');
 
-if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state']) {
+if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state', 'a raw one, behind an empty raw one that was synced']) {
+  const synced = last.startsWith('a raw one') ? 1 : 0;
   const store = join(DIR, 'store');
+  emptyOnes = synced;
   const wrote = run(process.execPath, [me, '--write', builds[0][1], store, last]);
   if (wrote.signal !== 'SIGKILL') throw new Error(`the writer ended with ${wrote.status}: ${wrote.stderr.slice(-500)}`);
   const promised = Number(wrote.stdout.trim()), log = readFileSync(join(store, 'records.log')), all = records(log), record = all.at(-1);
@@ -117,6 +125,7 @@ if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state'
         if (one.fails) parts.push(`FAILS after opening: ${one.fails.slice(0, 160)}`);
         const entries = one.journal.replace(/ ?UNREADABLE \(\d+ bytes\)/g, '');
         if (entries !== right.journal || one.whole !== right.whole || (one.messages.startsWith('UN') ? one.messages : JSON.parse(one.messages).length) !== right.messages) parts.push(`PROMISED DATA OTHERWISE: journal ${one.journal}, whole ${one.whole?.slice(0, 90)}, messages ${one.messages?.slice(0, 90)}`);
+        if (one.raw < synced) parts.push('THE PROMISED EMPTY RAW RECORD IS GONE');
         if (one.journal.includes('UNREADABLE')) parts.push(`an empty journal entry that can't be read${one.later?.journal.includes('UNREADABLE') ? ', and it stays after more was written' : ''}`);
         if (one.loads?.startsWith('STOPS')) parts.push(`the framework's journal doesn't load: ${one.loads.slice(7)}`);
         if (!one.journal.includes('UNREADABLE') && one.empty) parts.push(`an empty record that nobody wrote, of another type`);
@@ -127,7 +136,16 @@ if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state'
     });
     for (const [kind, list] of kinds) { say(`${name}: zeros from byte ${ranges(list)} of the record: ${kind}`); if (/[A-Z]{6}/.test(kind)) red++; }
     // The way out, for a store that no program has opened yet, for one that was opened once, and for one that went on.
-    const hit = seen.map((one, n) => (one.journal?.includes('UNREADABLE') || one.empty ? n : -1)).filter(n => n >= 0);
+    // Behind the byte that says raw, zeros make a record that can't be told from an empty raw one that was meant. There the tool has to keep its hands off.
+    const twin = synced ? record.named - record.at + 1 : -1;
+    const hit = seen.map((one, n) => (n !== twin && (one.journal?.includes('UNREADABLE') || one.empty) ? n : -1)).filter(n => n >= 0);
+    if (twin >= 0 && seen[twin].raw > synced) {
+      const path = join(DIR, `${name}-twin`);
+      cpSync(store, path, { recursive: true }); truncateSync(join(path, 'records.log'), promised + twin); truncateSync(join(path, 'records.log'), log.length + 5000);
+      const said = tail(path, '--cut').stdout.trim();
+      say(`${name}: from byte ${twin} the unfinished one stays, since it looks like one that was meant; the tool says ${said.slice(0, 60)}`);
+      if (!said.startsWith('NO')) red++;
+    }
     const after = { fresh: [], opened: [], 'went on': [] }, said = {};
     for (const n of hit) for (const state of ['fresh', 'opened', 'went on']) {
       const path = join(DIR, `${name}-${n}-try-${state.replace(' ', '-')}`);
@@ -137,7 +155,7 @@ if (!o.kept) for (const last of ['a journal entry', 'a message', 'a whole state'
       if (word === (state === 'went on' ? 'hides' : 'cuts')) after[state].push(path); else { red++; say(`${name}: from byte ${n}, ${state}: it ${word}`); }
     }
     for (const [state, list] of Object.entries(after)) if (list.length) {
-      const clean = looks(where, list), more = state === 'went on' ? 1 : 0, good = clean.filter(one => !one.refuses && !one.fails && one.journal === right.journal + (more ? ' later' : '') && !one.loads?.startsWith('STOPS') && one.whole === right.whole && JSON.parse(one.messages).length === 5 + more && (more || !one.empty)).length;
+      const clean = looks(where, list), more = state === 'went on' ? 1 : 0, good = clean.filter(one => !one.refuses && !one.fails && one.journal === right.journal + (more ? ' later' : '') && !one.loads?.startsWith('STOPS') && one.whole === right.whole && one.raw >= synced && JSON.parse(one.messages).length === 5 + more && (more || !one.empty)).length;
       said[`${state}, then opened: right`] = good;
       if (good < list.length) { red++; const one = clean.find(each => each.refuses || each.fails || each.loads?.startsWith('STOPS') || !each.journal.startsWith(right.journal) || (!more && each.empty)) ?? clean[0]; say(`${name}: ${state}, cut, but then: ${JSON.stringify(one).slice(0, 400)}`); }
     }
