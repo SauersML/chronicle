@@ -24,8 +24,8 @@ for (const jobs of [100, 1000, 3000]) {
       if (table === 'messages') for (let n = 0; n < 20; n++) store.appendToStateJson(id, { n, channel: 'c' + (n % 3), text: 'x'.repeat(500) });
       else if (['context', 'pins', 'counter'].includes(table)) store.setStateJson(id, { job, table });
     }
-    store.registerStateFieldIndex(`subagent/job-${job}/messages`, 'n', 'number');
-    store.registerStateFieldIndex(`subagent/job-${job}/messages`, 'channel', 'string');
+    store.registerStateFieldIndex(`subagent/job-${job}/messages`, '/n', 'number');
+    store.registerStateFieldIndex(`subagent/job-${job}/messages`, '/channel', 'string');
   }
   store.close();
   console.log(`\n${jobs} jobs of ${TABLES.length} tables written in ${ms(from)} ms; files in kB`, sizes(path));

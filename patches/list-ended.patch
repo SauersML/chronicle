@@ -11,7 +11,7 @@ index d80e727..94384f8 100644
 +  `listStates(true)` gives them too. A store that never calls it is unchanged; after the
    first call, earlier releases refuse to open the store.
 diff --git a/src/napi.rs b/src/napi.rs
-index f25a7c2..218b3cb 100644
+index f25a7c2..684d364 100644
 --- a/src/napi.rs
 +++ b/src/napi.rs
 @@ -1831,8 +1831,9 @@ impl JsStore {
@@ -26,14 +26,14 @@ index f25a7c2..218b3cb 100644
      /// Releases without this method refuse to open the store afterwards.
      #[napi]
      pub fn end_states(&self, namespace: String) -> Result<i64> {
-@@ -2000,42 +2001,42 @@ impl JsStore {
+@@ -2000,42 +2001,43 @@ impl JsStore {
          Ok(result)
      }
  
 -    /// List all registered states with their info.
 +    /// List all registered states with their info, in no set order. With
-+    /// `ended`, the branch's states that have ended (see `endStates`) and hold
-+    /// a value come first, ordered by id.
++    /// `ended`, the branch's states that have ended (see `endStates`) come
++    /// first, ordered by id.
      #[napi]
 -    pub fn list_states(&self) -> Result<Vec<JsStateInfo>> {
 +    pub fn list_states(&self, ended: Option<bool>) -> Result<Vec<JsStateInfo>> {
@@ -73,7 +73,8 @@ index f25a7c2..218b3cb 100644
 +            Some(true) => store.state.ended_after(branch_id, Sequence(0)).map_err(to_napi_error)?,
 +            _ => Vec::new(),
 +        };
-+        // A state that ended on this branch only is still registered.
++        // One that ended on this branch only, or was registered again since, is
++        // in both.
 +        let ended_ids: std::collections::HashSet<String> = ended.iter().map(|state| state.id.clone()).collect();
 +        let registered = store.state.state_ids().into_iter().filter(|id| !ended_ids.contains(id));
 +        let registered = registered.map(|id| {
@@ -102,12 +103,68 @@ index f25a7c2..218b3cb 100644
              })
              .collect())
      }
+diff --git a/src/state/manager.rs b/src/state/manager.rs
+index f817c95..b94427f 100644
+--- a/src/state/manager.rs
++++ b/src/state/manager.rs
+@@ -1928,18 +1928,20 @@ impl StateManager {
+         self.field_indexes.write().remove_ended(branch_id, |id| namespace_of(id) == Some(namespace));
+     }
+ 
+-    /// The ended states of `branch_id` that `selection` names, for a branch
+-    /// that takes only those states. None if it takes the list itself.
++    /// The ended states of `branch_id` with a value that `selection` names, for
++    /// a branch that takes only those. None if it takes the list itself.
+     pub(crate) fn ended_selected(&self, branch_id: BranchId, selection: &StateSelection) -> Result<Vec<EndedState>> {
+         match self.ending_list(branch_id)? {
+             Some(list) if !selection.matches(ENDED_STATES) => {
+-                self.newest_ended(branch_id, list.touching(selection), |id| selection.matches(id))
++                let taken = |ended: &EndedState| ended.head.is_some() && selection.matches(&ended.id);
++                self.newest_ended(branch_id, list.touching(selection), taken)
+             }
+             _ => Ok(Vec::new()),
+         }
+     }
+ 
+-    /// The states of `branch_id` that ended after `at`.
++    /// The states of `branch_id` that ended after `at`, those that were never
++    /// written included.
+     pub(crate) fn ended_after(&self, branch_id: BranchId, at: Sequence) -> Result<Vec<EndedState>> {
+         match self.ending_list(branch_id)? {
+             Some(list) => self.newest_ended(branch_id, list.after(at.0), |_| true),
+@@ -1947,21 +1949,21 @@ impl StateManager {
+         }
+     }
+ 
+-    /// The states with a head in the endings `records`, newest first, each
+-    /// as the first of them says, without those that the index holds.
++    /// The states in the endings `records`, newest first, each as the first of
++    /// them says, without those that the index holds a head for.
+     fn newest_ended(
+         &self,
+         branch_id: BranchId,
+         records: Vec<RecordId>,
+-        wanted: impl Fn(&str) -> bool,
++        wanted: impl Fn(&EndedState) -> bool,
+     ) -> Result<Vec<EndedState>> {
+         let mut found = BTreeMap::new();
+         for record in records {
+-            for ended in self.ending_in(record)?.states.iter().filter(|ended| wanted(&ended.id)) {
++            for ended in self.ending_in(record)?.states.iter().filter(|ended| wanted(ended)) {
+                 found.entry(ended.id.clone()).or_insert_with(|| ended.clone());
+             }
+         }
+-        found.retain(|id, ended| ended.head.is_some() && self.get_head(branch_id, id).is_none());
++        found.retain(|id, _| self.get_head(branch_id, id).is_none());
+         Ok(found.into_values().collect())
+     }
+ 
 diff --git a/tests/ended-list.test.mjs b/tests/ended-list.test.mjs
 new file mode 100644
-index 0000000..5063326
+index 0000000..b0ec153
 --- /dev/null
 +++ b/tests/ended-list.test.mjs
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,45 @@
 +import { test } from 'node:test';
 +import assert from 'node:assert/strict';
 +import { mkdtempSync } from 'node:fs';
@@ -129,12 +186,13 @@ index 0000000..5063326
 +    store.appendToStateJson(`job/${n}/log`, { n: 2 });
 +    store.registerState({ id: `job/${n}/note`, strategy: 'snapshot' });
 +    store.setStateJson(`job/${n}/note`, { n });
++    store.registerState({ id: `job/${n}/unwritten`, strategy: 'snapshot' });
 +  }
 +  const all = job();
-+  assert.equal(all.length, 4);
++  assert.equal(all.length, 6);
 +  assert.deepEqual(job(true), all, 'nothing has ended');
 +
-+  assert.equal(store.endStates('job/1'), 2);
++  assert.equal(store.endStates('job/1'), 3);
 +  const second = all.filter(([id]) => id.startsWith('job/2/'));
 +  assert.deepEqual(job(), second);
 +  assert.deepEqual(job(false), second);

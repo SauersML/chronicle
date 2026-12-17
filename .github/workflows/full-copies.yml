@@ -1,98 +1,35 @@
-name: seven tests, and a finished agent's tables (throwaway)
+name: ended states in the list, and a first start (throwaway)
 on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
 concurrency: { group: ts-changes, cancel-in-progress: false }
 jobs:
-  one:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: cm, persist-credentials: false }
-      - uses: actions/checkout@v4
-        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: base, persist-credentials: false }
-      - uses: actions/checkout@v4
-        with: { repository: anima-research/agent-framework, ref: da58b431049ca4a7858497bd790b416b510e64de, path: af, persist-credentials: false }
-      - uses: actions/setup-node@v4
-        with: { node-version: '22.12.0' }
-      - if: '!cancelled()'
-        name: build with the change, and its types
-        working-directory: cm
-        timeout-minutes: 6
-        run: |
-          git apply ../patches/context-manager.patch && npm ci > /dev/null && npx tsc --noEmit && echo "TYPES OK" && npm run build 2>&1 | tail -5
-      - if: '!cancelled()'
-        name: build without it
-        working-directory: base
-        timeout-minutes: 6
-        run: |
-          npm ci > /dev/null && npm run build > /dev/null && echo built
-      - if: '!cancelled()'
-        name: its own tests and those beside it
-        working-directory: cm
-        timeout-minutes: 6
-        run: |
-          red=0
-          for t in parent-from-list external-memory strategy-persistence compression-recall-curve summary-log-consistency stored-json held-lists-not-reread unfold-half-write on-retracted retraction-across-instances; do node dist/test/$t.test.js > ../one.log 2>&1 && echo "green $t" || { red=1; echo "RED $t"; }; grep -E '^# (tests|pass|fail)' ../one.log | tr '\n' ' '; echo; grep -E -A 12 '^ *not ok' ../one.log | cut -c1-240 | head -60; done
-          exit $red
-      - if: '!cancelled()'
-        name: the reminder test with the change and without
-        working-directory: .
-        timeout-minutes: 4
-        run: |
-          node patches/pins.mjs cm base
-      - if: '!cancelled()'
-        name: the suite twice, as in that run
-        working-directory: .
-        timeout-minutes: 12
-        run: |
-          ls -l cm/dist/test/pins.test.js
-          node patches/names.mjs first=cm second=cm
-      - if: '!cancelled()'
-        name: the suite without the empty file
-        working-directory: .
-        timeout-minutes: 12
-        run: |
-          node -e "require('fs').unlinkSync('cm/dist/test/pins.test.js')"
-          node patches/names.mjs third=cm
-      - if: '!cancelled()'
-        name: all three against each other
-        working-directory: .
-        timeout-minutes: 2
-        run: |
-          node -e "const [a, b, c] = ['first', 'second', 'third'].map((n) => new Map(JSON.parse(require('fs').readFileSync('names-' + n + '.json')))); for (const [f, x] of c) { const n = [a, b, c].map((m) => (m.get(f)?.counted ?? ['no file']).join('+') + '/' + (m.get(f)?.names.length ?? 0)); if (new Set(n).size > 1) console.log(f, n.join('  ')); } console.log('compared', c.size, 'files')"
   tables:
-    needs: one
-    if: '!cancelled()'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with: { repository: SauersML/chronicle, ref: proto/never-repeats, path: chron, persist-credentials: false, fetch-depth: 60 }
       - uses: actions/checkout@v4
         with: { repository: anima-research/agent-framework, ref: da58b431049ca4a7858497bd790b416b510e64de, path: af, persist-credentials: false }
-      - uses: actions/checkout@v4
-        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: cmr, persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
       - if: '!cancelled()'
-        name: build our chronicle line, its list with the ended ones
+        name: build our chronicle line with the patch
         working-directory: chron
         timeout-minutes: 12
         run: |
-          git checkout -q 3a1d13b08b46c85feeb77610c0a5dcbba40c0e36 && git log -1 --format=%H && git apply ../patches/list-ended.patch && git status --short
+          git checkout -q 3a1d13b08b46c85feeb77610c0a5dcbba40c0e36 && git log -1 --format=%H && git apply ../patches/list-ended.patch
           npm install --no-audit --no-fund > /dev/null && npm run build > ../chron.log 2>&1 || { tail -30 ../chron.log; exit 1; }
-          grep -E "^warning" ../chron.log | head -5 || true
-          grep -B 6 "listStates" index.d.ts
       - if: '!cancelled()'
-        name: chronicle's own tests around it
+        name: chronicle's tests around it
         working-directory: chron
         timeout-minutes: 14
         run: |
-          node --test tests/ended-list.test.mjs tests/state-catalog.test.mjs tests/selective-lineage.test.mjs tests/node-lifecycle.test.mjs 2>&1 | grep -E "^# (tests|pass|fail)|not ok|error:|expected|actual" | head -40
-          cargo test --release --test ended_states 2>&1 | tail -20
+          node --test tests/ended-list.test.mjs tests/state-catalog.test.mjs tests/selective-lineage.test.mjs > ../node.log 2>&1 || red=1
+          grep -E "^# (tests|pass|fail)|not ok|error:|expected|actual" ../node.log | head -40
+          cargo test --release --test ended_states --test selective_fork 2>&1 | tail -40
+          exit ${red:-0}
       - if: '!cancelled()'
         name: build the framework with the change
         working-directory: af
@@ -101,63 +38,30 @@ jobs:
           git apply ../patches/agent-framework.patch && npm install > /dev/null && npm run build > ../af.log 2>&1 || { tail -30 ../af.log; exit 1; }
           npm run pretest > /dev/null
       - if: '!cancelled()'
-        name: its tests with the released chronicle, which ends nothing
+        name: with the released chronicle
         working-directory: af
-        timeout-minutes: 4
+        timeout-minutes: 5
         run: |
-          node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js > ../RELEASED.log 2>&1 && echo "RELEASED GREEN" || { echo "RELEASED RED"; red=1; }
-          grep -E "^# (tests|pass|fail|skipped)|not ok|finished agent's" ../RELEASED.log | cut -c1-240; grep -E -A 30 '^ *not ok' ../RELEASED.log | cut -c1-240 | head -90 || true
+          node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/ephemeral-usage.test.js > ../RELEASED.log 2>&1 && echo "RELEASED GREEN" || { echo "RELEASED RED"; red=1; }
+          grep -E '^# (tests|pass|fail|skipped)' ../RELEASED.log; grep -E -A 40 '^ *not ok' ../RELEASED.log | cut -c1-240 | head -120 || true
           exit ${red:-0}
       - if: '!cancelled()'
         name: our chronicle line into it
         working-directory: .
         timeout-minutes: 1
         run: |
-          find af/node_modules -path "*@animalabs/chronicle" -type d; cp -f chron/index.js chron/index.d.ts chron/*.node af/node_modules/@animalabs/chronicle/
+          cp -f chron/index.js chron/index.d.ts chron/*.node af/node_modules/@animalabs/chronicle/
       - if: '!cancelled()'
-        name: and with ours
+        name: with ours
         working-directory: af
-        timeout-minutes: 4
+        timeout-minutes: 8
         run: |
-          node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js > ../OURS.log 2>&1 && echo "OURS GREEN" || { echo "OURS RED"; red=1; }
-          grep -E "^# (tests|pass|fail|skipped)|not ok|finished agent's" ../OURS.log | cut -c1-240; grep -E -A 30 '^ *not ok' ../OURS.log | cut -c1-240 | head -90 || true
+          node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/ephemeral-usage.test.js dist/test/repeated-agent-names.test.js dist/test/config-switches.test.js dist/test/presentation-mandatory.test.js dist/test/state-scaling.test.js dist/test/state-scaling-e2e.test.js > ../OURS.log 2>&1 && echo "OURS GREEN" || { echo "OURS RED"; red=1; }
+          grep -E '^# (tests|pass|fail|skipped)' ../OURS.log; grep -E -A 40 '^ *not ok' ../OURS.log | cut -c1-240 | head -120 || true
           exit ${red:-0}
       - if: '!cancelled()'
-        name: the types against ours
-        working-directory: af
-        timeout-minutes: 4
-        run: |
-          npx tsc --noEmit -p . | head -20
-      - if: '!cancelled()'
-        name: the first start with 1,000 finished subagents left over
+        name: the first start with finished subagents left over
         working-directory: af
         timeout-minutes: 14
         run: |
           cp -f ../patches/first-start.mjs dist/test/first-start.mjs && node dist/test/first-start.mjs
-      - if: '!cancelled()'
-        name: full suite on our chronicle line
-        working-directory: af
-        timeout-minutes: 15
-        run: |
-          node scripts/test-as-ci.mjs > ../WITH.log 2>&1 && echo "WITH GREEN" || { echo "WITH RED"; red=1; }
-          grep -E '^# (tests|pass|fail|skipped)|^ *not ok|^::error|^ +(error|expected|actual): ' ../WITH.log | cut -c1-300 | head -80 || true
-          exit ${red:-0}
-      - if: '!cancelled()'
-        name: a receipt whose table has ended, in context-manager
-        working-directory: cmr
-        timeout-minutes: 6
-        run: |
-          git apply ../patches/ended-receipt.patch && npm ci > /dev/null && npm run build > ../cmr.log 2>&1 || { tail -30 ../cmr.log; exit 1; }
-          cp -f ../chron/index.js ../chron/index.d.ts ../chron/*.node node_modules/@animalabs/chronicle/
-          node --test --test-timeout=600000 dist/test/kv-unified-strategy-integration.test.js > ../receipt-new.log 2>&1 && echo "new code: green" || { echo "new code: RED"; red=1; }
-          grep -E '^# (tests|pass|fail|skipped)|^ *not ok|an ended one too|^ +(error|expected|actual): ' ../receipt-new.log | cut -c1-300 | head -30 || true
-          exit ${red:-0}
-      - if: '!cancelled()'
-        name: and red without the repair
-        working-directory: cmr
-        timeout-minutes: 4
-        run: |
-          git checkout -q src && npm run build > /dev/null
-          node --test --test-timeout=600000 dist/test/kv-unified-strategy-integration.test.js > ../receipt-old.log 2>&1 && echo "old code: green" || { echo "old code: RED"; red=1; }
-          grep -E '^# (tests|pass|fail|skipped)|^ *not ok|an ended one too|^ +(error|expected|actual): ' ../receipt-old.log | cut -c1-300 | head -30 || true
-          exit 0
