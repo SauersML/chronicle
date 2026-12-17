@@ -279,7 +279,15 @@ async function half(form, store) {
     const got = await run(bin('convert'), [...convert(form), from, to]);
     const copy = existsSync(to) && (await run(bin('stopped'), ['open', to])).code === 0;
     count(`the original ${original ? 'opens' : 'is refused'}, the converter ${got.code === 0 ? 'says done' : 'refuses'}, the copy ${copy ? 'opens' : "doesn't open"}`);
-    if (got.code !== 0) { count(`it says: ${got.out.split('\n').at(-1).replace(/\/\S+/g, 'PATH').replace(/\d+/g, 'N').slice(0, 130)}`); if (copy) wrong(`${where}: the converter refuses, and the copy opens`); }
+    if (got.code !== 0) { count(`it says: ${got.out.split('\n').at(-1).replace(/\/\S+/g, 'PATH').replace(/\d+/g, 'N').slice(0, 130)}`); if (copy) wrong(`${where}: the converter refuses, and the copy opens`);
+      // Once an open has cut the source, the same command has to finish it.
+      if (original) {
+        await run(bin('stopped'), ['open', from]);
+        const again = await run(bin('convert'), [...convert(form), from, to]), other = again.code === 0 ? await reads(to) : '';
+        if (again.code !== 0) wrong(`${where}: the source was opened once, and the converter still refuses: ${again.out.slice(-250)}`); else if (other !== reading) wrong(`${where}: finished after the source was opened once, it reads otherwise`); else count('finished once an open had cut the source');
+        return;
+      }
+    }
     else if (copy !== original) wrong(`${where}: the original ${original ? 'opens' : 'is refused'}, and the copy ${copy ? 'opens' : "doesn't"}`);
     else if (copy) { const other = await reads(to); if (other !== reading) wrong(`${where}: the copy reads otherwise: ${other.slice(0, 300)} and ${reading.slice(0, 300)}`); }
     const moved = differs(files(from), source);
