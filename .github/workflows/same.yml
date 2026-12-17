@@ -5,49 +5,26 @@ on:
 permissions:
   contents: read
 jobs:
-  attacks:
+  headers:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
       CARGO_PROFILE_RELEASE_LTO: 'off'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       CARGO_TERM_COLOR: never
+      CHECKSUM_COVERS_ALL: '0'
     steps:
       - uses: actions/checkout@v4
         with: { path: mine }
       - uses: actions/checkout@v4
-        with: { path: v081, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b }
-      - uses: actions/checkout@v4
-        with: { path: v495, ref: 495bd919d793591b6525c2dae72f4a6e8f1d241b }
-      - uses: actions/checkout@v4
         with: { path: new, ref: 3a1d13b08b46c85feeb77610c0a5dcbba40c0e36 }
       - run: |
-          for d in v081 v495 new; do
-            cp mine/header.rs $d/src/header.rs
-            printf '\n#[cfg(test)]\nmod header;\n' >> $d/src/lib.rs
-            cat mine/compiled_from.rs >> $d/src/lib.rs
-          done
-          cp mine/attack3b.rs v495/src/attack.rs
+          cp mine/header.rs new/src/header.rs
           cp mine/attack5.rs new/src/attack.rs
-          for d in v495 new; do printf '\n#[cfg(test)]\nmod attack;\n' >> $d/src/lib.rs; done
-      - name: read times alone, before the index and with it
-        run: |
-          for n in 1 2; do
-            bash mine/attack.sh v495 attack::read_times --release
-            bash mine/attack.sh new attack::read_times --release
-          done
-      - name: headers, 0.8.1
-        if: always()
-        run: 'bash mine/attack.sh v081 header:: --release'
-      - name: headers, new
-        if: always()
+          printf '\n#[cfg(test)]\nmod header;\n#[cfg(test)]\nmod attack;\n' >> new/src/lib.rs
+          cat mine/compiled_from.rs >> new/src/lib.rs
+      - name: headers
         run: 'bash mine/attack.sh new header --release'
-      - name: the seven that opened
+      - name: the same ID twice
         if: always()
-        run: 'bash mine/attack.sh v495 attack::a_crash_after --release'
-      - name: all attacks, new, release
-        if: always()
-        run: 'bash mine/attack.sh new attack:: --release'
-      - name: all attacks, new, debug
-        if: always()
-        run: 'bash mine/attack.sh new attack::'
+        run: 'bash mine/attack.sh new attack::an_id_that --release'

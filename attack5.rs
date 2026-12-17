@@ -413,13 +413,23 @@ fn an_id_that_a_later_record_has_too_never_gives_a_wrong_value() {
         });
         live += written.len();
         let store = open(&twice);
-        read_all(&store, &written, &mut outcome);
+        let mut before = Outcome::default();
+        read_all(&store, &written, &mut before);
+        outcome.right += before.right;
+        outcome.errors += before.errors;
+        outcome.wrong += before.wrong;
+        outcome.panics.append(&mut before.panics);
         drop(store);
         if convert(&twice, &whole, Form::Whole).is_ok() {
             let mut after = Outcome::default();
             read_all(&open(&whole), &written, &mut after);
             assert!(after.wrong == 0 && after.panics.is_empty(), "{after:?}");
             converted_right += after.right;
+            println!(
+                "ATTACK same ID twice, seed {seed}, converted: {} bodies; before {} right, {} errors; after {} right, {} errors",
+                written.len(), before.right, before.errors, after.right, after.errors
+            );
+            assert!(after.errors <= before.errors, "seed {seed}: the copy gives more errors than the store");
         } else {
             refused += 1;
         }

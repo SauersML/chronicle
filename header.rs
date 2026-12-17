@@ -268,6 +268,8 @@ struct Tally {
     right: usize,
     says_so: usize,
     silent: usize,
+    /// How many of the silently different ones gave an error to another question.
+    silent_with_errors: usize,
     panics: usize,
     how: BTreeMap<String, usize>,
 }
@@ -286,6 +288,7 @@ pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until
     drop(opened);
     let failed = answers.values().filter(|answer| answer.is_err()).count();
     println!("ATTACK header, {what}: {} records, {} bytes, {} questions, {failed} of them an error before any damage", starts.len(), bytes.len(), answers.len());
+    let mut missed = Vec::new();
     for part in 0..fields(&bytes, 0).len() {
         let mut tally = Tally::default();
         let name = fields(&bytes, 0)[part].0;
@@ -310,17 +313,25 @@ pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until
                     match (silent.is_empty(), errors) {
                         (true, 0) => tally.right += 1,
                         (true, _) => tally.says_so += 1,
-                        _ => tally.silent += 1,
+                        (false, _) => {
+                            tally.silent += 1;
+                            tally.silent_with_errors += usize::from(errors > 0);
+                        }
                     }
                     silent.into_iter().for_each(|label| *tally.how.entry(label).or_default() += 1);
                 }
             }
         }
         println!(
-            "ATTACK header, {what}, {part:02} {name}: refused {}, all right {}, only errors {}, silently different {}, panics {} {:?}",
-            tally.refused, tally.right, tally.says_so, tally.silent, tally.panics, tally.how
+            "ATTACK header, {what}, {part:02} {name}: refused {}, all right {}, only errors {}, silently different {} ({} of them with errors too), panics {} {:?}",
+            tally.refused, tally.right, tally.says_so, tally.silent, tally.silent_with_errors, tally.panics, tally.how
         );
+        // For a format whose checksum covers the whole record. An open with a saved index doesn't read every record, so there an error will do.
+        if std::env::var("CHECKSUM_COVERS_ALL").is_ok_and(|on| on == "1") && tally.refused + tally.says_so < each {
+            missed.push(name);
+        }
     }
+    assert!(missed.is_empty(), "{what}: damage in {missed:?} isn't always noticed");
 }
 
 #[test]
