@@ -9,7 +9,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_RELEASE_LTO: 'off'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       CARGO_TERM_COLOR: never
@@ -26,6 +25,7 @@ jobs:
           for d in v081 v495 new; do
             cp mine/header.rs $d/src/header.rs
             printf '\n#[cfg(test)]\nmod header;\n' >> $d/src/lib.rs
+            cat mine/compiled_from.rs >> $d/src/lib.rs
           done
           cp mine/attack3b.rs v495/src/attack.rs
           cp mine/attack5.rs new/src/attack.rs
