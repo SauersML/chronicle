@@ -499,7 +499,7 @@ fn numbers_of_healthy_stores() {
 
         // chronicle's own tool, which takes old values out of the log.
         let path = copy("tool");
-        let values = |store: &Store| ["body", "list", "table"].map(|state| store.get_state_on(BranchId(1), state).map_err(|error| error.to_string()));
+        let values = |store: &Store| ["body", "list", "table"].map(|state| store.get_state_on(store.current_branch().id, state).map_err(|error| error.to_string()));
         let before = values(&open(&path).unwrap());
         let records = starts(&fs::read(path.join("records.log")).unwrap()).len();
         let ran = std::process::Command::new("python3")
