@@ -1,0 +1,109 @@
+name: Tests of two joins (throwaway)
+on:
+  push:
+    branches: [tmp/zeroed-front-joins-ci]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          path: self
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          ref: f86957bdaf42acb72b38afeb8a463cf89d48fd3b
+          path: with95
+      - name: Build with 95
+        id: build95
+        if: always()
+        working-directory: with95
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/lost_share.rs examples/
+          cargo build --lib --tests --keep-going 2>&1 | tail -250
+          cargo check --lib --features napi-bindings 2>&1 | tail -80
+      - name: Rust tests with 95
+        if: always() && steps.build95.outcome == 'success'
+        working-directory: with95
+        run: |
+          bad=0
+          cargo test --lib --tests --no-fail-fast > all.log 2>&1 || bad=1
+          grep -n -A14 "panicked at\|^error" all.log || true
+          grep -n "FAILED\|test result\|targets\? failed" all.log || true
+          exit $bad
+      - name: Counter-proofs with 95
+        if: always() && steps.build95.outcome == 'success'
+        working-directory: with95
+        run: python3 ../self/tools/mutants_95.py
+      - name: Made-up losses with 95
+        if: always() && steps.build95.outcome == 'success'
+        working-directory: with95
+        run: |
+          printf 'int fsync(int f){return 0;}int fdatasync(int f){return 0;}' > nosync.c
+          cc -shared -fPIC -o nosync.so nosync.c
+          cargo build --example lost_share 2>&1 | tail -5
+          LD_PRELOAD=$PWD/nosync.so target/debug/examples/lost_share | tee lost.txt
+          grep -q "all decisions: 777ce119f7e0d60e" lost.txt && echo "every store is opened or refused as with main"
+      - name: Node tests with 95
+        if: always() && steps.build95.outcome == 'success'
+        working-directory: with95
+        run: |
+          npm ci && npx napi build --platform --features napi-bindings 2>&1 | tail -40
+          npm test 2>&1 | tail -60
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          ref: 7e69b89c717cad2cb30819970a7bcf498eadedb3
+          path: with100
+      - name: Build with 100
+        id: build100
+        if: always()
+        working-directory: with100
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/lost_share.rs examples/
+          cargo build --lib --tests --keep-going 2>&1 | tail -250
+          cargo check --lib --features napi-bindings 2>&1 | tail -80
+      - name: Rust tests with 100
+        if: always() && steps.build100.outcome == 'success'
+        working-directory: with100
+        run: |
+          bad=0
+          cargo test --lib --tests --no-fail-fast > all.log 2>&1 || bad=1
+          grep -n -A14 "panicked at\|^error" all.log || true
+          grep -n "FAILED\|test result\|targets\? failed" all.log || true
+          exit $bad
+      - name: Counter-proofs with 100
+        if: always() && steps.build100.outcome == 'success'
+        working-directory: with100
+        run: python3 ../self/tools/mutants_100.py
+      - name: Made-up losses with 100
+        if: always() && steps.build100.outcome == 'success'
+        working-directory: with100
+        run: |
+          printf 'int fsync(int f){return 0;}int fdatasync(int f){return 0;}' > nosync.c
+          cc -shared -fPIC -o nosync.so nosync.c
+          cargo build --example lost_share 2>&1 | tail -5
+          LD_PRELOAD=$PWD/nosync.so target/debug/examples/lost_share | tee lost.txt
+      - name: Node tests with 100
+        if: always() && steps.build100.outcome == 'success'
+        working-directory: with100
+        run: |
+          npm ci && npx napi build --platform --features napi-bindings 2>&1 | tail -40
+          npm test 2>&1 | tail -60
