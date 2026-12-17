@@ -1274,7 +1274,7 @@ impl StateManager {
             StateOperation::Append(item) => {
                 let item = reserialize(item)?;
                 let mut items = items.into_canonical()?;
-                Arc::make_mut(&mut items).push(item);
+                Arc::make_mut(&mut items).push(item).ok()?;
                 Some(items)
             }
             StateOperation::AppendMany(batch) => {
@@ -1285,7 +1285,7 @@ impl StateManager {
                 let mut items = items.into_canonical()?;
                 let target = Arc::make_mut(&mut items);
                 for item in batch {
-                    target.push(item);
+                    target.push(item).ok()?;
                 }
                 Some(items)
             }
@@ -1295,12 +1295,12 @@ impl StateManager {
                 }
                 let item = reserialize(new_value)?;
                 let mut items = items.into_canonical()?;
-                Arc::make_mut(&mut items).set(*index, item);
+                Arc::make_mut(&mut items).set(*index, item).ok()?;
                 Some(items)
             }
             StateOperation::Redact { start, end } => {
                 let mut items = items.into_canonical()?;
-                Arc::make_mut(&mut items).remove_range(*start, *end);
+                Arc::make_mut(&mut items).remove_range(*start, *end).ok()?;
                 Some(items)
             }
             _ => None,
@@ -2059,7 +2059,7 @@ impl StateManager {
                 let blocks = head.item_count.div_ceil(CHUNK) as u64;
                 let cached = self.items_cache.read().peek(&format!("{}:{state_id}", branch_id.0), head.head_offset);
                 let changed = match cached {
-                    Some(items) => items.blocks().filter(|(_, table)| table.is_none()).count() as u64,
+                    Some(items) => items.tables().filter(Option::is_none).count() as u64,
                     None => blocks.min(changes + 1),
                 };
                 let due = changes >= MAX_LIST_CHANGES || blocks * 16 + changed * 8192 <= changes * 64;

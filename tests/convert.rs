@@ -157,6 +157,39 @@ fn a_store_goes_to_patches_and_back_with_every_moment_and_byte() {
     assert!(every_moment(&whole) == every_moment(&patches));
 }
 
+/// The copy of a delta snapshot names items that go on in the middle of a
+/// block, and later in the next one.
+#[test]
+fn a_delta_snapshot_goes_on_within_a_block() {
+    let dir = TempDir::new().unwrap();
+    let [first, whole, copy, back] = ["first", "whole", "copy", "back"].map(|name| dir.path().join(name));
+    let items = rows(1_040, 0);
+    let bytes = |items: &[String]| items.iter().map(|item| item.clone().into_bytes()).collect::<Vec<_>>();
+    let store = open(&first).unwrap();
+    store.register_state(StateRegistration { id: "list".into(), strategy: LIST, initial_value: None }).unwrap();
+    store.update_state("list", StateOperation::AppendMany(bytes(&items[..1_017]))).unwrap();
+    assert!(store.compact_state("list").unwrap().is_some());
+    for item in bytes(&items[1_017..]) {
+        store.update_state("list", StateOperation::Append(item)).unwrap();
+    }
+    assert_eq!(store.get_compaction_stats("list").unwrap().delta_snapshots_since_full, 4);
+    drop(store);
+
+    convert(&first, &whole, Form::Whole).unwrap();
+    let done = convert(&whole, &copy, PATCHES).unwrap();
+    assert_eq!(done.changed, 5, "the full snapshot and the four behind it: {done:?}");
+    let store = open(&copy).unwrap();
+    assert!(store.get_state_tail("list", 30).unwrap().unwrap() == json(&items[1_010..]));
+    for n in [0, 1_016, 1_017, 1_023, 1_024, 1_039] {
+        store.clear_state_caches();
+        assert_eq!(store.get_state_item("list", n).unwrap().unwrap(), items[n].as_bytes(), "item {n}");
+    }
+    drop(store);
+    assert!(moments_of(&whole, &["list"]) == moments_of(&copy, &["list"]));
+    convert(&copy, &back, Form::Whole).unwrap();
+    assert!(fs::read(back.join("records.log")).unwrap() == fs::read(whole.join("records.log")).unwrap());
+}
+
 #[test]
 fn ended_states_get_smaller_too_and_an_old_release_finds_them_again() {
     const JOB: [(&str, StateStrategy); 5] = [
