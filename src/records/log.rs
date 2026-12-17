@@ -6,7 +6,7 @@ use crate::error::{Result, StoreError};
 use crate::types::{BranchId, PayloadEncoding, Record, RecordId, RecordInput, Sequence, Timestamp};
 use parking_lot::{Mutex, RwLock};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -269,8 +269,9 @@ impl RecordLog {
                 fsync(&file, None)?;
                 RecordIndex::load(index, path, file_size, |offset| {
                     file.seek(SeekFrom::Start(offset))?;
-                    let record = Self::read_record_bounded(&mut file, file_size - offset)?;
-                    Ok((record, file.stream_position()?))
+                    let mut reader = Counted { inner: BufReader::new(&mut file), read: offset };
+                    let record = Self::check_record(&mut reader, file_size)?;
+                    Ok((record, reader.read))
                 })
             }
             None => RecordIndex::in_memory(),
@@ -692,7 +693,7 @@ impl RecordLog {
                     .and_then(|start| unsynced.bytes.get(start..))
                     .unwrap_or_default();
                 let mut reader = std::io::Cursor::new(kept);
-                let record = Self::read_record_inner(&mut reader, None, true)?;
+                let (record, _) = Self::read_record_inner(&mut reader, None, true)?;
                 return Ok((record, offset + reader.position()));
             }
         }
@@ -842,12 +843,32 @@ impl RecordLog {
     /// 4 GiB allocation and OOM-kill the process (fatal inside a
     /// memory-cgroup'd container).
     fn read_record_bounded(file: &mut File, remaining: u64) -> Result<Record> {
-        Self::read_record_inner(file, Some(remaining), true)
+        Ok(Self::read_record_inner(file, Some(remaining), true)?.0)
     }
 
-    /// Shared record decoder. When `bound` is `Some(remaining)`, any length
-    /// field larger than `remaining` is rejected as `InvalidFormat` before
-    /// allocation.
+    /// Read the next record of a log that is `file_size` long, without its
+    /// payload, and reject the front of one that zeros follow. A power cut can
+    /// bring back what wasn't synced as zeros. Such a front reads as whole: its
+    /// payload's length is 0 then, and its checksum, which covers the payload
+    /// alone, fits. An empty raw record stays, since it can have been synced,
+    /// while an empty payload in JSON or MessagePack couldn't be read anyway. A
+    /// front stays where another record follows, as in a log an earlier release
+    /// has written on.
+    fn check_record<R: BufRead>(log: &mut Counted<R>, file_size: u64) -> Result<Record> {
+        let remaining = file_size - log.read;
+        let (record, payload_len) = Self::read_record_inner(log, Some(remaining), false)?;
+        if record.encoding != PayloadEncoding::Raw
+            && payload_len == 0
+            && matches!(log.inner.fill_buf()?.first(), None | Some(0))
+        {
+            return Err(StoreError::InvalidFormat("the front of a record that ends in zeros".into()));
+        }
+        Ok(record)
+    }
+
+    /// Shared record decoder, which also gives the payload's length. When
+    /// `bound` is `Some(remaining)`, any length field larger than `remaining`
+    /// is rejected as `InvalidFormat` before allocation.
     ///
     /// Without `keep_payload` the payload is checked and left out, so a scan
     /// allocates nothing for it, however large it is.
@@ -855,7 +876,7 @@ impl RecordLog {
         file: &mut R,
         bound: Option<u64>,
         keep_payload: bool,
-    ) -> Result<Record> {
+    ) -> Result<(Record, usize)> {
         #[cfg(test)]
         RECORD_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
 
@@ -991,7 +1012,7 @@ impl RecordLog {
             });
         }
 
-        Ok(Record {
+        let record = Record {
             id,
             sequence,
             branch,
@@ -1001,7 +1022,8 @@ impl RecordLog {
             encoding,
             caused_by,
             linked_to,
-        })
+        };
+        Ok((record, payload_len))
     }
 
     /// Validate the log from where `index` ends, adding its records to it.
@@ -1027,8 +1049,7 @@ impl RecordLog {
             read: valid_len,
         };
         while valid_len < file_size {
-            let remaining = file_size - valid_len;
-            match Self::read_record_inner(&mut reader, Some(remaining), false) {
+            match Self::check_record(&mut reader, file_size) {
                 Ok(record) => {
                     index.add_record(&record, valid_len, reader.read);
                     index.save(RecordIndex::BLOCK_LOG_BYTES);
@@ -1108,7 +1129,8 @@ impl RecordLog {
                     if &buf[i..i + magic_len] == LOG_MAGIC {
                         let candidate = pos + i as u64;
                         file.seek(SeekFrom::Start(candidate))?;
-                        match Self::read_record_bounded(file, file_size - candidate) {
+                        let mut reader = Counted { inner: BufReader::new(&mut *file), read: candidate };
+                        match Self::check_record(&mut reader, file_size) {
                             Ok(rec) => {
                                 if rec.id.0 > max_id {
                                     return Ok(true);

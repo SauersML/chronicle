@@ -5,7 +5,10 @@
 //! final record made `Store::open` fail entirely, taking the whole agent
 //! (history, checkpoints, lessons pointers) offline after any unclean kill.
 
-use chronicle::{BranchId, RecordInput, Sequence, Store, StoreConfig, StoreError};
+use chronicle::{
+    BranchId, PayloadEncoding, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store,
+    StoreConfig, StoreError,
+};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -32,6 +35,100 @@ fn create_store_with_records(store_path: &Path, n: u64) {
     }
     store.sync().unwrap();
     drop(store);
+}
+
+/// The store's files at `to` as a process that dies now leaves them, but with `log` as the log.
+fn with_log(store: &Path, to: &Path, log: &[u8]) -> StoreConfig {
+    std::fs::create_dir_all(to.join("blobs")).unwrap();
+    for file in ["MANIFEST", "state.bin", "state-indexes.bin", "branches.bin"] {
+        if store.join(file).exists() {
+            std::fs::copy(store.join(file), to.join(file)).unwrap();
+        }
+    }
+    std::fs::write(to.join("records.log"), log).unwrap();
+    config(to)
+}
+
+fn log_of(store: &Path) -> Vec<u8> {
+    std::fs::read(store.join("records.log")).unwrap()
+}
+
+/// A power cut can bring back what wasn't synced as zeros. What is left of a
+/// record then has the length and the checksum of an empty one.
+#[test]
+fn the_front_of_a_record_before_zeros_is_no_record() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    let mut ends = vec![0];
+    let mut append = |payload: &[u8], encoding| {
+        store.append(RecordInput { encoding, ..RecordInput::raw("message", payload.to_vec()) }).unwrap();
+        ends.push(log_of(&path).len());
+    };
+    append(b"", PayloadEncoding::Raw);
+    store.sync().unwrap();
+    let kinds = [PayloadEncoding::Json, PayloadEncoding::MessagePack, PayloadEncoding::Raw];
+    kinds.into_iter().for_each(|encoding| append(b"{}", encoding));
+    append(b"{}", PayloadEncoding::Json);
+    let (log, empty) = (log_of(&path), ends[1]);
+    let mut copies = 0;
+    let mut open = |parts: &[&[u8]]| {
+        copies += 1;
+        Store::open(with_log(&path, &dir.path().join(copies.to_string()), &parts.concat()))
+            .map(|opened| opened.current_branch().head.0)
+    };
+
+    let zeros: &[u8] = &[0; 600];
+    assert_eq!(open(&[&log[..empty], zeros]).unwrap(), 1, "an empty raw record that was synced stays");
+    for record in 1..=3 {
+        for left in 1..ends[record + 1] - ends[record] {
+            // Zeros right behind a raw record's encoding can't be told from an empty one.
+            let stays = record == 3 && left == empty - 12;
+            let head = (record + usize::from(stays)) as u64;
+            let what = format!("{left} bytes of a record in {:?} are left", kinds[record - 1]);
+            assert_eq!(open(&[&log[..ends[record] + left], zeros]).unwrap(), head, "{what}");
+        }
+    }
+
+    // Behind a torn record it isn't a whole one either, which would refuse the open.
+    let mut torn = log[..ends[2] + empty - 13].to_vec();
+    torn[ends[2] - 10..ends[2] - 8].fill(0); // its payload
+    assert_eq!(open(&[&torn, zeros]).unwrap(), 1, "the front of a record behind a torn one");
+
+    // An earlier release kept such a front, here up to the record's encoding,
+    // as an empty record of its own.
+    let kept = [&log[..2 * empty - 13], &zeros[..13]].concat();
+    assert_eq!(open(&[&kept]).unwrap(), 1, "at the end it goes");
+    assert_eq!(open(&[&kept, &log[ends[2]..]]).unwrap(), 5, "where others follow it stays, and so do they");
+
+    let registration = StateRegistration { id: "mode".into(), strategy: StateStrategy::Snapshot, initial_value: None };
+    store.register_state(registration).unwrap();
+    store.sync().unwrap();
+    store.update_state("mode", StateOperation::Set(b"1".to_vec())).unwrap();
+    let changed = log_of(&path);
+    for left in 1..70 {
+        let head = open(&[&changed[..log.len() + left], zeros]).unwrap();
+        assert_eq!(head, 5, "{left} bytes of a state change are left");
+    }
+    store.sync().unwrap();
+    let refused = open(&[&changed[..log.len() + 50], zeros]);
+    assert!(matches!(refused, Err(StoreError::Corruption(_))), "a saved state change is gone: {refused:?}");
+}
+
+/// A release without that check can have opened the store, so that the saved
+/// record index covers the front.
+#[test]
+fn a_zeroed_front_that_the_saved_index_covers_goes_too() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = Store::create(config(&path)).unwrap();
+    store.append(RecordInput::raw("message", vec![1; 2 << 20])).unwrap();
+    // Byte for byte what zeros right behind a JSON record's encoding leave.
+    let front = RecordInput { encoding: PayloadEncoding::Json, ..RecordInput::raw("message", Vec::new()) };
+    store.append(front).unwrap();
+    drop(store);
+    assert!(std::fs::metadata(path.join("records.idx")).unwrap().len() > 0, "the index is saved");
+    assert_eq!(Store::open(config(&path)).unwrap().current_branch().head.0, 1);
 }
 
 #[test]
