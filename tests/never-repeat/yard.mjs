@@ -20,7 +20,7 @@ import { acknowledged } from './drive.mjs';
 import { CALLS, MODES, follow, loneLogSyncs, parse, writeImage } from './images.mjs';
 import { settings } from './life.mjs';
 
-const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
+const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, first: { type: 'string', default: '0' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
   kills: { type: 'string', default: '1000' }, hurts: { type: 'string', default: '60' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, lives: { type: 'string' }, times: { type: 'string', default: '8' }, keep: { type: 'string' }, reader: { type: 'string', default: 'close' }, wide: { type: 'boolean', default: false }, journal: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
 if (!o.dir || !o.build || !['age', 'kills', 'damage'].includes(what)) throw new Error('say age, kills or damage, --build and --dir');
@@ -237,6 +237,22 @@ function compare(round, mine, other, detail) {
   return true;
 }
 const linesOf = acks => (existsSync(acks) ? readFileSync(acks, 'utf8').split('\n').filter(Boolean) : []);
+/** Whether a log ends in a record that was never finished and passes for a whole, empty one, since zeros came back for its rest. Its type, or null. */
+function halfAtEnd(log) {
+  let last = null;
+  for (let at = 0; at + 40 <= log.length && log.toString('latin1', at, at + 4) === 'REC\0';) {
+    const named = at + 40 + log.readUInt16LE(at + 38);
+    if (named + 5 > log.length) break;
+    let end = named + 5 + log.readUInt32LE(named + 1);
+    for (let list = 0; list < 2 && end + 2 <= log.length; list++) end += 2 + 8 * log.readUInt16LE(end);
+    if (end + 4 > log.length) break;
+    last = { at, named, end: end + 4 };
+    at = end + 4;
+  }
+  if (!last || log.subarray(last.named + 1, last.end).some(byte => byte)) return null;
+  const type = log.toString('latin1', last.at + 40, last.named).replace(/\0+$/, '');
+  return log[last.named] < 2 || type === 'state_update' ? type || 'no type' : null;
+}
 /** Files that only describe the log. They are never synced, so anything may have happened to them, and it may cost time but no data. */
 const INDEX = ['records.rows', 'records.idx'];
 function spoilIndex(store, key) {
@@ -406,7 +422,7 @@ async function kills() {
 /** A power loss keeps what was synced and any part of the rest. The images come from a recording of the writer's calls. */
 async function power(images, plain) {
   const lives = Math.max(1, Math.ceil(images / 60));
-  for (let n = 0; n < lives; n++) {
+  for (let n = Number(o.first); n < Number(o.first) + lives; n++) {
     const config = tiny(900 + n, { turns: 10, days: 60, ...(o.body === 'chunked' && { bodyBytes: 80_000 }) });
     const store = join(DIR, `power-${n}`), acks = join(DIR, `power-acks-${n}`), record = join(DIR, `power-record-${n}`);
     const preload = o.broken?.endsWith('sync') ? ['-E', `LD_PRELOAD=${process.env.NOSYNC}`, ...(o.broken === 'nologsync' ? ['-E', 'NOSYNC_FILE=records.log'] : [])] : [];
@@ -444,10 +460,11 @@ async function power(images, plain) {
       const j = chosen.get(i), mode = Object.keys(MODES)[j % 4], to = join(DIR, `image-${n}-${j}`);
       writeImage(disk, store, to, mode, { next: () => Math.random(), int: most => Math.floor(rand('part', n, j, most) * most) });
       const left = existsSync(join(to, 'records.log')) ? readFileSync(join(to, 'records.log')) : Buffer.alloc(0);
-      points.push({ to, mode, lines: lines.slice(), i, alone: [...alone], lone: promised?.lone, gone: Boolean(promised) && !left.subarray(0, promised.bytes.length).equals(promised.bytes) });
+      points.push({ to, mode, lines: lines.slice(), i, half: halfAtEnd(left), alone: [...alone], lone: promised?.lone, gone: Boolean(promised) && !left.subarray(0, promised.bytes.length).equals(promised.bytes) });
     } });
-    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i, alone, lone, gone }) => {
+    for (let from = 0; from < points.length; from += 4) await Promise.all(points.slice(from, from + 4).map(async ({ to, mode, lines: heard, i, half, alone, lone, gone }) => {
       count('power', 'images');
+      if (half) { count('power', 'the log ends in an unfinished record that passes for a whole one'); say(`ENDS UNFINISHED: life ${n}, call ${i}, unsynced part ${mode}, type ${half}`); }
       if (lone) count('power', 'cut after a promise that the log alone holds');
       for (const what of alone) count('power', `the log alone holds a promised ${what}`);
       const asked = { config, acks: '', lines: heard, power: true }, detail = `life ${n}, call ${i}, unsynced part ${mode}`;
