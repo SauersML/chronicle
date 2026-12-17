@@ -13,11 +13,10 @@ use crate::branches::BranchManager;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
-use crate::store::Store;
+use crate::store::{Lock, Store};
 use crate::types::{
     Copied, Patch, PayloadEncoding, Record, RecordId, StateOperation, StateStrategy, StateUpdateRecord,
 };
-use fs2::FileExt;
 use parking_lot::Mutex;
 use serde::de::IgnoredAny;
 use std::collections::HashMap;
@@ -146,24 +145,23 @@ fn id_in(head: &[u8; 38]) -> RecordId {
 
 /// Lock a store as `Store::open` does. A copy that nothing opened yet has no
 /// such file.
-fn lock(store: &Path) -> Result<File> {
+fn lock(store: &Path) -> Result<Lock> {
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(store.join("LOCK"))?;
-    file.try_lock_exclusive().map_err(|_| StoreError::Locked)?;
-    Ok(file)
+    Lock::take(file).map_err(|_| StoreError::Locked)
 }
 
 /// Lock `to` for a copy, and make it in the folder above where it is missing.
-fn claim(to: &Path) -> Result<File> {
+fn claim(to: &Path) -> Result<Lock> {
     match fs::create_dir(to) {
         Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
         _ => sync_directory_at(to.parent().filter(|above| !above.as_os_str().is_empty()).unwrap_or(Path::new(".")))?,
     }
-    let file = lock(to)?;
+    let lock = lock(to)?;
     // Only now, as another run may have finished a store here until then.
     if to.join("MANIFEST").exists() {
         return Err(StoreError::InvalidOperation(format!("{} is a store already", to.display())));
     }
-    Ok(file)
+    Ok(lock)
 }
 
 fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result<(Converted, Moved)> {

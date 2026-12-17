@@ -202,8 +202,8 @@ pub struct Store {
     /// Store configuration.
     config: StoreConfig,
 
-    /// Lock file for exclusive access.
-    _lock_file: File,
+    /// Held for exclusive access.
+    _lock: Lock,
 
     holders: Vec<PathBuf>,
 
@@ -392,7 +392,7 @@ impl Store {
 
         // The lock comes first, so a create aimed at a store another process
         // has open writes nothing there before it fails (#34).
-        let lock_file = Self::acquire_lock(&config.path)?;
+        let lock = Self::acquire_lock(&config.path)?;
         if let Some(found) = Self::present_store_file(&config.path)? {
             let manifest = config.path.join("MANIFEST");
             return Err(StoreError::InvalidOperation(if found == "MANIFEST"
@@ -466,7 +466,7 @@ impl Store {
 
         Ok(Self {
             config,
-            _lock_file: lock_file,
+            _lock: lock,
             holders,
             log,
             index,
@@ -504,7 +504,7 @@ impl Store {
         Self::verify_manifest(&config.path)?;
 
         // Acquire lock
-        let lock_file = Self::acquire_lock(&config.path)?;
+        let lock = Self::acquire_lock(&config.path)?;
         let mut features = Self::verify_manifest(&config.path)?;
         let holders = Self::holders("open", &config.path)?;
 
@@ -721,7 +721,7 @@ impl Store {
 
         Ok(Self {
             config,
-            _lock_file: lock_file,
+            _lock: lock,
             holders,
             log,
             index,
@@ -4592,7 +4592,7 @@ impl Store {
     // created). A symlink is refused: its target can be replaced by a rename,
     // leaving the lock on the old file while the next open locks the new one,
     // so two processes could hold the store. A FIFO would hang the open.
-    fn acquire_lock(path: &Path) -> Result<File> {
+    fn acquire_lock(path: &Path) -> Result<Lock> {
         let lock_path = path.join("LOCK");
         match fs::symlink_metadata(&lock_path) {
             Ok(meta) if !meta.file_type().is_file() => {
@@ -4619,9 +4619,7 @@ impl Store {
             .truncate(false)
             .open(&lock_path)?;
 
-        lock_file.try_lock_exclusive().map_err(lock_error)?;
-
-        Ok(lock_file)
+        Lock::take(lock_file).map_err(lock_error)
     }
 }
 
@@ -4651,6 +4649,27 @@ fn stamp_identity(
         serde_json::Value::Number(serde_json::Number::from(seq.0)),
     );
     Ok(serde_json::to_vec(&item)?)
+}
+
+/// A store's LOCK file, locked until this is dropped.
+///
+/// The lock belongs to the open file, not to one handle of it. A program that
+/// this process is just starting has a copy of the handle until it runs, so
+/// closing the file here could leave the store locked for that long.
+pub(crate) struct Lock(File);
+
+impl Lock {
+    pub(crate) fn take(file: File) -> std::io::Result<Self> {
+        file.try_lock_exclusive()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // If this fails, closing the file still releases the lock.
+        let _ = FileExt::unlock(&self.0);
+    }
 }
 
 /// What a failed `try_lock_exclusive` on LOCK means. fs2 reports another
@@ -5272,6 +5291,23 @@ mod tests {
             let state = store.get_state("test").unwrap().unwrap();
             assert_eq!(state, b"value");
         }
+    }
+
+    /// A program that this process is just starting has such a copy.
+    #[test]
+    fn a_closed_store_isnt_locked_while_a_copy_of_its_lock_files_handle_is_open() {
+        let dir = TempDir::new().unwrap();
+        let config = StoreConfig { path: dir.path().join("store"), blob_cache_size: 10, create_if_missing: true };
+        let store = Store::create(config.clone()).unwrap();
+        let copy = store._lock.0.try_clone().unwrap();
+        assert!(matches!(Store::open(config.clone()), Err(StoreError::Locked)));
+        drop(store);
+
+        let store = Store::open(config.clone()).unwrap();
+        // The copy is of the first one's file, so it can't release this lock.
+        drop(copy);
+        assert!(matches!(Store::open(config), Err(StoreError::Locked)));
+        drop(store);
     }
 
     #[test]
