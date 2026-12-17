@@ -14,6 +14,8 @@
 //! Updates that a lost last line held are in the log. What isn't there is a
 //! strategy, or the heads a new branch starts with. So `branches.bin`, which
 //! is saved after such a line, ends with how far the state files have to go.
+//! The heads of a deleted branch leave the state files after `branches.bin`
+//! is saved without it. Both count them, so an older one doesn't pass either.
 
 use super::manager::StateChainHead;
 use crate::atomic_file::{sync_directory_of, Checkpoint};
@@ -33,40 +35,49 @@ const LINE_HEADER: usize = 4 + 4 + 4;
 /// The size up to which a journal grows beside a smaller `state.bin`.
 const MIN_LIMIT: u64 = 1 << 16;
 
-/// How far the state files go: the number of `state.bin`, one more with every
-/// one the store writes, and the end of its journal's last line, 0 without.
-pub(crate) type Reach = (u64, u64);
+/// How far the state files go, or have to for `branches.bin`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Extent {
+    /// Of `state.bin`: one more with every one the store writes.
+    pub number: u64,
+    /// Where the last line of its journal ends, 0 without one.
+    pub end: u64,
+    /// How many deleted branches the files no longer hold.
+    pub deleted: u64,
+}
 
 const MARK_MAGIC: &[u8; 4] = b"SJB\0";
-const MARK_LEN: usize = 4 + 8 + 8 + 4;
+const MARK_LEN: usize = 4 + 3 * 8 + 4;
 
-/// Ends the `state.bin` that a journal continues, with that file's own reach,
-/// and `branches.bin` beside it, with the reach the state files need.
+/// Ends the `state.bin` that a journal continues, with that file's own
+/// extent, and `branches.bin` beside it, with the one it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
-    pub reach: Reach,
-    /// CRC-32 of all that the file holds before the mark, and of `reach`.
+    pub extent: Extent,
+    /// CRC-32 of all that the file holds before it.
     checksum: u32,
 }
 
 impl Mark {
     /// The mark of a file that holds `before` and then the mark.
-    pub fn new(reach: Reach, before: &[&[u8]]) -> Self {
+    pub fn new(extent: Extent, before: &[&[u8]]) -> Self {
         let mut hasher = crc32fast::Hasher::new();
         for bytes in before {
             hasher.update(bytes);
         }
-        hasher.update(&reach.0.to_le_bytes());
-        hasher.update(&reach.1.to_le_bytes());
-        Self { reach, checksum: hasher.finalize() }
+        for number in [extent.number, extent.end, extent.deleted] {
+            hasher.update(&number.to_le_bytes());
+        }
+        Self { extent, checksum: hasher.finalize() }
     }
 
     pub fn section(self) -> [u8; MARK_LEN] {
         let mut bytes = [0; MARK_LEN];
         bytes[..4].copy_from_slice(MARK_MAGIC);
-        bytes[4..12].copy_from_slice(&self.reach.0.to_le_bytes());
-        bytes[12..20].copy_from_slice(&self.reach.1.to_le_bytes());
-        bytes[20..].copy_from_slice(&self.checksum.to_le_bytes());
+        bytes[4..12].copy_from_slice(&self.extent.number.to_le_bytes());
+        bytes[12..20].copy_from_slice(&self.extent.end.to_le_bytes());
+        bytes[20..28].copy_from_slice(&self.extent.deleted.to_le_bytes());
+        bytes[28..].copy_from_slice(&self.checksum.to_le_bytes());
         bytes
     }
 
@@ -76,8 +87,9 @@ impl Mark {
         let Some(fields) = section.strip_prefix(MARK_MAGIC.as_slice()).filter(|rest| rest.len() == MARK_LEN - 4) else {
             return Ok(None);
         };
-        let mark = Self::new((u64_at(fields, 0), u64_at(fields, 8)), before);
-        if mark.checksum != u32_at(fields, 16) {
+        let extent = Extent { number: u64_at(fields, 0), end: u64_at(fields, 8), deleted: u64_at(fields, 16) };
+        let mark = Self::new(extent, before);
+        if mark.checksum != u32_at(fields, 24) {
             return Err(StoreError::Corruption(format!("{} is damaged: its checksum doesn't match", path.display())));
         }
         Ok(Some(mark))
@@ -89,6 +101,8 @@ impl Mark {
 pub(super) struct Line {
     /// Branches whose heads are gone.
     pub gone: Vec<BranchId>,
+    /// `Extent::deleted` from this line on.
+    pub deleted: u64,
     pub heads: Vec<(BranchId, String, StateChainHead, Option<bool>)>,
     /// `None` for a strategy taken back.
     pub strategies: Vec<(String, Option<StateStrategy>)>,
@@ -137,9 +151,9 @@ impl Journal {
         }
         let (number, checksum) = (u64_at(&bytes, 5), u32_at(&bytes, 13));
         let base = match base {
-            Some(base) if (number, checksum) == (base.reach.0, base.checksum) => base,
+            Some(base) if (number, checksum) == (base.extent.number, base.checksum) => base,
             // Left by a save that wrote the next state.bin, which holds all of it.
-            Some(base) if number < base.reach.0 => return Ok((Some(Self::new(path, base)), Vec::new())),
+            Some(base) if number < base.extent.number => return Ok((Some(Self::new(path, base)), Vec::new())),
             _ => {
                 return Err(StoreError::MixedFiles(format!(
                     "{} continues another state.bin than the one beside it",
@@ -234,7 +248,7 @@ fn header(base: Mark) -> [u8; HEADER] {
     let mut bytes = [0; HEADER];
     bytes[..4].copy_from_slice(MAGIC);
     bytes[4] = VERSION;
-    bytes[5..13].copy_from_slice(&base.reach.0.to_le_bytes());
+    bytes[5..13].copy_from_slice(&base.extent.number.to_le_bytes());
     bytes[13..17].copy_from_slice(&base.checksum.to_le_bytes());
     let checksum = crc32fast::hash(&bytes[..HEADER - 4]);
     bytes[HEADER - 4..].copy_from_slice(&checksum.to_le_bytes());
@@ -276,10 +290,14 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 mod tests {
     use super::*;
 
-    const BASE: Mark = Mark { reach: (7, 0), checksum: 99 };
+    const BASE: Mark = numbered(7, 99);
+
+    const fn numbered(number: u64, checksum: u32) -> Mark {
+        Mark { extent: Extent { number, end: 0, deleted: 0 }, checksum }
+    }
 
     fn line(n: u64) -> Vec<u8> {
-        let line = Line { gone: vec![BranchId(n)], heads: vec![], strategies: vec![], checks: 1 };
+        let line = Line { gone: vec![BranchId(n)], deleted: 0, heads: vec![], strategies: vec![], checks: 1 };
         rmp_serde::to_vec(&line).unwrap()
     }
 
@@ -333,9 +351,10 @@ mod tests {
 
     #[test]
     fn a_changed_byte_of_a_marked_file_is_found() {
-        let whole = [b"heads".as_slice(), &Mark::new((3, 4), &[b"heads"]).section()].concat();
+        let mark = Mark::new(Extent { number: 3, end: 4, deleted: 5 }, &[b"heads"]);
+        let whole = [b"heads".as_slice(), &mark.section()].concat();
         let read = |bytes: &[u8]| Mark::read(&bytes[5..], &[&bytes[..5]], Path::new("state.bin"));
-        assert_eq!(read(&whole).unwrap(), Some(Mark::new((3, 4), &[b"heads"])));
+        assert_eq!(read(&whole).unwrap(), Some(mark));
         for at in (0..whole.len()).filter(|at| !(5..9).contains(at)) {
             let mut bytes = whole.clone();
             bytes[at] ^= 1;
@@ -350,8 +369,8 @@ mod tests {
         three(&path);
         let beside = |base| Journal::load(path.clone(), base).map(|(_, lines)| lines.len());
         assert_eq!(beside(Some(BASE)).unwrap(), 3);
-        assert_eq!(beside(Some(Mark { reach: (8, 0), checksum: 1 })).unwrap(), 0, "a later state.bin holds it all");
-        for other in [None, Some(Mark { reach: (6, 0), ..BASE }), Some(Mark { checksum: 98, ..BASE })] {
+        assert_eq!(beside(Some(numbered(8, 1))).unwrap(), 0, "a later state.bin holds it all");
+        for other in [None, Some(numbered(6, 99)), Some(numbered(7, 98))] {
             assert!(beside(other).unwrap_err().to_string().contains("another state.bin"), "{other:?}");
         }
     }

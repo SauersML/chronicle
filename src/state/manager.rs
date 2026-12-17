@@ -8,7 +8,7 @@ use super::cache::{reserialized, Item, SharedCache, StateBytes, StateItems, CHUN
 use super::places::Table;
 use super::tracked::Tracked;
 use super::field_index::{self, ChunkValues, FieldIndexKind, FieldIndexes};
-use super::journal::{Journal, Line, Mark, Reach};
+use super::journal::{Extent, Journal, Line, Mark};
 use crate::atomic_file::{Checkpoint, FileStamp};
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
@@ -422,11 +422,13 @@ impl StateIndex {
 /// What `state.bin` and `state.journal` hold on the disk.
 #[derive(Debug, Default)]
 struct Saved {
-    /// Of the last `state.bin`, see `Reach`.
+    /// Of the last `state.bin`, see `Extent`.
     number: u64,
-    /// How far an open has to find the files, or something is lost that the
-    /// log can't give back.
-    needed: Reach,
+    /// See `Extent`.
+    deleted: u64,
+    /// The number and end that an open has to find, or something is lost that
+    /// the log can't give back.
+    needed: (u64, u64),
     /// Whether they hold, or their next save will, more of that than up to
     /// `needed`.
     unlogged: bool,
@@ -438,7 +440,7 @@ struct Saved {
 }
 
 impl Saved {
-    fn reach(&self) -> Reach {
+    fn reach(&self) -> (u64, u64) {
         (self.number, self.journal.as_ref().map_or(0, |journal| journal.end))
     }
 
@@ -2129,6 +2131,12 @@ impl StateManager {
     /// number of heads removed. The next `save` writes files without them.
     pub fn purge_retired_branches(&self) -> usize {
         let retired: Vec<BranchId> = std::mem::take(&mut *self.retired_branches.lock());
+        let mut saved = self.saved.lock();
+        // Without a journal, `branches.bin` doesn't count them either.
+        if saved.number > 0 {
+            saved.deleted += retired.len() as u64;
+        }
+        drop(saved);
         self.release_branches(retired)
     }
 
@@ -2273,14 +2281,20 @@ impl StateManager {
         self.saved.lock().number > 0
     }
 
-    /// Refuse state files that end before `needed`, which `branches.bin`
-    /// names: a state would lose its registration without a word, or a branch
-    /// would show without its states.
-    pub(crate) fn refuse_lost_lines(&self, needed: Reach) -> Result<()> {
+    /// Refuse state files that end before what `branches.bin` needs, or that
+    /// no longer hold a branch it may list: a state would lose its
+    /// registration without a word, or a branch would show without its states.
+    pub(crate) fn refuse_mixed_files(&self, needed: Extent) -> Result<()> {
         let mut saved = self.saved.lock();
-        let found = saved.reach();
-        saved.needed = needed;
-        if found >= needed {
+        if saved.deleted > needed.deleted {
+            return Err(StoreError::MixedFiles(format!(
+                "branches.bin is from before a branch was deleted, and {} and the state.journal beside it are from after",
+                self.path.display()
+            )));
+        }
+        saved.deleted = needed.deleted;
+        saved.needed = (needed.number, needed.end);
+        if saved.reach() >= saved.needed {
             return Ok(());
         }
         if saved.journal.as_ref().is_some_and(|journal| !journal.is_there()) {
@@ -2306,8 +2320,9 @@ impl StateManager {
 
     /// `save` for a store that keeps a journal: adds what changed to it, or
     /// writes `state.bin` whole once the journal has grown as large. Returns
-    /// what `refuse_lost_lines` has to be given from now on.
-    pub(crate) fn save_journaled(&self) -> Result<Reach> {
+    /// what `refuse_mixed_files` has to be given from now on, once
+    /// `branches.bin` is saved without the branches just deleted.
+    pub(crate) fn save_journaled(&self) -> Result<Extent> {
         let mut saved = self.saved.lock();
         if !self.save_changes(&mut saved)? {
             let mut index = self.index.write();
@@ -2318,16 +2333,18 @@ impl StateManager {
             // Raised before the attempt: one that fails may be on the disk.
             saved.number += 1;
             saved.loaded = None;
-            let base = self.save_index(&index, &counts, None, Some(saved.number))?;
+            let own = Extent { number: saved.number, end: 0, deleted: saved.deleted };
+            let base = self.save_index(&index, &counts, None, Some(own))?;
             saved.journal = base.map(|base| Journal::new(self.journal_path(), base));
         }
         if std::mem::take(&mut saved.unlogged) {
             saved.needed = saved.reach();
         }
-        let needed = saved.needed;
+        let (number, end) = saved.needed;
+        let deleted = saved.deleted + self.retired_branches.lock().len() as u64;
         drop(saved);
         self.save_field_indexes();
-        Ok(needed)
+        Ok(Extent { number, end, deleted })
     }
 
     /// Add what changed since the last save to the journal. False where
@@ -2393,7 +2410,7 @@ impl StateManager {
         drop(counts);
         drop(index);
         let gone = changed.gone.into_iter().collect();
-        rmp_serde::to_vec(&Line { gone, heads, strategies, checks: COUNT_CHECK_VERSION })
+        rmp_serde::to_vec(&Line { gone, deleted: saved.deleted, heads, strategies, checks: COUNT_CHECK_VERSION })
             .map(Some)
             .map_err(|e| StoreError::Serialization(e.to_string()))
     }
@@ -2435,13 +2452,13 @@ impl StateManager {
     }
 
     /// Encode and publish `state.bin` from the guards `save` holds. One that a
-    /// journal may continue gets `number`.
+    /// journal may continue gets a mark with its extent.
     fn save_index(
         &self,
         index: &StateIndex,
         counts: &HashMap<BranchId, HashMap<String, CountCheck>>,
         version: Option<u128>,
-        number: Option<u64>,
+        own: Option<Extent>,
     ) -> Result<Option<Mark>> {
         let encoded = rmp_serde::to_vec(&*index)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
@@ -2467,7 +2484,7 @@ impl StateManager {
                 checks.as_slice(),
             ]);
         }
-        let base = number.map(|number| Mark::new((number, 0), &chunks));
+        let base = own.map(|own| Mark::new(own, &chunks));
         let section = base.map(Mark::section);
         if let Some(section) = &section {
             chunks.push(section);
@@ -2570,8 +2587,9 @@ impl StateManager {
         if let Some(base) = base {
             // A kill may have come before `branches.bin` named these lines.
             let unlogged = lines.iter().any(|line| !line.strategies.is_empty());
-            *self.saved.lock() =
-                Saved { number: base.reach.0, needed: (0, 0), unlogged, journal, loaded: Some(stamp) };
+            let Extent { number, deleted, .. } = base.extent;
+            let deleted = lines.last().map_or(deleted, |line| line.deleted);
+            *self.saved.lock() = Saved { number, deleted, needed: (0, 0), unlogged, journal, loaded: Some(stamp) };
         }
         for line in lines {
             for branch in line.gone {

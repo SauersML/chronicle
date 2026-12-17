@@ -2,7 +2,7 @@
 
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
-use crate::state::{Mark, Reach};
+use crate::state::{Extent, Mark};
 use crate::types::{Branch, BranchId, Sequence, Timestamp};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -106,7 +106,7 @@ pub struct BranchManager {
     current: RwLock<BranchId>,
 
     /// How far the state files have to go, by the file this manager loaded.
-    needed: Reach,
+    needed: Extent,
 }
 
 impl BranchManager {
@@ -136,7 +136,7 @@ impl BranchManager {
             checkpoint: Checkpoint::default(),
             index: RwLock::new(index),
             current: RwLock::new(main_id),
-            needed: (0, 0),
+            needed: Extent::default(),
         })
     }
 
@@ -149,7 +149,7 @@ impl BranchManager {
             checkpoint: Checkpoint::default(),
             index: RwLock::new(BranchIndex::default()),
             current: RwLock::new(BranchId(1)),
-            needed: (0, 0),
+            needed: Extent::default(),
         };
 
         if path.exists() {
@@ -748,8 +748,8 @@ impl BranchManager {
         self.save_selecting(current_id, None)
     }
 
-    /// See `StateManager::refuse_lost_lines`.
-    pub(crate) fn needed(&self) -> Reach {
+    /// See `StateManager::refuse_mixed_files`.
+    pub(crate) fn needed(&self) -> Extent {
         self.needed
     }
 
@@ -760,7 +760,7 @@ impl BranchManager {
 
     /// `save` with another current branch, and with `needed` in a store that
     /// keeps a journal.
-    pub(crate) fn save_selecting(&self, current_id: BranchId, needed: Option<Reach>) -> Result<()> {
+    pub(crate) fn save_selecting(&self, current_id: BranchId, needed: Option<Extent>) -> Result<()> {
         let index = self.index.read();
         let encoded = rmp_serde::to_vec(&*index)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
@@ -819,7 +819,7 @@ impl BranchManager {
         let mut section = Vec::new();
         file.read_to_end(&mut section)?;
         let before: [&[u8]; 5] = [&magic, &version, &current_bytes, &len_bytes, &encoded];
-        self.needed = Mark::read(&section, &before, &self.path)?.map_or((0, 0), |mark| mark.reach);
+        self.needed = Mark::read(&section, &before, &self.path)?.map(|mark| mark.extent).unwrap_or_default();
 
         Ok(())
     }

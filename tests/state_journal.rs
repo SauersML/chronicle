@@ -526,32 +526,48 @@ fn files_from_different_moments_read_right_or_ask_for_a_new_copy() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("store");
     let store = Store::create(config(&path)).unwrap();
-    // The moments: without a journal, its first state.bin, a new branch, a new
-    // registration, the next state.bin, a branch less.
+    let save = || store.checkpoint().unwrap();
+    // So much that the journal has no room for it.
+    let save_whole = |states: usize| {
+        (0..states).for_each(|n| set(&store, &format!("{n}{}", "x".repeat(2000)), "0"));
+        save();
+    };
+    // The moments: without a journal, its first state.bin, a new branch and a
+    // new registration, the next state.bin and then a branch less, the line
+    // that drops its heads, and one more state.bin.
     let steps: [&dyn Fn(); 6] = [
         &|| {
             (0..6).for_each(|n| set(&store, &format!("state-{n}"), "\"old\""));
             store.create_branch("old", None).unwrap();
+            save();
         },
-        &|| register(&store, "list", StateStrategy::List),
+        &|| {
+            register(&store, "list", StateStrategy::List);
+            save();
+        },
         &|| {
             set(&store, "state-1", "1");
             store.create_branch("child", None).unwrap();
             store.switch_branch("child").unwrap();
             set(&store, "state-2", "2");
             store.switch_branch("main").unwrap();
-        },
-        &|| {
             register(&store, "new", StateStrategy::Snapshot);
+            save();
+        },
+        &|| {
+            save_whole(40);
             set(&store, "state-3", "3");
-        },
-        &|| {
-            (0..40).for_each(|n| set(&store, &format!("{n}{}", "x".repeat(2000)), "4"));
-            store.checkpoint().unwrap();
-            set(&store, "state-4", "4");
-        },
-        &|| {
+            save();
             store.delete_branch("old").unwrap();
+        },
+        &|| {
+            set(&store, "state-4", "4");
+            save();
+        },
+        &|| {
+            save_whole(80);
+            set(&store, "state-5", "5");
+            save();
         },
     ];
     let moments: Vec<(PathBuf, Values)> = steps
@@ -559,12 +575,11 @@ fn files_from_different_moments_read_right_or_ask_for_a_new_copy() {
         .enumerate()
         .map(|(n, step)| {
             step();
-            store.checkpoint().unwrap();
             (killed(&path, &dir.path().join(format!("moment-{n}"))), values(&store))
         })
         .collect();
     let wholes: std::collections::HashSet<_> = moments.iter().map(|(moment, _)| read(moment, "state.bin")).collect();
-    assert_eq!(wholes.len(), 3, "without a journal, the first with one, and the next");
+    assert_eq!(wholes.len(), 4, "without a journal, the first with one, and the next two");
 
     let (mut opened, mut mixed, mut cut) = (0, 0, 0);
     for n in 0..moments.len().pow(4) {
@@ -580,8 +595,12 @@ fn files_from_different_moments_read_right_or_ask_for_a_new_copy() {
             Err(error) => {
                 let text = error.to_string();
                 // A kill leaves the state files no older than `branches.bin`,
-                // and the log no older than they are.
-                let killed = from[0] >= from[1] && from[1] == from[2] && from[2] >= from[3];
+                // and the log no older than they are. Only a deleted branch's
+                // heads leave them after `branches.bin` is saved without it.
+                let killed = from[0] >= from[1]
+                    && from[1] == from[2]
+                    && from[2] >= from[3]
+                    && (from[2] < 4 || from[3] >= 3);
                 assert!(!killed, "{what}: {text}");
                 assert!(text.contains("lose the store and copy all of it again"), "{what}: {text}");
                 match error {
@@ -602,7 +621,7 @@ fn files_from_different_moments_read_right_or_ask_for_a_new_copy() {
             let expected = moments[..=from[0].max(made)].iter().rev().find_map(shows).unwrap();
             assert_eq!(found, expected, "{what}: {branch}");
         }
-        for (id, since) in [("list", 1), ("new", 3)] {
+        for (id, since) in [("list", 1), ("new", 2)] {
             let again = StateRegistration { id: id.into(), strategy: StateStrategy::Snapshot, initial_value: None };
             let registered = matches!(store.register_state(again), Err(StoreError::StateExists(_)));
             assert!(registered || from[3] < since, "{what}: {id} isn't registered");
