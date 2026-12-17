@@ -7,11 +7,11 @@ permissions:
 jobs:
   bodies:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        run: ['220 native 21', '150 xml 22;100 xmltools 23']
+        run: ['220 native 21;150 xml 22;100 xmltools 23']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
