@@ -1,5 +1,6 @@
 //! Append-only record log.
 
+use super::backward::{self, BackwardWalk};
 use super::RecordIndex;
 use crate::error::{Result, StoreError};
 use crate::types::{BranchId, PayloadEncoding, Record, RecordId, RecordInput, Sequence, Timestamp};
@@ -97,6 +98,9 @@ pub struct RecordLog {
     /// file can give the page cache's copy or the disk's older bytes. For the
     /// same reason, a read of a record among them decodes it from here.
     unsynced: Mutex<Unsynced>,
+
+    /// Where single reads have been, to load what a walk back comes to next.
+    walk: Mutex<BackwardWalk>,
 
     /// How many of the next fsyncs fail without reaching the file, so unit
     /// tests can stand in for a device error.
@@ -297,6 +301,7 @@ impl RecordLog {
             sync_interval: Self::DEFAULT_SYNC_INTERVAL,
             sync_bytes: Self::SYNC_BYTES,
             durability_failure: Mutex::new(None),
+            walk: Mutex::default(),
             unsynced: Mutex::new(Unsynced {
                 synced_len: valid_len,
                 bytes: Vec::new(),
@@ -579,6 +584,9 @@ impl RecordLog {
             }
         }
         let mut file = self.file.write();
+        if let Some(part) = self.walk.lock().step(offset) {
+            backward::load(&file, part);
+        }
         self.read_one(&mut file, offset).map(|(record, _)| record)
     }
 
