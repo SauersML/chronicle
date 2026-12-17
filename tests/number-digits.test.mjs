@@ -1,17 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsStore } from '../index.js';
 
 test('Fractions read as JSON are the ones that were written, in a value and in a list', (t) => {
-  const parent = mkdtempSync(join(tmpdir(), 'chronicle-number-digits-'));
-  const path = join(parent, 'store');
+  const path = join(mkdtempSync(join(tmpdir(), 'chronicle-number-digits-')), 'store');
   let store = JsStore.openOrCreate({ path });
-  t.after(() => {
-    try { store.close(); } finally { rmSync(parent, { recursive: true, force: true }); }
-  });
+  t.after(() => store.close());
   const numbers = [0.09090909090909091, 0.9036984092950537, 9.355635000000001];
   for (let n = 1; n <= 2000; n++) numbers.push(n / 2003);
   store.registerState({ id: 'value', strategy: 'snapshot' });
