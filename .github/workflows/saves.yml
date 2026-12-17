@@ -1,5 +1,5 @@
 name: an hour of saves
-on: { push: { branches: ['tmp/save-hour'] } }
+on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
 jobs:
   check: # the same script on Linux first, so a mistake shows before the long wait for a Mac
@@ -21,8 +21,8 @@ jobs:
           done
   hour:
     needs: check
-    strategy: { fail-fast: false, matrix: { machine: [1, 2, 3] } }
-    runs-on: macos-latest
+    strategy: { fail-fast: false, matrix: { machine: [macos-26, macos-15] } }
+    runs-on: ${{ matrix.machine }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
