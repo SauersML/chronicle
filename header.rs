@@ -161,6 +161,19 @@ fn out_of_step(bytes: &[u8], points: Option<&HashMap<u64, u64>>) -> BTreeMap<&'s
     found
 }
 
+/// How many numbers don't go up: an ID from record to record, a sequence within its branch. Gaps are fine here.
+fn not_up(bytes: &[u8]) -> usize {
+    let mut before: Option<u64> = None;
+    let mut heads: HashMap<u64, u64> = HashMap::new();
+    let mut found = 0;
+    for start in starts(bytes) {
+        let [id, sequence, branch] = [6, 14, 22].map(|at| number(&bytes[start + at..start + at + 8]) as u64);
+        found += usize::from(before.replace(id).is_some_and(|before| before >= id));
+        found += usize::from(heads.insert(branch, sequence).is_some_and(|before| before >= sequence));
+    }
+    found
+}
+
 fn branch_points(store: &Store) -> HashMap<u64, u64> {
     store.list_branches().iter().map(|branch| (branch.id.0, branch.branch_point.map_or(0, |at| at.0))).collect()
 }
@@ -346,14 +359,15 @@ pub(crate) fn attack_records(store: &Path, what: &str, die: &mut Die, each: usiz
     // The last record has no later one to compare with.
     for part in [3, 4, 5] {
         let (name, range) = fields(&bytes, *starts.last().unwrap()).swap_remove(part);
-        let (mut alone, mut with) = (0, 0);
+        let (mut alone, mut with, mut up) = (0, 0, 0);
         for _ in 0..each {
             let mut bytes = bytes.clone();
             bytes[range.start + die.below(8)] ^= 1 + die.below(255) as u8;
             alone += usize::from(!out_of_step(&bytes, None).is_empty());
             with += usize::from(!out_of_step(&bytes, Some(&points)).is_empty());
+            up += usize::from(not_up(&bytes) > 0);
         }
-        println!("ATTACK numbers, {what}, the last record, {name}: of {each} the log alone shows {alone}, with branches.bin {with}");
+        println!("ATTACK numbers, {what}, the last record, {name}: of {each} the log alone shows {alone}, with branches.bin {with}, a rule that they only go up {up}");
     }
     let failed = answers.values().filter(|answer| answer.is_err()).count();
     println!("ATTACK header, {what}: {} records, {} bytes, {} questions, {failed} of them an error before any damage", starts.len(), bytes.len(), answers.len());
@@ -361,7 +375,7 @@ pub(crate) fn attack_records(store: &Path, what: &str, die: &mut Die, each: usiz
     for part in 0..fields(&bytes, 0).len() {
         let mut tally = Tally::default();
         let name = fields(&bytes, 0)[part].0;
-        let (mut alone, mut with) = (0, 0);
+        let (mut alone, mut with, mut up) = (0, 0, 0);
         let mut done = 0;
         if middle.clone().all(|n| fields(&bytes, starts[n]).swap_remove(part).1.is_empty()) {
             continue;
@@ -381,6 +395,7 @@ pub(crate) fn attack_records(store: &Path, what: &str, die: &mut Die, each: usiz
             if (3..6).contains(&part) {
                 alone += usize::from(!out_of_step(&bytes, None).is_empty());
                 with += usize::from(!out_of_step(&bytes, Some(&points)).is_empty());
+                up += usize::from(not_up(&bytes) > 0);
             }
             match catch_unwind(AssertUnwindSafe(|| open(&hurt).map(|store| ask(&store, &asked, extra)))) {
                 Err(_) => tally.panics += 1,
@@ -404,7 +419,7 @@ pub(crate) fn attack_records(store: &Path, what: &str, die: &mut Die, each: usiz
             tally.refused, tally.right, tally.says_so, tally.silent, tally.silent_with_errors, tally.panics, tally.how
         );
         if (3..6).contains(&part) {
-            println!("ATTACK numbers, {what}, the same cases, {name}: of {each} the log alone shows {alone}, with branches.bin {with}");
+            println!("ATTACK numbers, {what}, the same cases, {name}: of {each} the log alone shows {alone}, with branches.bin {with}, a rule that they only go up {up}");
         }
         // An open with a saved index doesn't read every record, so there an error will do.
         let noticed = if expect.at_open { tally.refused } else { tally.refused + tally.says_so };
@@ -440,6 +455,7 @@ fn numbers_of_healthy_stores() {
         let entry = found.entry(what).or_default();
         entry.0 += 1;
         entry.1 += starts(&bytes).len();
+        *entry.2.entry("not going up".into()).or_default() += not_up(&bytes);
         for (how, numbers) in [("log alone", out_of_step(&bytes, None)), ("with branches.bin", out_of_step(&bytes, Some(&points)))] {
             for (name, n) in numbers {
                 *entry.2.entry(format!("{how}, {name}")).or_default() += n;
