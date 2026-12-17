@@ -1824,6 +1824,83 @@ impl Store {
         Ok(Some(state))
     }
 
+    /// Get the value a state had right after one of its changes, named by its
+    /// record.
+    ///
+    /// The read starts at that record. So it takes as long for an old change
+    /// as for a new one, and damage in a newer record doesn't reach it, while
+    /// `get_state_at` comes from the newest one.
+    ///
+    /// The current branch has to see the record: it's one of its own, or was
+    /// written on a branch it comes from, before they parted. A branch made
+    /// without the state sees those too. Anything else is refused as
+    /// `InvalidOperation`, and so is a record from beyond a branch that has
+    /// been deleted, since nothing says any more where they parted.
+    ///
+    /// A record that isn't there is `RecordNotFound`, and where damage keeps
+    /// the value from being read, `Corruption` names the record.
+    pub fn get_state_at_record(&self, state_id: &str, id: RecordId) -> Result<Vec<u8>> {
+        self.get_state_at_record_on(self.branches.current_id(), state_id, id)
+    }
+
+    /// `get_state_at_record` against the given branch.
+    pub fn get_state_at_record_on(&self, branch_id: BranchId, state_id: &str, id: RecordId) -> Result<Vec<u8>> {
+        let branch = self.branch_by_id(branch_id)?;
+        let unreadable = |error: StoreError| -> StoreError {
+            let what = format!("the value of state '{state_id}' at record {id} can't be read: {error}");
+            match error {
+                StoreError::Io(error) => std::io::Error::new(error.kind(), what).into(),
+                _ => StoreError::Corruption(what),
+            }
+        };
+        let offset = self.index.get_offset_by_id(id).ok_or(StoreError::RecordNotFound(id))?;
+        let record = self.get_record(id).map_err(unreadable)?.ok_or(StoreError::RecordNotFound(id))?;
+        if record.record_type != "state_update" {
+            return Err(StoreError::InvalidOperation(format!(
+                "record {id} is a '{}', not a change of state '{state_id}'",
+                record.record_type
+            )));
+        }
+        let changed = StateUpdateRecord::decode(&record).map_err(unreadable)?.state_id;
+        if changed != state_id {
+            return Err(StoreError::InvalidOperation(format!(
+                "record {id} is a change of state '{changed}', not of '{state_id}'"
+            )));
+        }
+        if !self.sees(&branch, &record)? {
+            return Err(StoreError::InvalidOperation(format!("branch '{}' doesn't see record {id}", branch.name)));
+        }
+
+        let mut operations = crate::state::ChainWalk::new(&self.log, offset, None)
+            .collect::<Result<Vec<_>>>()
+            .map_err(unreadable)?;
+        operations.reverse();
+        crate::state::materialize_operations(operations).map_err(unreadable)
+    }
+
+    /// Whether `branch` sees a record: one of its own, or one written on a
+    /// branch it comes from, before they parted.
+    fn sees(&self, branch: &Branch, record: &Record) -> Result<bool> {
+        if record.branch == branch.id {
+            return Ok(true);
+        }
+        let mut parted = Sequence(u64::MAX);
+        let mut from = branch.clone();
+        while let (Some(parent), Some(point)) = (from.parent, from.branch_point) {
+            parted = parted.min(point);
+            if record.branch == parent {
+                return Ok(record.sequence <= parted);
+            }
+            from = self.branches.get_branch_by_id(parent).ok_or_else(|| {
+                StoreError::InvalidOperation(format!(
+                    "can't tell whether branch '{}' sees record {}: branch id {}, which it comes from, was deleted",
+                    branch.name, record.id, parent.0
+                ))
+            })?;
+        }
+        Ok(false)
+    }
+
     /// Rebuild the chain head a state had on `branch_id` at a historical
     /// sequence: the offset of the last update at or before `at_sequence`,
     /// plus the item count and snapshot accounting the chain carried there.

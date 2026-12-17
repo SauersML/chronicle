@@ -138,7 +138,7 @@ pub enum ErrorCode {
     /// `branches.bin` throws `Io`. An open whose fsync of the log fails throws
     /// it too.
     DurabilityLost,
-    /// Not raised by this release.
+    /// `getStateAtRecord` was given an ID that no record has.
     RecordNotFound,
     /// No branch has that name, or the branch a view is pinned to was
     /// deleted.
@@ -158,7 +158,8 @@ pub enum ErrorCode {
     /// Bytes couldn't be decoded, as JSON or from the store's own format.
     Deserialization,
     /// A store file holds what no write leaves, such as a damaged log entry
-    /// with valid ones after it, which open refuses.
+    /// with valid ones after it, which open refuses, or one that
+    /// `getStateAtRecord` needs.
     Corruption,
     /// Not raised by this release: a state's strategy conflicts are
     /// `InvalidOperation`.
