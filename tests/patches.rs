@@ -115,19 +115,26 @@ fn a_count_survives_a_stop_before_a_checkpoint() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("store");
     let mut table = Table::new(300);
-    let state = {
+    // The state files from before the patch and the log from after it, as a
+    // kill leaves them.
+    let killed = dir.path().join("killed");
+    fs::create_dir_all(killed.join("blobs")).unwrap();
+    let copy = |files: &[&str]| {
+        for file in files.iter().filter(|file| path.join(file).exists()) {
+            fs::copy(path.join(file), killed.join(file)).unwrap();
+        }
+    };
+    {
         let store = open(&path);
         register(&store, "table", StateStrategy::Patch);
         store.update_state("table", StateOperation::Set(table.json())).unwrap();
-        store.sync().unwrap();
-        let state = fs::read(path.join("state.bin")).unwrap();
+        store.checkpoint().unwrap();
+        copy(&["state.bin", "state.journal", "branches.bin"]);
         table.change(1);
         store.update_state("table", StateOperation::Set(table.json())).unwrap();
-        state
-    };
-    // state.bin as it was before the patch, as a kill leaves it.
-    fs::write(path.join("state.bin"), state).unwrap();
-    let store = open(&path);
+    }
+    copy(&["MANIFEST", "records.log"]);
+    let store = open(&killed);
     assert_eq!(store.get_state_len("table").unwrap(), Some(301));
     assert!(store.get_state("table").unwrap().unwrap() == table.json());
 }
@@ -141,7 +148,7 @@ fn only_a_store_with_a_patch_state_names_the_feature() {
     register(&store, "table", StateStrategy::Snapshot);
     assert_eq!(fs::read(&manifest).unwrap()[4], 1);
     store.update_state_strategy("table", StateStrategy::Patch).unwrap();
-    assert_eq!(fs::read(&manifest).unwrap()[4..6], [2, 2]);
+    assert_eq!(fs::read(&manifest).unwrap()[4..6], [2, 2 | 16], "and that it may hold a journal");
     assert!(store.update_state_strategy("table", StateStrategy::AppendLog { delta_snapshot_every: 1, full_snapshot_every: 1 }).is_err());
 
     let mut table = Table::new(300);

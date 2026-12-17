@@ -9,7 +9,8 @@ use super::ended::{namespace_of, EndedHead, EndedState, Ending, EndingItem, Endi
 use super::places::Table;
 use super::tracked::Tracked;
 use super::field_index::{self, ChunkValues, FieldIndexKind, FieldIndexes};
-use crate::atomic_file::Checkpoint;
+use super::journal::{Extent, Journal, Line, Mark};
+use crate::atomic_file::{Checkpoint, FileStamp};
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::types::{
@@ -17,7 +18,7 @@ use crate::types::{
     StateUpdateRecord, TreeOp, TreeState,
 };
 use lru::LruCache;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -241,6 +242,25 @@ pub struct StateChainHead {
 #[derive(Clone, Debug, Default)]
 pub struct BranchHeads {
     by_branch: HashMap<BranchId, BTreeMap<String, StateChainHead>>,
+
+    /// What changed since the last save, for `state.journal`. `None` in a
+    /// store without one.
+    changed: Option<Changed>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Changed {
+    heads: HashMap<BranchId, BTreeSet<String>>,
+    gone: BTreeSet<BranchId>,
+    strategies: BTreeSet<String>,
+    /// Whether the log alone can't give all of it back.
+    unlogged: bool,
+}
+
+impl Changed {
+    fn is_empty(&self) -> bool {
+        self.heads.is_empty() && self.gone.is_empty() && self.strategies.is_empty()
+    }
 }
 
 impl BranchHeads {
@@ -251,26 +271,50 @@ impl BranchHeads {
 
     /// Mutable head of `state_id` on `branch`, if it has one.
     pub fn get_mut(&mut self, branch: BranchId, state_id: &str) -> Option<&mut StateChainHead> {
+        self.get(branch, state_id)?;
+        self.mark(branch, state_id);
         self.by_branch.get_mut(&branch)?.get_mut(state_id)
     }
 
-    /// Insert or replace the head for `(branch, state_id)`.
+    /// Insert or replace the head for `(branch, state_id)`, where no record of
+    /// this branch gives it.
     pub fn insert(
         &mut self,
         (branch, state_id): (BranchId, String),
         head: StateChainHead,
     ) -> Option<StateChainHead> {
+        self.mark_unlogged(branch, &state_id);
         self.by_branch.entry(branch).or_default().insert(state_id, head)
     }
 
     /// Remove the head for `(branch, state_id)`.
     pub fn remove(&mut self, branch: BranchId, state_id: &str) -> Option<StateChainHead> {
+        self.mark(branch, state_id);
         self.by_branch.get_mut(&branch)?.remove(state_id)
     }
 
     /// Whether any branch has a head for `state_id`.
     pub fn holds(&self, state_id: &str) -> bool {
         self.by_branch.values().any(|heads| heads.contains_key(state_id))
+    }
+
+    /// `mark` for a head that no record of this branch gives.
+    fn mark_unlogged(&mut self, branch: BranchId, state_id: &str) {
+        self.mark(branch, state_id);
+        if let Some(changed) = &mut self.changed {
+            changed.unlogged = true;
+        }
+    }
+
+    /// Have the next line of `state.journal` hold this head, or say that it's
+    /// gone.
+    fn mark(&mut self, branch: BranchId, state_id: &str) {
+        if let Some(changed) = &mut self.changed {
+            let states = changed.heads.entry(branch).or_default();
+            if !states.contains(state_id) {
+                states.insert(state_id.to_string());
+            }
+        }
     }
 
     /// All heads of one branch, ordered by state id.
@@ -280,6 +324,10 @@ impl BranchHeads {
 
     /// Remove every head of `branch`, returning them.
     pub fn remove_branch(&mut self, branch: BranchId) -> Option<BTreeMap<String, StateChainHead>> {
+        if let Some(changed) = &mut self.changed {
+            changed.heads.remove(&branch);
+            changed.gone.insert(branch);
+        }
         self.by_branch.remove(&branch)
     }
 
@@ -377,6 +425,53 @@ pub struct StateIndex {
     pub strategies: HashMap<String, StateStrategy>,
 }
 
+impl StateIndex {
+    /// Give the state `strategy`, or take the one it has.
+    fn set_strategy(&mut self, id: &str, strategy: Option<StateStrategy>) {
+        if let Some(changed) = &mut self.heads.changed {
+            changed.strategies.insert(id.to_string());
+            changed.unlogged = true;
+        }
+        match strategy {
+            Some(strategy) => self.strategies.insert(id.to_string(), strategy),
+            None => self.strategies.remove(id),
+        };
+    }
+}
+
+/// What `state.bin` and `state.journal` hold on the disk.
+#[derive(Debug, Default)]
+struct Saved {
+    /// Of the last `state.bin`, see `Extent`.
+    number: u64,
+    /// See `Extent`.
+    deleted: u64,
+    /// The number and end that an open has to find, or something is lost that
+    /// the log can't give back.
+    needed: (u64, u64),
+    /// Whether they hold, or their next save will, more of that than up to
+    /// `needed`.
+    unlogged: bool,
+    /// `None` where the next save has to write `state.bin` whole.
+    journal: Option<Journal>,
+    /// The `state.bin` that this store loaded, until its first save has
+    /// synced it.
+    loaded: Option<FileStamp>,
+}
+
+impl Saved {
+    fn reach(&self) -> (u64, u64) {
+        (self.number, self.journal.as_ref().map_or(0, |journal| journal.end))
+    }
+
+    /// What changed since the last save. The next one starts from nothing.
+    fn take_changed(&mut self, heads: &mut BranchHeads) -> Changed {
+        let changed = heads.changed.replace(Changed::default());
+        self.unlogged |= changed.as_ref().is_none_or(|changed| changed.unlogged);
+        changed.unwrap_or_default()
+    }
+}
+
 /// State manager handles per-state chains and reconstruction.
 ///
 /// Uses disk-based chain traversal (no in-memory update storage)
@@ -387,6 +482,8 @@ pub struct StateManager {
 
     /// Last successfully published checkpoint, never seeded just by loading.
     checkpoint: Checkpoint,
+
+    saved: parking_lot::Mutex<Saved>,
 
     /// In-memory index (just heads + strategies, very small).
     index: Tracked<StateIndex>,
@@ -488,6 +585,7 @@ impl StateManager {
         Ok(Self {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
+            saved: parking_lot::Mutex::default(),
             index: Tracked::new(StateIndex::default()),
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
@@ -525,6 +623,7 @@ impl StateManager {
         let manager = Self {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
+            saved: parking_lot::Mutex::default(),
             index: Tracked::new(StateIndex::default()),
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
@@ -544,6 +643,9 @@ impl StateManager {
 
         if path.exists() {
             manager.load_from_file()?;
+        } else {
+            // One without its state.bin is refused.
+            Journal::load(manager.journal_path(), None)?;
         }
 
         Ok(manager)
@@ -571,7 +673,8 @@ impl StateManager {
                     return Err(StoreError::Corruption(format!(
                         "state '{}' on branch {:?} has chain offset {} at/past the valid log \
                          length {}; state metadata is newer than the durable log (torn tail or \
-                         corrupt state.bin)",
+                         corrupt state.bin). If this is a copy made while a program had the store open, \
+                         close the store and copy all of it again",
                         state_id, branch, offset, valid_len
                     )));
                 }
@@ -603,20 +706,13 @@ impl StateManager {
             return Err(StoreError::StateExists(registration.id));
         }
 
-        self.index
-            .write()
-            .strategies
-            .insert(registration.id.clone(), registration.strategy);
+        self.index.write().set_strategy(&registration.id, Some(registration.strategy));
 
         Ok(())
     }
 
     pub(crate) fn restore_strategy(&self, id: &str, strategy: Option<StateStrategy>) {
-        let mut index = self.index.write();
-        match strategy {
-            Some(strategy) => index.strategies.insert(id.to_string(), strategy),
-            None => index.strategies.remove(id),
-        };
+        self.index.write().set_strategy(id, strategy);
     }
 
     /// Update the strategy parameters of an already-registered state.
@@ -649,7 +745,7 @@ impl StateManager {
                 id, existing, strategy
             )));
         }
-        self.index.write().strategies.insert(id.to_string(), strategy);
+        self.index.write().set_strategy(id, Some(strategy));
         Ok(())
     }
 
@@ -688,6 +784,7 @@ impl StateManager {
         let mut index = self.index.write();
 
         let in_places = matches!(index.strategies.get(state_id), Some(StateStrategy::List));
+        index.heads.mark(branch_id, state_id);
         let branch_heads = index.heads.by_branch.entry(branch_id).or_default();
         // Where the chain stood before this record (`None`: first record).
         let prev_offset = branch_heads.get(state_id).map(|h| h.head_offset);
@@ -1777,7 +1874,7 @@ impl StateManager {
     /// Hold a state's strategy in the index, unless it already holds one.
     pub(crate) fn hold_strategy(&self, state_id: &str, strategy: Option<StateStrategy>) {
         if let (Some(strategy), None) = (strategy, self.get_strategy(state_id)) {
-            self.index.write().strategies.insert(state_id.to_string(), strategy);
+            self.index.write().set_strategy(state_id, Some(strategy));
         }
     }
 
@@ -1820,7 +1917,7 @@ impl StateManager {
                 self.set_count_check(branch_id, &ended.id, None);
             }
             if index.strategies.get(&ended.id) == ended.strategy.as_ref() && !index.heads.holds(&ended.id) {
-                index.strategies.remove(&ended.id);
+                index.set_strategy(&ended.id, None);
             }
         }
         Ok(())
@@ -2042,6 +2139,9 @@ impl StateManager {
                 counts.entry(to_branch).or_default().extend(inherited);
             }
             drop(counts);
+            for state_id in copied.keys() {
+                index.heads.mark_unlogged(to_branch, state_id);
+            }
             index
                 .heads
                 .by_branch
@@ -2328,6 +2428,12 @@ impl StateManager {
     /// number of heads removed. The next `save` writes files without them.
     pub fn purge_retired_branches(&self) -> usize {
         let retired: Vec<BranchId> = std::mem::take(&mut *self.retired_branches.lock());
+        let mut saved = self.saved.lock();
+        // Without a journal, `branches.bin` doesn't count them either.
+        if saved.number > 0 {
+            saved.deleted += retired.len() as u64;
+        }
+        drop(saved);
         self.release_branches(retired)
     }
 
@@ -2449,6 +2555,9 @@ impl StateManager {
     /// The size of the two files `save` writes, or `None` where either isn't
     /// there as it was saved.
     pub(crate) fn saved_len(&self) -> Option<u64> {
+        if self.saved.lock().journal.as_ref().is_some_and(|journal| !journal.is_there()) {
+            return None;
+        }
         let field_indexes = self.field_indexes.read().saved_len(&self.field_index_path)?;
         Some(self.checkpoint.saved_len(&self.path)? + field_indexes)
     }
@@ -2458,8 +2567,153 @@ impl StateManager {
         self.field_indexes.generation()
     }
 
+    fn journal_path(&self) -> PathBuf {
+        self.path.with_file_name("state.journal")
+    }
+
+    /// Whether the files this store loaded are a `state.bin` with a journal.
+    pub(crate) fn is_journaled(&self) -> bool {
+        self.saved.lock().number > 0
+    }
+
+    /// Refuse state files that end before what `branches.bin` needs, or that
+    /// no longer hold a branch it may list: a state would lose its
+    /// registration without a word, or a branch would show without its states.
+    pub(crate) fn refuse_mixed_files(&self, needed: Extent) -> Result<()> {
+        let mut saved = self.saved.lock();
+        if saved.deleted > needed.deleted {
+            return Err(StoreError::MixedFiles(format!(
+                "branches.bin is from before a branch was deleted, and {} and the state.journal beside it are from after",
+                self.path.display()
+            )));
+        }
+        saved.deleted = needed.deleted;
+        // A kill may have come before `branches.bin` named the state.bin here.
+        saved.needed = (needed.number, needed.end).max((saved.number, 0));
+        if saved.reach() >= saved.needed {
+            return Ok(());
+        }
+        if saved.journal.as_ref().is_some_and(|journal| !journal.is_there()) {
+            return Err(StoreError::Corruption(format!(
+                "{} is damaged at its end, in what branches.bin was saved after. If this is a copy made while a program \
+                 had the store open, close the store and copy all of it again. Otherwise put all of its files back from \
+                 one backup",
+                self.journal_path().display()
+            )));
+        }
+        Err(StoreError::MixedFiles(format!(
+            "{} and the state.journal beside it end before what branches.bin was saved after",
+            self.path.display()
+        )))
+    }
+
     /// Save state index to file.
     pub fn save(&self) -> Result<()> {
+        self.save_index_if_changed()?;
+        self.save_field_indexes();
+        Ok(())
+    }
+
+    /// `save` for a store that keeps a journal: adds what changed to it, or
+    /// writes `state.bin` whole once the journal has grown as large. Returns
+    /// what `refuse_mixed_files` has to be given from now on, once
+    /// `branches.bin` is saved without the branches just deleted.
+    pub(crate) fn save_journaled(&self) -> Result<Extent> {
+        let mut saved = self.saved.lock();
+        if !self.save_changes(&mut saved)? {
+            let mut index = self.index.write();
+            saved.take_changed(&mut index.heads);
+            let index = RwLockWriteGuard::downgrade(index);
+            let counts = self.counts.read();
+            self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
+            // Raised before the attempt: one that fails may be on the disk.
+            saved.number += 1;
+            saved.loaded = None;
+            let own = Extent { number: saved.number, end: 0, deleted: saved.deleted };
+            let base = self.save_index(&index, &counts, None, Some(own))?;
+            saved.journal = base.map(|base| Journal::new(self.journal_path(), base));
+        }
+        if std::mem::take(&mut saved.unlogged) {
+            saved.needed = saved.reach();
+        }
+        let (number, end) = saved.needed;
+        let deleted = saved.deleted + self.retired_branches.lock().len() as u64;
+        drop(saved);
+        self.save_field_indexes();
+        Ok(Extent { number, end, deleted })
+    }
+
+    /// Add what changed since the last save to the journal. False where
+    /// `state.bin` has to be written whole.
+    fn save_changes(&self, saved: &mut Saved) -> Result<bool> {
+        // Put back once all of it is synced, so an error leads to a whole save.
+        let Some(journal) = saved.journal.take() else {
+            return Ok(false);
+        };
+        if let Some(stamp) = saved.loaded.take() {
+            let adopted = journal.sync().and_then(|()| self.checkpoint.adopt(&self.path, stamp));
+            if !matches!(adopted, Ok(true)) {
+                return Ok(false);
+            }
+        }
+        let Some(len) = self.checkpoint.saved_len(&self.path).filter(|_| journal.is_there()) else {
+            return Ok(false);
+        };
+        let Some(line) = self.take_changes(saved)? else {
+            saved.journal = Some(journal);
+            return Ok(true);
+        };
+        if !journal.has_room(&line, len) {
+            return Ok(false);
+        }
+        self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
+        saved.journal = Some(journal.append(&line)?);
+        Ok(true)
+    }
+
+    /// What changed since the last save, as a line of the journal. `None` for
+    /// nothing.
+    fn take_changes(&self, saved: &mut Saved) -> Result<Option<Vec<u8>>> {
+        if self.index.read().heads.changed.as_ref().is_some_and(Changed::is_empty) {
+            return Ok(None);
+        }
+        let mut index = self.index.write();
+        let changed = saved.take_changed(&mut index.heads);
+        let index = RwLockWriteGuard::downgrade(index);
+        let counts = self.counts.read();
+        let (mut heads, mut dropped) = (Vec::new(), Vec::new());
+        for (branch, states) in changed.heads {
+            let checks = counts.get(&branch);
+            for state_id in states {
+                let Some(head) = index.heads.get(branch, &state_id) else {
+                    dropped.push((branch, state_id));
+                    continue;
+                };
+                let check = checks
+                    .and_then(|checks| checks.get(&state_id))
+                    .filter(|check| check.at == head.head_offset)
+                    .map(|check| check.exact);
+                heads.push((branch, state_id, head.clone(), check));
+            }
+        }
+        let strategies = changed
+            .strategies
+            .into_iter()
+            .map(|id| {
+                let strategy = index.strategies.get(&id).cloned();
+                (id, strategy)
+            })
+            .collect();
+        drop(counts);
+        drop(index);
+        let gone = changed.gone.into_iter().collect();
+        let deleted = saved.deleted;
+        rmp_serde::to_vec(&Line { gone, deleted, dropped, heads, strategies, checks: COUNT_CHECK_VERSION })
+            .map(Some)
+            .map_err(|e| StoreError::Serialization(e.to_string()))
+    }
+
+    fn save_index_if_changed(&self) -> Result<()> {
         let index = self.index.read();
         let counts = self.counts.read();
         // What both guards show, counted in write guards: a value this
@@ -2470,11 +2724,12 @@ impl StateManager {
         let version = (u128::from(self.index.generation()) << 64) | u128::from(self.counts.generation());
         if !self.checkpoint.holds_version(&self.path, version) {
             self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
-            self.save_index(&index, &counts, version)?;
+            self.save_index(&index, &counts, Some(version), None)?;
         }
-        drop(counts);
-        drop(index);
+        Ok(())
+    }
 
+    fn save_field_indexes(&self) {
         // The registered fields hold no data of the store's: one that is lost
         // is registered again. So failing to save them doesn't fail the save
         // of `state.bin`, and `load_from_file` takes a file that doesn't read
@@ -2492,8 +2747,6 @@ impl StateManager {
                 "failed to save which fields are indexed; state.bin was saved"
             ),
         }
-
-        Ok(())
     }
 
     /// Write these states to the `state.bin` at `to`, for a copy of the log
@@ -2530,13 +2783,15 @@ impl StateManager {
         self.save()
     }
 
-    /// Encode and publish `state.bin` from the guards `save` holds.
+    /// Encode and publish `state.bin` from the guards `save` holds. One that a
+    /// journal may continue gets a mark with its extent.
     fn save_index(
         &self,
         index: &StateIndex,
         counts: &HashMap<BranchId, HashMap<String, CountCheck>>,
-        version: u128,
-    ) -> Result<()> {
+        version: Option<u128>,
+        own: Option<Extent>,
+    ) -> Result<Option<Mark>> {
         let encoded = rmp_serde::to_vec(&*index)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
         let checks = rmp_serde::to_vec(&Self::saved_count_checks(index, counts))
@@ -2561,7 +2816,13 @@ impl StateManager {
                 checks.as_slice(),
             ]);
         }
-        self.checkpoint.save_versioned(&self.path, Some(version), &chunks)
+        let base = own.map(|own| Mark::new(own, &chunks));
+        let section = base.map(Mark::section);
+        if let Some(section) = &section {
+            chunks.push(section);
+        }
+        self.checkpoint.save_versioned(&self.path, version, &chunks)?;
+        Ok(base)
     }
 
     fn saved_count_checks(
@@ -2585,19 +2846,25 @@ impl StateManager {
             .collect()
     }
 
-    fn read_count_checks(section: &[u8]) -> Option<Vec<SavedCountCheck>> {
-        let rest = section.strip_prefix(COUNT_CHECKS_MAGIC.as_slice())?;
-        let (&version, rest) = rest.split_first()?;
-        let (len, body) = rest.split_first_chunk::<8>()?;
-        if version != COUNT_CHECK_VERSION || u64::from_le_bytes(*len) != body.len() as u64 {
-            return None;
+    /// The checks at the start of `section`, and what follows them.
+    fn read_count_checks(section: &[u8]) -> (Vec<SavedCountCheck>, &[u8]) {
+        let parts = section.strip_prefix(COUNT_CHECKS_MAGIC.as_slice()).and_then(|rest| {
+            let (&version, rest) = rest.split_first()?;
+            let (len, rest) = rest.split_first_chunk::<8>()?;
+            let body = rest.get(..usize::try_from(u64::from_le_bytes(*len)).ok()?)?;
+            Some((version, body, &rest[body.len()..]))
+        });
+        match parts {
+            Some((COUNT_CHECK_VERSION, body, rest)) => (rmp_serde::from_slice(body).unwrap_or_default(), rest),
+            Some((_, _, rest)) => (Vec::new(), rest),
+            None => (Vec::new(), section),
         }
-        rmp_serde::from_slice(body).ok()
     }
 
     /// Load state index from file.
     fn load_from_file(&self) -> Result<()> {
         let mut file = File::open(&self.path)?;
+        let stamp = FileStamp::read(file.metadata()?)?;
 
         // Read magic
         let mut magic = [0u8; 4];
@@ -2626,32 +2893,64 @@ impl StateManager {
         let mut encoded = vec![0u8; len];
         file.read_exact(&mut encoded)?;
 
-        let index: StateIndex = rmp_serde::from_slice(&encoded)
+        let mut index: StateIndex = rmp_serde::from_slice(&encoded)
             .map_err(|e| StoreError::Deserialization(e.to_string()))?;
 
         let mut section = Vec::new();
-        let checks = match file.read_to_end(&mut section) {
-            Ok(_) => Self::read_count_checks(&section).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+        file.read_to_end(&mut section)?;
+        let (checks, rest) = Self::read_count_checks(&section);
+        let before: [&[u8]; 5] =
+            [&magic, &version, &len_bytes, &encoded, &section[..section.len() - rest.len()]];
+        let base = Mark::read(rest, &before, &self.path)?;
+        // More after the checks than this build knows: none of them is taken.
+        let checks = if base.is_none() && !rest.is_empty() { Vec::new() } else { checks };
+        let (journal, lines) = Journal::load(self.journal_path(), base)?;
 
-        *self.index.write() = index;
-
-        *self.field_indexes.write() = FieldIndexes::load(&self.field_index_path).unwrap_or_default();
-
-        let index = self.index.read();
-        let mut counts = self.counts.write();
+        let mut counts = HashMap::<BranchId, HashMap<String, CountCheck>>::new();
         for saved in checks {
             let holds = index.heads.get(saved.branch, &saved.state_id).is_some_and(|head| {
                 head.head_offset == saved.at && head.item_count == saved.count
             });
             if holds {
-                counts
-                    .entry(saved.branch)
-                    .or_default()
-                    .insert(saved.state_id, CountCheck { at: saved.at, exact: saved.exact });
+                let check = CountCheck { at: saved.at, exact: saved.exact };
+                counts.entry(saved.branch).or_default().insert(saved.state_id, check);
             }
         }
+        if let Some(base) = base {
+            // A kill may have come before `branches.bin` named these lines.
+            let unlogged = lines.iter().any(|line| !line.strategies.is_empty());
+            let Extent { number, deleted, .. } = base.extent;
+            let deleted = lines.last().map_or(deleted, |line| line.deleted);
+            *self.saved.lock() = Saved { number, deleted, needed: (0, 0), unlogged, journal, loaded: Some(stamp) };
+        }
+        for line in lines {
+            for branch in line.gone {
+                index.heads.remove_branch(branch);
+                counts.remove(&branch);
+            }
+            for (branch, state_id) in line.dropped {
+                index.heads.remove(branch, &state_id);
+                counts.entry(branch).or_default().remove(&state_id);
+            }
+            for (branch, state_id, head, check) in line.heads {
+                let checks = counts.entry(branch).or_default();
+                match check.filter(|_| line.checks == COUNT_CHECK_VERSION) {
+                    Some(exact) => checks.insert(state_id.clone(), CountCheck { at: head.head_offset, exact }),
+                    None => checks.remove(&state_id),
+                };
+                index.heads.insert((branch, state_id), head);
+            }
+            for (id, strategy) in line.strategies {
+                index.set_strategy(&id, strategy);
+            }
+        }
+        // Set after the lines are in, which changed nothing that isn't saved.
+        index.heads.changed = base.map(|_| Changed::default());
+
+        *self.index.write() = index;
+        *self.counts.write() = counts;
+
+        *self.field_indexes.write() = FieldIndexes::load(&self.field_index_path).unwrap_or_default();
 
         Ok(())
     }

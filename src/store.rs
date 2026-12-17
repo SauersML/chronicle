@@ -125,8 +125,13 @@ const FEATURE_ENDED_STATES: u64 = 1 << 2;
 /// log (`StateOperation::List`), and `state.bin` may hold the `List` strategy.
 const FEATURE_LIST: u64 = 1 << 3;
 
+/// Format feature: `state.journal` may continue `state.bin`. A store gets it
+/// along with the first feature that keeps releases without the journal out.
+const FEATURE_JOURNAL: u64 = 1 << 4;
+
 /// Every format feature this build reads.
-const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY | FEATURE_PATCH | FEATURE_ENDED_STATES | FEATURE_LIST;
+const KNOWN_FEATURES: u64 =
+    FEATURE_APPEND_MANY | FEATURE_PATCH | FEATURE_ENDED_STATES | FEATURE_LIST | FEATURE_JOURNAL;
 
 /// The length of a MANIFEST's header, the magic and the version byte, which
 /// every MANIFEST holds.
@@ -135,6 +140,10 @@ const MANIFEST_HEADER_LEN: u64 = STORE_MAGIC.len() as u64 + 1;
 /// The size of `state.bin` and `state-indexes.bin` together up to which every
 /// `sync` saves them.
 const MIN_AMORTIZED_CHECKPOINT: u64 = 1 << 20;
+
+/// How far the log grows before a `sync` adds what changed to
+/// `state.journal`, in a store that keeps one.
+const JOURNAL_LOG_BYTES: u64 = 1 << 20;
 
 /// The state updates since the last save from which `sync` saves both files
 /// however little the log has grown, as an open replays each of them.
@@ -527,6 +536,7 @@ impl Store {
         let mut state = StateManager::load(config.path.join("state.bin"))?;
         let branches = BranchManager::load(config.path.join("branches.bin"))?;
         Self::refuse_an_emptied_log(&config.path, &log, &state)?;
+        state.refuse_mixed_files(branches.needed())?;
         let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
         blobs.remove_staging_files();
 
@@ -587,8 +597,8 @@ impl Store {
         let mut undecodable = 0u64;
         let mut first_undecodable = None;
         let mut on_missing_branches = 0u64;
-        // Format features the replayed tail's operations need.
-        let mut replayed_features = 0u64;
+        // Format features the state files and the replayed tail need.
+        let mut replayed_features = if state.is_journaled() { FEATURE_JOURNAL } else { 0 };
         for offset in index.offsets_of_type_after("state_update", checkpoint)? {
             let record = log.read_at(offset)?;
             // Earlier releases let any append use this type, so a record
@@ -668,7 +678,7 @@ impl Store {
         if missing != 0 {
             tracing::warn!(
                 features = missing,
-                "the log holds records whose format features the MANIFEST doesn't name; \
+                "the store holds what needs format features the MANIFEST doesn't name; \
                  naming them now"
             );
             features |= missing;
@@ -3718,7 +3728,10 @@ impl Store {
     /// open replays the updates from the log. What the log doesn't hold is
     /// published by the next call all the same: a new field index, a deleted
     /// branch's heads leaving `state.bin`, and a file that is gone or
-    /// replaced. [`Store::checkpoint`] and a drop always publish. A failure to
+    /// replaced. In a store that keeps a `state.journal`, a call adds the heads
+    /// that changed to it once the log has grown by 1 MiB, or by 10,000 state
+    /// updates, and publishes the rest only for a change the log doesn't hold.
+    /// [`Store::checkpoint`] and a drop always publish. A failure to
     /// save `state-indexes.bin` is only logged: it says which fields are
     /// registered for searches, and `register_state_field_index` registers a
     /// missing one again.
@@ -3820,9 +3833,11 @@ impl Store {
         if checkpoint {
             write.checkpoint_due = 0;
         }
-        if write.checkpoint_required
-            || self.log.size() >= write.checkpoint_due
-            || write.unsaved_updates >= MAX_UNSAVED_UPDATES
+        let journaled = write.features & FEATURE_JOURNAL != 0;
+        let due = self.log.size() >= write.checkpoint_due || write.unsaved_updates >= MAX_UNSAVED_UPDATES;
+        if checkpoint
+            || write.checkpoint_required
+            || due && !journaled
             || self.state.saved_len().is_none()
             || !self.branches.is_saved()
         {
@@ -3830,6 +3845,13 @@ impl Store {
         } else {
             self.log.sync()?;
             self.index.save(RecordIndex::BLOCK_LOG_BYTES);
+            if due {
+                // Of the branches only their heads moved, which an open takes
+                // from the log.
+                self.state.save_journaled()?;
+                write.unsaved_updates = 0;
+                write.checkpoint_due = self.log.size() + JOURNAL_LOG_BYTES;
+            }
         }
         let in_sync = |error: std::io::Error| std::io::Error::new(error.kind(), format!("sync: {error}"));
         if !write.names_synced {
@@ -3869,7 +3891,10 @@ impl Store {
     /// that needs them is written. A no-op once it names them all, so it
     /// writes the MANIFEST at most once per feature over the store's life.
     /// Call only while holding write_lock.
-    fn require_features(&self, write: &mut WriteState, required: u64) -> Result<()> {
+    fn require_features(&self, write: &mut WriteState, mut required: u64) -> Result<()> {
+        if required & !FEATURE_APPEND_MANY != 0 {
+            required |= FEATURE_JOURNAL;
+        }
         if required & !write.features == 0 {
             return Ok(());
         }
@@ -3986,12 +4011,20 @@ impl Store {
         // records since the last good one again first.
         self.log.sync()?;
         self.index.save(RecordIndex::BLOCK_LOG_BYTES);
-        // Sync small metadata files (O(states) and O(branches), typically tiny)
-        self.state.save()?;
+        // Sync small metadata files (O(states) and O(branches), typically tiny).
+        // The state files are on the disk before `branches.bin` is replaced: an
+        // open refuses ones that end before what it names.
+        let journaled = write.features & FEATURE_JOURNAL != 0;
+        let needed = if journaled {
+            Some(self.state.save_journaled()?)
+        } else {
+            self.state.save()?;
+            None
+        };
         #[cfg(test)]
         self.run_test_hook("checkpoint: branch list");
         write.branch_list_save_began = true;
-        self.branches.save_selecting(current)?;
+        self.branches.save_selecting(current, needed)?;
         // Deleted branches are now gone from branches.bin, so their chain
         // heads can go too (see `StateManager::retire_branch` for why not
         // before). They drop out of state.bin at the next sync.
@@ -3999,7 +4032,9 @@ impl Store {
         write.checkpoint_required = false;
         write.unsaved_updates = 0;
         let saved = self.state.saved_len().unwrap_or(0);
-        write.checkpoint_due = if purged == 0 && saved > MIN_AMORTIZED_CHECKPOINT {
+        write.checkpoint_due = if journaled {
+            self.log.size() + JOURNAL_LOG_BYTES
+        } else if purged == 0 && saved > MIN_AMORTIZED_CHECKPOINT {
             self.log.size() + saved
         } else {
             0
@@ -4248,7 +4283,7 @@ impl Store {
     // --- Private Helpers ---
 
     /// The files whose presence means a directory already holds a store.
-    const STORE_FILES: [&'static str; 4] = ["MANIFEST", "records.log", "state.bin", "branches.bin"];
+    const STORE_FILES: [&'static str; 5] = ["MANIFEST", "records.log", "state.bin", "state.journal", "branches.bin"];
 
     fn link_to_nothing(link: &Path) -> String {
         format!(
@@ -4355,7 +4390,7 @@ impl Store {
 
     fn start_over(path: &Path, then: &str) -> Result<String> {
         let mut files = Vec::new();
-        for file in ["state.bin", "state-indexes.bin", "branches.bin"] {
+        for file in ["state.bin", "state.journal", "state-indexes.bin", "branches.bin"] {
             if Self::holds(path, file)? {
                 files.push(file);
             }
@@ -6882,6 +6917,8 @@ mod tests {
         store.create_branch("side", None).unwrap();
         store.append(RecordInput::raw("event", b"one".to_vec())).unwrap();
         store.sync().unwrap();
+        // The next sync has a record to fsync.
+        store.append(RecordInput::raw("event", b"two".to_vec())).unwrap();
         (store, config)
     }
 
@@ -7157,6 +7194,62 @@ mod tests {
         store.switch_branch("target").unwrap();
         assert_eq!(store.current_branch().name, "target");
         assert_eq!(*seen.lock(), ["main", "main"]);
+    }
+
+    #[test]
+    fn branches_bin_is_replaced_only_once_the_journal_line_is_synced() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let store = Store::create(config.clone()).unwrap();
+        store
+            .register_state(StateRegistration {
+                id: "items".into(),
+                strategy: crate::types::StateStrategy::List,
+                initial_value: None,
+            })
+            .unwrap();
+        let read = |file: &str| std::fs::read(config.path.join(file)).unwrap();
+        for item in [b"1", b"2"] {
+            store.update_state("items", StateOperation::Append(item.to_vec())).unwrap();
+            store.checkpoint().unwrap();
+        }
+        let (whole, lines, branches) = (read("state.bin"), read("state.journal"), read("branches.bin"));
+
+        crate::state::JOURNAL_FSYNC_FAILURES.with(|failures| failures.set(1));
+        assert!(matches!(store.create_branch("lost", None), Err(StoreError::Io(_))));
+        assert_eq!(crate::state::JOURNAL_FSYNC_FAILURES.with(|failures| failures.get()), 0);
+        assert_eq!(read("state.bin"), whole, "it was to add a line");
+        assert!(read("state.journal").len() > lines.len(), "it was to add a line");
+        assert_eq!(read("branches.bin"), branches, "no branch is listed before its line is synced");
+        assert_eq!(branch_names(&store), ["main"]);
+
+        // The next save doesn't build on a line that may be lost.
+        store.create_branch("child", None).unwrap();
+        assert_ne!(read("state.bin"), whole);
+        let (whole, lines) = (read("state.bin"), read("state.journal"));
+        store.update_state("items", StateOperation::Append(b"3".to_vec())).unwrap();
+        store.checkpoint().unwrap();
+        let (seen, path) = (std::sync::Arc::new(Mutex::new(None)), config.path.clone());
+        let watch = std::sync::Arc::clone(&seen);
+        let before = read("state.journal");
+        store.test_hooks.lock().insert(
+            "checkpoint: branch list",
+            Box::new(move |_: &Store| *watch.lock() = Some(["state.journal", "branches.bin"].map(|file| std::fs::read(path.join(file)).unwrap()))),
+        );
+        let branches = read("branches.bin");
+        store.create_branch("second", None).unwrap();
+        let [line, list] = seen.lock().take().unwrap();
+        assert!(before != lines && read("state.bin") == whole, "it was to add a line");
+        assert!(line.len() > before.len() && line == read("state.journal"));
+        assert_eq!(list, branches);
+        drop(store);
+
+        let store = reopen(config);
+        assert_eq!(branch_names(&store), ["child", "main", "second"]);
+        for (branch, items) in [("child", "[1,2]"), ("second", "[1,2,3]"), ("main", "[1,2,3]")] {
+            let id = store.get_branch(branch).unwrap().id;
+            assert_eq!(store.get_state_on(id, "items").unwrap().unwrap(), items.as_bytes(), "{branch}");
+        }
     }
 
     #[test]

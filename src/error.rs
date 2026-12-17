@@ -52,6 +52,14 @@ pub enum StoreError {
     #[error("Corruption detected: {0}")]
     Corruption(String),
 
+    /// The store's files don't belong together, though none is damaged.
+    #[error(
+        "The store's files are from different moments: {0}. A copy made while a program had the store open looks like \
+         this, and so does one that lacks a file. Close the store and copy all of it again, or put all of its files back \
+         from one backup"
+    )]
+    MixedFiles(String),
+
     #[error("State strategy mismatch: expected {expected}, got {got}")]
     StrategyMismatch { expected: String, got: String },
 
@@ -166,6 +174,10 @@ pub enum ErrorCode {
     /// with valid ones after it, which open refuses, or one that
     /// `getStateAtRecord` needs.
     Corruption,
+    /// The store's files are from different moments, as in a copy made while
+    /// a program had it open, or in one that lacks a file. No file is
+    /// damaged: copy the closed store again.
+    MixedFiles,
     /// Not raised by this release: a state's strategy conflicts are
     /// `InvalidOperation`.
     StrategyMismatch,
@@ -229,6 +241,7 @@ impl ErrorCode {
             ErrorCode::Serialization => "Serialization",
             ErrorCode::Deserialization => "Deserialization",
             ErrorCode::Corruption => "Corruption",
+            ErrorCode::MixedFiles => "MixedFiles",
             ErrorCode::StrategyMismatch => "StrategyMismatch",
             ErrorCode::Locked => "Locked",
             ErrorCode::NotInitialized => "NotInitialized",
@@ -266,6 +279,7 @@ impl StoreError {
             StoreError::Serialization(_) => ErrorCode::Serialization,
             StoreError::Deserialization(_) => ErrorCode::Deserialization,
             StoreError::Corruption(_) => ErrorCode::Corruption,
+            StoreError::MixedFiles(_) => ErrorCode::MixedFiles,
             StoreError::StrategyMismatch { .. } => ErrorCode::StrategyMismatch,
             StoreError::Locked => ErrorCode::Locked,
             StoreError::NotInitialized => ErrorCode::NotInitialized,
@@ -308,6 +322,7 @@ mod tests {
             (StoreError::Serialization("x".into()), "Serialization"),
             (StoreError::Deserialization("x".into()), "Deserialization"),
             (StoreError::Corruption("x".into()), "Corruption"),
+            (StoreError::MixedFiles("x".into()), "MixedFiles"),
             (
                 StoreError::StrategyMismatch {
                     expected: "a".into(),

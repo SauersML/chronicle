@@ -348,7 +348,7 @@ fn the_store_keeps_its_list_to_itself_and_says_what_it_needs() {
     let manifest = fs::read(dir.path().join("MANIFEST")).unwrap();
     assert_eq!(manifest[4], 2, "releases that know only version 1 refuse the store");
     let features = u64::from_le_bytes(manifest[5..13].try_into().unwrap());
-    assert_eq!(features, 1 << 2);
+    assert_eq!(features, 1 << 2 | 1 << 4, "and that it may hold a journal");
 
     let list = "chronicle/ended-states";
     let item = StateOperation::Append(b"1".to_vec());

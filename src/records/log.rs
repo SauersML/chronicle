@@ -542,6 +542,11 @@ impl RecordLog {
     /// and this returns it as `StoreError::DurabilityLost`.
     pub fn sync(&self) -> Result<()> {
         let mut file = self.file.write();
+        // The last fsync that succeeded, or the open's, took every record. A
+        // failed one leaves `synced_len` behind.
+        if self.unsynced.lock().synced_len == *self.file_size.read() {
+            return Ok(());
+        }
         let standing = self.durability_failure.lock().is_some();
         let synced = if standing {
             self.write_unsynced_again(&mut file)
@@ -1400,6 +1405,29 @@ mod tests {
         log.sync().unwrap();
         assert_eq!(kept(), (log.size(), 0), "sync()'s fsync");
         assert!(released(), "sync()'s fsync");
+    }
+
+    #[test]
+    fn a_sync_with_nothing_new_leaves_the_file_alone() {
+        let dir = TempDir::new().unwrap();
+        let log = RecordLog::open_with_sync_interval(dir.path().join("log.bin"), 100).unwrap();
+        append_byte(&log, 1).unwrap();
+        log.sync().unwrap();
+        *log.fsync_failures.lock() = 1;
+        log.sync().unwrap();
+        assert_eq!(*log.fsync_failures.lock(), 1, "it asked for an fsync");
+
+        // After a failed fsync the same records aren't "nothing new".
+        append_byte(&log, 2).unwrap();
+        lost(log.sync());
+        for _ in 0..2 {
+            *log.fsync_failures.lock() = 1;
+            lost(log.sync());
+        }
+        log.sync().unwrap();
+        *log.fsync_failures.lock() = 1;
+        log.sync().unwrap();
+        assert_eq!(*log.fsync_failures.lock(), 1, "it asked for an fsync");
     }
 
     #[test]

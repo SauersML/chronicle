@@ -2,6 +2,7 @@
 
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
+use crate::state::{Extent, Mark};
 use crate::types::{Branch, BranchId, Sequence, Timestamp};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,9 @@ pub struct BranchManager {
 
     /// Current active branch.
     current: RwLock<BranchId>,
+
+    /// How far the state files have to go, by the file this manager loaded.
+    needed: Extent,
 }
 
 impl BranchManager {
@@ -132,6 +136,7 @@ impl BranchManager {
             checkpoint: Checkpoint::default(),
             index: RwLock::new(index),
             current: RwLock::new(main_id),
+            needed: Extent::default(),
         })
     }
 
@@ -139,11 +144,12 @@ impl BranchManager {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
 
-        let manager = Self {
+        let mut manager = Self {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
             index: RwLock::new(BranchIndex::default()),
             current: RwLock::new(BranchId(1)),
+            needed: Extent::default(),
         };
 
         if path.exists() {
@@ -739,7 +745,12 @@ impl BranchManager {
     /// `Store` does for this and for every mutation of either.
     pub fn save(&self) -> Result<()> {
         let current_id = *self.current.read();
-        self.save_selecting(current_id)
+        self.save_selecting(current_id, None)
+    }
+
+    /// See `StateManager::refuse_mixed_files`.
+    pub(crate) fn needed(&self) -> Extent {
+        self.needed
     }
 
     /// Whether the file is there as this manager last saved it.
@@ -747,25 +758,24 @@ impl BranchManager {
         self.checkpoint.saved_len(&self.path).is_some()
     }
 
-    pub(crate) fn save_selecting(&self, current_id: BranchId) -> Result<()> {
+    /// `save` with another current branch, and with `needed` in a store that
+    /// keeps a journal.
+    pub(crate) fn save_selecting(&self, current_id: BranchId, needed: Option<Extent>) -> Result<()> {
         let index = self.index.read();
         let encoded = rmp_serde::to_vec(&*index)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
-        self.checkpoint.save(
-            &self.path,
-            &[
-                BRANCH_INDEX_MAGIC,
-                &[BRANCH_INDEX_VERSION],
-                &current_id.0.to_le_bytes(),
-                &(encoded.len() as u64).to_le_bytes(),
-                &encoded,
-            ],
-        )?;
+        let (current, len) = (current_id.0.to_le_bytes(), (encoded.len() as u64).to_le_bytes());
+        let mut chunks: Vec<&[u8]> = vec![BRANCH_INDEX_MAGIC, &[BRANCH_INDEX_VERSION], &current, &len, &encoded];
+        let mark = needed.map(|needed| Mark::new(needed, &chunks).section());
+        if let Some(mark) = &mark {
+            chunks.push(mark);
+        }
+        self.checkpoint.save(&self.path, &chunks)?;
         Ok(())
     }
 
     /// Load branch index from file.
-    fn load_from_file(&self) -> Result<()> {
+    fn load_from_file(&mut self) -> Result<()> {
         let mut file = File::open(&self.path)?;
 
         // Read magic
@@ -805,6 +815,11 @@ impl BranchManager {
             .map_err(|e| StoreError::Deserialization(e.to_string()))?;
 
         *self.index.write() = index;
+
+        let mut section = Vec::new();
+        file.read_to_end(&mut section)?;
+        let before: [&[u8]; 5] = [&magic, &version, &current_bytes, &len_bytes, &encoded];
+        self.needed = Mark::read(&section, &before, &self.path)?.map(|mark| mark.extent).unwrap_or_default();
 
         Ok(())
     }
