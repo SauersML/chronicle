@@ -70,7 +70,7 @@ pub(crate) struct EndedHead {
 
 impl EndedHead {
     /// `None` where the id of a record that `head` needs leads to another
-    /// record: after a crash, an early release could give an id twice.
+    /// record, as the state could not be read by it any more.
     pub fn new(head: StateChainHead, log: &RecordLog) -> Result<Option<Self>> {
         // By name and all of them, so that a new field can't be left out.
         let StateChainHead {
