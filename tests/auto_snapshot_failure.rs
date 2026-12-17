@@ -306,7 +306,7 @@ fn the_snapshot_a_failure_left_due_is_taken_by_the_next_write_that_can() {
         set.sequence.next(),
         "the set and the snapshot after it"
     );
-    let ids = store.get_records_by_type("state_update");
+    let ids = store.get_records_by_type("state_update").unwrap();
     let snapshot =
         StateUpdateRecord::decode(&store.get_record(*ids.last().unwrap()).unwrap().unwrap())
             .unwrap();

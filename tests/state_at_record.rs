@@ -55,7 +55,7 @@ fn every_change_reads_as_at_its_sequence() {
     }
     let check = |store: &Store| {
         // The snapshots that the store wrote by itself are among them.
-        let changes = store.get_records_by_type("state_update");
+        let changes = store.get_records_by_type("state_update").unwrap();
         assert!(changes.len() > 5 * 60, "{}", changes.len());
         for id in changes {
             let state = store.get_state_update(id).unwrap().unwrap().state_id;

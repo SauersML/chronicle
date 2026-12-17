@@ -627,10 +627,10 @@ fn test_record_caused_by_links() {
     assert_eq!(tool_call.caused_by, vec![response.id]);
 
     // Verify reverse lookups
-    let effects_of_msg = store.get_effects(msg.id);
+    let effects_of_msg = store.get_effects(msg.id).unwrap();
     assert_eq!(effects_of_msg, vec![response.id]);
 
-    let effects_of_response = store.get_effects(response.id);
+    let effects_of_response = store.get_effects(response.id).unwrap();
     assert_eq!(effects_of_response, vec![tool_call.id]);
 }
 
@@ -651,7 +651,7 @@ fn test_record_linked_to() {
     assert_eq!(summary.linked_to, vec![artifact.id]);
 
     // Verify reverse lookup
-    let links_to_artifact = store.get_links_to(artifact.id);
+    let links_to_artifact = store.get_links_to(artifact.id).unwrap();
     assert_eq!(links_to_artifact, vec![summary.id]);
 }
 
@@ -677,8 +677,8 @@ fn test_multiple_caused_by_and_linked_to() {
     assert_eq!(response.linked_to, vec![artifact.id]);
 
     // Both messages should show response as an effect
-    assert!(store.get_effects(msg1.id).contains(&response.id));
-    assert!(store.get_effects(msg2.id).contains(&response.id));
+    assert!(store.get_effects(msg1.id).unwrap().contains(&response.id));
+    assert!(store.get_effects(msg2.id).unwrap().contains(&response.id));
 }
 
 #[test]
@@ -708,7 +708,7 @@ fn test_causation_chain_persists_across_reopen() {
     assert_eq!(response.caused_by, vec![msg_id]);
 
     // Index should be rebuilt
-    let effects = store.get_effects(msg_id);
+    let effects = store.get_effects(msg_id).unwrap();
     assert_eq!(effects, vec![response_id]);
 }
 
