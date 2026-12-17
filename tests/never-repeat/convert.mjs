@@ -1,5 +1,5 @@
 // Stop the converter at every point where it changes the disk, and look at what is left.
-//   node convert.mjs --bin <folder with convert, aged, stopped> --images <images.mjs> --dir <folder> [--only kills,late,left,half,lost,beside,full,power] [--far <folder on another file system>] [--turns 40] [--full <mounted folder of a small file system>]
+//   node convert.mjs --bin <folder with convert, aged, stopped> --images <images.mjs> --dir <folder> [--only kills,late,left,half,first,lost,beside,full,power] [--old <the same folder of an older build>] [--far <folder on another file system>] [--turns 40] [--full <mounted folder of a small file system>]
 // A killed process leaves the same folder anywhere between two calls that change the disk. So one run is recorded, and then the
 // converter is killed as it asks for each such call, by its name and its number: strace counts every name for itself.
 import { spawn, spawnSync } from 'node:child_process';
@@ -8,8 +8,9 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
 import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { inOrder, kind, walk } from './truth.mjs';
 
-const { values: o } = parseArgs({ options: { bin: { type: 'string' }, dir: { type: 'string' }, far: { type: 'string' }, full: { type: 'string' }, images: { type: 'string' }, only: { type: 'string', default: 'kills,late,left,half,lost,beside,full,power' }, turns: { type: 'string', default: '40' }, workers: { type: 'string', default: '4' }, most: { type: 'string', default: '100000' } } });
+const { values: o } = parseArgs({ options: { bin: { type: 'string' }, dir: { type: 'string' }, far: { type: 'string' }, full: { type: 'string' }, old: { type: 'string' }, images: { type: 'string' }, only: { type: 'string', default: 'kills,late,left,half,lost,beside,full,power' }, turns: { type: 'string', default: '40' }, workers: { type: 'string', default: '4' }, most: { type: 'string', default: '100000' } } });
 if (!o.bin || !o.dir) throw new Error('say --bin and --dir');
 mkdirSync(o.dir, { recursive: true });
 const DIR = join(realpathSync(o.dir), `convert-${process.pid}`);
@@ -34,7 +35,9 @@ const CHANGES = 'openat,creat,write,pwrite64,writev,pwritev,pwritev2,ftruncate,f
 const stopped = ([name, n], command, args) => run('strace', ['-f', '-qq', '-o', '/dev/null', '-e', `trace=${name}`, '-e', `inject=${name}:signal=SIGKILL:when=${n}`, command, ...args]);
 
 /** Every file under a store, by a digest. LOCK says nothing, so only its size counts. */
-const files = root => Object.fromEntries(readdirSync(root, { recursive: true }).map(name => join(root, name)).filter(path => statSync(path).isFile()).sort().map(path => [relative(root, path), relative(root, path) === 'LOCK' ? `${statSync(path).size} bytes` : sha(readFileSync(path))]));
+/** Every file of a folder. A converted store may hold its branches in another order than the next one, so with `loose` only what branches.bin says counts. */
+const content = (name, data, loose) => { if (loose && name === 'branches.bin') try { return sha(inOrder(data)); } catch { return `unreadable ${sha(data)}`; } return sha(data); };
+const files = (root, loose = false) => Object.fromEntries(readdirSync(root, { recursive: true }).map(name => join(root, name)).filter(path => statSync(path).isFile()).sort().map(path => [relative(root, path), relative(root, path) === 'LOCK' ? `${statSync(path).size} bytes` : content(relative(root, path), readFileSync(path), loose)]));
 const differs = (one, other, less = ['LOCK']) => [...new Set([...Object.keys(one), ...Object.keys(other)])].filter(name => !less.includes(name) && one[name] !== other[name]);
 const tally = {}, bad = [];
 const count = (what, n = 1) => { tally[what] = (tally[what] ?? 0) + n; };
@@ -47,7 +50,7 @@ async function look(to, whole, where) {
     if (!existsSync(to)) { count('no folder yet'); break; }
     const copy = `${to}-${how}`;
     cpSync(to, copy, { recursive: true });
-    const before = files(copy), held = Object.keys(before).reduce((sum, name) => sum + statSync(join(copy, name)).size, 0), got = await run(bin('stopped'), [how, copy]);
+    const before = files(copy, true), held = Object.keys(before).reduce((sum, name) => sum + statSync(join(copy, name)).size, 0), got = await run(bin('stopped'), [how, copy]);
     if (got.code === 0) {
       const empty = !readdirSync(copy, { recursive: true }).length || held === 0;
       const missing = differs(before, whole.files, ['LOCK', 'state.bin', 'state-indexes.bin']);
@@ -80,7 +83,7 @@ async function finish(from, to, form, whole, source, where, opens) {
   const again = await run(bin('convert'), [...convert(form), from, to]);
   if (again.code !== 0 && !(opens && /is a store already/.test(again.out))) { wrong(`${where}: the same command again fails: ${again.out.split('\n').slice(-3).join(' ').slice(0, 350)}`); return; }
   count(again.code === 0 ? 'the next run finished it' : 'it was whole already');
-  const now = files(to), other = differs(now, whole.files, ['LOCK', 'state.bin']);
+  const now = files(to, true), other = differs(now, whole.files, ['LOCK', 'state.bin']);
   if (Object.keys(now).some(name => name.endsWith('.part'))) wrong(`${where}: finished, and a .part file is left`);
   if (other.length) wrong(`${where}: finished, but other than a run nobody stopped: ${other.slice(0, 5).join(', ')}`);
   if (now['state.bin'] !== whole.files['state.bin']) count('state.bin in other bytes, so its values were read');
@@ -139,7 +142,14 @@ async function direction(form, store, far) {
   const source = files(store);
   const reference = join(DIR, `reference-${form}-${far ? 'far' : 'near'}`), to = far ? join(FAR, `reference-${form}`) : reference;
   if (!existsSync(to)) { const one = await run(bin('convert'), [...convert(form), store, to]); if (one.code !== 0) throw new Error(`the run nobody stops failed: ${one.out.slice(-600)}`); say(`${name}: ${one.out.slice(0, 500)}`); }
-  const whole = { files: files(to) };
+  const whole = { files: files(to, true) };
+  // Records whose checksum covers the header too need the MANIFEST to name them, or a release would cut them off.
+  const log = readFileSync(join(to, 'records.log')), records = walk(log), sealed = records.filter(record => record.sealed).length, manifest = readFileSync(join(to, 'MANIFEST'));
+  const named = manifest.length >= 13 && manifest[4] === 2 && Boolean(manifest.readBigUInt64LE(5) & 32n);
+  say(`${name}: ${records.length} records, ${sealed} of them with a checksum over the header too, and the MANIFEST ${named ? 'names' : "doesn't name"} that`);
+  if ((records.at(-1)?.end ?? 0) !== log.length) wrong(`${name}: nobody stopped it, and the log isn't whole after byte ${records.at(-1)?.end}`);
+  if (sealed && !named) wrong(`${name}: records with a checksum over the header, and the MANIFEST doesn't name them`);
+  if (named && sealed !== records.length) wrong(`${name}: only ${sealed} of ${records.length} records have the checksum over the header`);
   const reading = join(DIR, `reading-${rooms++}`);
   cpSync(to, reading, { recursive: true });
   whole.values = await reads(reading);
@@ -164,7 +174,19 @@ async function direction(form, store, far) {
     const opens = await look(to, whole, where);
     // Every fourth time the second run is killed as well, somewhere.
     if (n % 4 === 0 && !opens) { const second = await stopped(all[Math.floor(rand('second', form, far, n) * all.length)], bin('convert'), [...convert(form), from, to]); if (second.killed) count('killed a second time'); await finish(from, to, form, whole, source, `${where} and again`, await look(to, whole, `${where} and again`)); }
-    else await finish(from, to, form, whole, source, where, opens);
+    else if (n % 4 === 1 && !opens && existsSync(to) && readdirSync(to).length) {
+      // The other form may refuse. Then it may have cut a torn last record off the log, as every open does, and leaves all else as it is. If it takes the folder, every value has to be right.
+      const log = join(to, 'records.log'), before = existsSync(log) ? readFileSync(log) : null, held = files(to), got = await run(bin('convert'), [...convert(form === 'whole' ? 'patches' : 'whole'), from, to]);
+      if (got.code === 0) { count('the other form takes the folder'); const read = await reads(to); if (read !== whole.values) wrong(`${where}: the other form finished it, and a value reads otherwise: ${read.slice(0, 300)}`); }
+      else {
+        count(`the other form refuses: ${got.out.split('\n').at(-1).replace(/\/\S+/g, 'PATH').replace(/\d+/g, 'N').slice(0, 130)}`);
+        const front = before && before.subarray(0, walk(before).at(-1)?.end ?? 0), cut = front && front.length < before.length && existsSync(log) && readFileSync(log).equals(front);
+        if (cut) count('and it cut a torn last record off');
+        const moved = differs(files(to), held, cut ? ['LOCK', 'records.log'] : ['LOCK']);
+        if (moved.length) wrong(`${where}: the other form refuses, and the folder changed: ${moved.slice(0, 5).join(', ')}`);
+        await finish(from, to, form, whole, source, where, opens);
+      }
+    } else await finish(from, to, form, whole, source, where, opens);
     if (far) wipe(to);
   });
   report(`${name}, every point`);
@@ -208,7 +230,7 @@ async function beside(form, store) {
     if (one.code !== 0) { wrong(`${where}: the run nobody stops fails: ${one.out.slice(-300)}`); return; }
     const reading = join(room, 'reading');
     cpSync(plain, reading, { recursive: true });
-    const whole = { files: files(plain), values: await reads(reading) };
+    const whole = { files: files(plain, true), values: await reads(reading) };
     const last = await stopped(all[Math.floor(rand('last', n) * all.length)], bin('convert'), [...convert(form), from, to]);
     if (last.killed) count('and the conversion killed too');
     await finish(from, to, form, whole, source, where, await look(to, whole, where));
@@ -296,6 +318,48 @@ async function half(form, store) {
   report(`${form}, half a record at the end`);
 }
 
+/**
+ * An older release wrote the store, and the power goes while the newer one writes its first record there. The open cuts its front off.
+ * The converter has to stop until that has happened, whatever the front could be taken for, and to go through afterwards.
+ */
+async function first() {
+  const old = join(DIR, 'old'), before = name => join(realpathSync(o.old), name);
+  for (const [program, ...args] of [['aged', 'write', old, o.turns, 'whole'], ['stopped', 'mix', old, o.turns]]) { const one = await run(before(program), args); if (one.code !== 0) throw new Error(`the older ${program} failed: ${one.out.slice(0, 400)}`); }
+  // The newer build names its kind of record once a state is kept as patches. That alone writes nothing to the log.
+  const length = statSync(join(old, 'records.log')).size, named = await run(bin('stopped'), ['patched', old]), is = kind(old);
+  if (named.code !== 0 || !is.named || is.some || statSync(join(old, 'records.log')).size !== length) throw new Error(`the old store isn't ready for its first new record: ${JSON.stringify(is)} ${named.out.slice(0, 300)}`);
+  cpSync(old, `${old}-seen`, { recursive: true });
+  const values = await reads(`${old}-seen`);
+  const spots = [5, 20, 45, 'behind the type', 'behind the encoding', 'in the content', 'one byte short'];
+  await each(['journal', 'state', 'filled', 'empty'].flatMap(what => spots.flatMap(spot => ['nothing', 'zeros to its end', 'more zeros'].map(zeros => [what, spot, zeros]))), async ([what, spot, zeros], n, room) => {
+    const from = join(room, 'from'), to = join(room, 'to'), path = join(from, 'records.log'), where = `the first new record of an old store is torn (${what}, ${spot}, ${zeros} behind)`;
+    cpSync(old, from, { recursive: true });
+    const wrote = await run(bin('stopped'), ['last', from, what]), log = readFileSync(path), records = walk(log), last = records.at(-1);
+    if (wrote.code !== 0) throw new Error(`${where}: ${wrote.out.slice(0, 300)}`);
+    if (last?.at !== length || !last.sealed || records.filter(record => record.sealed).length !== 1 || last.end !== log.length) { wrong(`${where}: NOT the case it should be: ${records.filter(record => record.sealed).length} new records, the last at ${last?.at} of ${log.length}, the old log had ${length}`); return; }
+    if (!kind(from).named) wrong(`${where}: a new record, and the MANIFEST doesn't name its kind`);
+    truncateSync(path, { 'behind the type': last.named, 'behind the encoding': last.named + 1, 'in the content': Math.min(last.named + 20, last.end - 2), 'one byte short': last.end - 1 }[spot] ?? last.at + spot);
+    if (zeros !== 'nothing') truncateSync(path, last.end + (zeros === 'more zeros' ? 5000 : 0));
+    if (readFileSync(path).subarray(0, last.end).equals(log)) { count('the zeros are what was there, so it is whole'); return; }
+    const source = files(from), got = await run(bin('convert'), [...convert('patches'), from, to]);
+    const moved = differs(files(from), source);
+    if (moved.length) wrong(`${where}: the source changed: ${moved.join(', ')}`);
+    if (got.code === 0) { wrong(`${where}: the converter says done`); wipe(to); }
+    else {
+      count(`the converter says: ${got.out.split('\n').at(-1).replace(/\/\S+/g, 'PATH').replace(/\d+/g, 'N').slice(0, 190)}`);
+      if (existsSync(to)) { const copy = `${to}-seen`; cpSync(to, copy, { recursive: true }); if ((await run(bin('stopped'), ['open', copy])).code === 0) wrong(`${where}: the converter stops, and the folder opens`); }
+    }
+    const opened = await run(bin('stopped'), ['open', from]), left = readFileSync(path);
+    if (opened.code !== 0) { wrong(`${where}: the store itself doesn't open: ${opened.out.slice(0, 300)}`); return; }
+    if (!left.equals(log.subarray(0, length))) wrong(`${where}: after the open the log has ${left.length} bytes, the old one had ${length}`);
+    const again = await run(bin('convert'), [...convert('patches'), from, to]);
+    if (again.code !== 0) { wrong(`${where}: opened, and the converter still stops: ${again.out.slice(-300)}`); return; }
+    const read = await reads(to);
+    if (read !== values) wrong(`${where}: opened and converted, and it reads otherwise: ${read.slice(0, 300)}`); else count('opened, converted, and it reads like the old store');
+  });
+  report('the first new record of an old store is torn');
+}
+
 /** The first pass has more than the disk kept: a power cut takes the end of the store, and the writer goes on with the same numbers. */
 async function lost(form, store) {
   await each(Array.from({ length: 60 }), async (_, n, room) => {
@@ -317,7 +381,7 @@ async function lost(form, store) {
     const one = await run(bin('convert'), [...convert(form), from, plain]);
     if (one.code !== 0) { wrong(`${where}: into a new folder it fails: ${one.out.slice(-300)}`); return; }
     cpSync(plain, reading, { recursive: true });
-    const whole = { files: files(plain), values: await reads(reading) };
+    const whole = { files: files(plain, true), values: await reads(reading) };
     cpSync(from, `${reading}-from`, { recursive: true });
     if (whole.values !== await reads(`${reading}-from`)) wrong(`${where}: into a new folder it reads otherwise`);
     for (const time of ['first', 'second']) {
@@ -388,7 +452,7 @@ async function full(form, store) {
   const need = readdirSync(to, { recursive: true }).reduce((sum, name) => { const one = statSync(join(to, name)); return sum + (one.isFile() ? one.size + 4096 : 4096); }, 0);
   const reading = join(DIR, `reading-${rooms++}`);
   cpSync(to, reading, { recursive: true });
-  const whole = { files: files(to), values: await reads(reading) };
+  const whole = { files: files(to, true), values: await reads(reading) };
   for (let round = 0; round < 6; round++) {
     wipe(to);
     let opens = false;
@@ -421,7 +485,7 @@ async function power(form, store, broken) {
   if (one.code !== 0) throw new Error(`the recorded run failed: ${one.out.slice(-400)}`);
   const reading = join(DIR, `reading-${rooms++}`);
   cpSync(to, reading, { recursive: true });
-  const whole = { files: files(to), values: await reads(reading) };
+  const whole = { files: files(to, true), values: await reads(reading) };
   const calls = parse(readFileSync(record, 'latin1'));
   let last = 0;
   follow(calls, { root, acks: null, line: () => {}, start, at: (_, i) => { last = i; } });
@@ -442,7 +506,7 @@ async function power(form, store, broken) {
     const opens = await look(join(at, 'to'), whole, where);
     if (done && !opens) wrong(`${where}: it isn't there or doesn't open`);
     const again = await run(bin('convert'), [...convert(form), join(at, 'from'), join(at, 'to')]);
-    if (again.code === 0) { count('the next run finished it'); const other = differs(files(join(at, 'to')), whole.files, ['LOCK', 'state.bin']); if (other.length) wrong(`${where}: finished, but other than a run nobody stopped: ${other.slice(0, 5).join(', ')}`); }
+    if (again.code === 0) { count('the next run finished it'); const other = differs(files(join(at, 'to'), true), whole.files, ['LOCK', 'state.bin']); if (other.length) wrong(`${where}: finished, but other than a run nobody stopped: ${other.slice(0, 5).join(', ')}`); }
     else count(`the next run says: ${(/(?:Corruption|InvalidOperation|Io|Err)[^\n]*/.exec(again.out)?.[0] ?? again.out.split('\n').at(-1)).replace(/\/\S+/g, 'PATH').replace(/\d+/g, 'N').slice(0, 130)}`);
     wipe(at);
   });
@@ -456,7 +520,7 @@ async function power(form, store, broken) {
 
 /** The test itself: a folder that isn't whole has to be noticed. */
 async function controls(store, converted) {
-  const whole = { files: files(converted), values: '' }, was = bad.length;
+  const whole = { files: files(converted, true), values: '' }, was = bad.length;
   const copy = join(DIR, 'control');
   cpSync(converted, copy, { recursive: true });
   const blob = Object.keys(whole.files).filter(name => name.startsWith('blobs/')).sort((a, b) => statSync(join(copy, b)).size - statSync(join(copy, a)).size)[0];
@@ -480,6 +544,7 @@ if (only.includes('kills') && FAR) { await direction('patches', store, true); aw
 if (only.includes('late')) { await late('patches', store); await late('whole', converted); }
 if (only.includes('left')) { await left('patches', store); await left('whole', converted); }
 if (only.includes('half')) { await half('patches', store); await half('whole', converted); }
+if (only.includes('first') && o.old) await first();
 if (only.includes('lost')) { await lost('patches', store); await lost('whole', converted); }
 if (only.includes('beside')) { await beside('patches', store); await beside('whole', converted); }
 if (only.includes('full') && o.full) { await full('patches', store); await full('whole', converted); }
