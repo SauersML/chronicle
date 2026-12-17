@@ -1,76 +1,79 @@
-name: parent's name on top of a branch, and numbers (throwaway)
+name: numbers, and ended states on the common branch (throwaway)
 on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
 concurrency: { group: ts-changes, cancel-in-progress: false }
 jobs:
   one:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: cm, persist-credentials: false }
+        with: { repository: SauersML/chronicle, ref: e43529d13b583807301080a6f8323100f579523f, path: merge, persist-credentials: false }
       - uses: actions/checkout@v4
-        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: base, persist-credentials: false }
-      - uses: actions/checkout@v4
-        with: { repository: anima-research/agent-framework, ref: da58b431049ca4a7858497bd790b416b510e64de, path: af, persist-credentials: false }
+        with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
-      - run: git apply ../patches/context-manager.patch && npm ci && npx tsc --noEmit && npm run build
-        working-directory: cm
-      - run: for t in parent-from-list summary-log-consistency stored-json held-lists-not-reread unfold-half-write on-retracted retraction-across-instances; do node dist/test/$t.test.js | grep -vE '^ +(duration_ms|type|---|\.\.\.)'; done
-        working-directory: cm
       - if: '!cancelled()'
-        name: numbers the released packages store
+        name: numbers in the released packages
+        working-directory: .
         run: |
-          mkdir ../rel && cp ../patches/real-values.mjs ../af/test/helpers/mock-membrane.ts ../rel && cd ../rel
+          for v in 0.6.0 0.8.1 0.1.0 0.2.1 0.2.7 0.3.0 0.4.0 0.5.1 0.7.1; do mkdir -p rel/$v; cp patches/*.mjs rel/$v; (cd rel/$v; echo '{"private":true}' > package.json; npm install --no-audit --no-fund --loglevel=error @animalabs/chronicle@$v > log.txt 2>&1 || tail -3 log.txt; node since.mjs $v); done
+          for v in 0.6.0 0.8.1; do (cd rel/$v; node inlog.mjs $v || echo "inlog $v: exit $?"; node ways.mjs $v || echo "ways $v: exit $?"); done
+      - if: '!cancelled()'
+        name: numbers the released packages store themselves
+        working-directory: .
+        run: |
+          mkdir rel/real && cp patches/real-values.mjs patches/mock-membrane.ts rel/real && cd rel/real
           echo '{"private":true,"type":"module"}' > package.json
-          npm install --no-audit --no-fund @animalabs/agent-framework@0.37.2 @animalabs/context-manager@0.30.1 @animalabs/chronicle@0.8.1 @animalabs/membrane
+          npm install --no-audit --no-fund --loglevel=error @animalabs/agent-framework@0.37.2 @animalabs/context-manager@0.30.1 @animalabs/chronicle@0.8.1 @animalabs/membrane
           timeout 600 node --experimental-transform-types --no-warnings real-values.mjs mock-membrane.ts
-        working-directory: cm
       - if: '!cancelled()'
-        name: since which release
+        name: the ended states on the common branch
+        working-directory: merge
         run: |
-          for v in 0.1.0 0.2.1 0.2.7 0.3.0 0.4.0 0.5.1 0.6.0 0.7.1 0.8.1; do mkdir ../s-$v; cp ../patches/since.mjs ../s-$v; (cd ../s-$v; echo '{"private":true}' > package.json; npm install --no-audit --no-fund --loglevel=error @animalabs/chronicle@$v > log.txt 2>&1 || tail -3 log.txt; node since.mjs $v); done
-        working-directory: cm
+          cargo test --test ended_states 2>&1 | tee ../ended.log | grep -vE '^ +(Compiling|Downloaded|Downloading)' | cut -c1-400
       - if: '!cancelled()'
-        name: how the log grows
+        name: the rest of its suite
+        working-directory: merge
         run: |
-          (cd ../base && npm ci > /dev/null && npm run build > /dev/null)
-          cp ../patches/days.mjs days.mjs; cp days.mjs ../base
-          (cd ../base && node days.mjs before .); node days.mjs after .
-        working-directory: cm
-        timeout-minutes: 20
+          red=0
+          cargo test --lib > ../lib.log 2>&1 || red=1
+          for t in tests/*.rs; do cargo test --test $(basename $t .rs) >> ../lib.log 2>&1 || { red=1; echo "RED $t"; }; done
+          grep -E '^test .*FAILED|^error|panicked|^warning: unused' ../lib.log | cut -c1-300 | head -60 || true
+          grep -E '^test result' ../lib.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
+          exit $red
       - if: '!cancelled()'
-        run: cp ../patches/old-versions.mjs . && node old-versions.mjs
-        working-directory: cm
-        timeout-minutes: 14
-      - if: '!cancelled()'
+        name: its Node tests
+        working-directory: merge
         run: |
-          bash scripts/test-each-file.sh > ../suite.log 2>&1 && echo "SUITE GREEN" || echo "SUITE RED"
-          awk '/^# tests /{t+=$3} /^# pass /{p+=$3} /^# fail /{f+=$3} /^# skipped /{s+=$3} /^# cancelled /{c+=$3} END{print "suite: tests", t, "pass", p, "fail", f, "skipped", s, "cancelled", c}' ../suite.log
-          grep -nE '^ *not ok|^::error|^ +(error|expected|actual): ' ../suite.log | cut -c1-300 | head -100 || true
-        working-directory: cm
+          git fetch -q --depth 1 origin proto/patches && git checkout -q FETCH_HEAD -- tools && git log -1 --format='tools from %h %s' FETCH_HEAD
+          npm ci > /dev/null && npm run build:debug 2>&1 | tail -3
+          npm test > ../node.log 2>&1 && echo "NODE GREEN" || echo "NODE RED"
+          grep -nE '^ *not ok|^# (tests|pass|fail)|^ok: |Error|^ +(error|expected|actual): ' ../node.log | cut -c1-260 | tail -60
+          tail -5 ../node.log | cut -c1-300
       - if: '!cancelled()'
-        run: git apply ../patches/agent-framework.patch && npm install && npm run build && npm run pretest && node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/dendrite-registry.test.js dist/test/usage-tracker.test.js 2>&1 | tail -140
-        shell: bash -eo pipefail {0}
-        working-directory: af
-      - if: '!cancelled()'
-        uses: actions/checkout@v4
-        with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
-      - if: '!cancelled()'
+        name: the repair of the digits, on 0.8.1
+        working-directory: ch
         run: |
-          mkdir ../released && cp ../patches/floats.mjs ../released && cp ../patches/floats.mjs .
-          (cd ../released && echo '{}' > package.json && npm install --no-audit --no-fund @animalabs/chronicle@0.8.1 && node floats.mjs released-0.8.1)
-          npm ci && npx napi build --platform --release --features napi-bindings && node floats.mjs built-as-it-is .
+          R=$PWD/../rel/0.8.1; W=$PWD
           git apply ../patches/chronicle.patch && grep -n '^serde_json' Cargo.toml
-          npx napi build --platform --release --features napi-bindings && node floats.mjs built-with-the-switch .
-          node floats.mjs built-with-the-switch-again . | grep reading; (cd ../released && node floats.mjs released-0.8.1-again | grep reading)
-        working-directory: ch
+          npm ci > /dev/null && npx napi build --platform --release --features napi-bindings 2>&1 | tail -3
+          cd $R; node inlog.mjs repaired $W; node ways.mjs repaired $W
+          node old.mjs write released-0.8.1 $R/old; node old.mjs more repaired $R/old $W
+          for n in 1 2 3; do node floats.mjs released-0.8.1; node floats.mjs repaired $W; done
       - if: '!cancelled()'
-        run: |
-          cargo test --test number_digits 2>&1 | tail -15
-          git diff Cargo.toml > ../switch.diff && git checkout -q Cargo.toml && (cargo test --test number_digits 2>&1 | tail -15 || true); git apply ../switch.diff && grep -n '^serde_json' Cargo.toml
-          cargo test --no-fail-fast 2>&1 | grep -E '^test .*FAILED|^error|panicked|test result|Running'
-        shell: bash -eo pipefail {0}
+        name: its suite, and its own test without the switch
         working-directory: ch
+        run: |
+          cargo test --no-fail-fast > ../ch.log 2>&1 && echo "0.8.1 WITH THE REPAIR GREEN" || echo "0.8.1 WITH THE REPAIR RED"
+          grep -E '^test .*FAILED|^error|panicked' ../ch.log | cut -c1-300 | head -40 || true
+          grep -E '^test result' ../ch.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
+          sed -i 's/, "float_roundtrip"//' Cargo.toml && grep -n '^serde_json' Cargo.toml
+          cargo test --test number_digits 2>&1 | grep -E 'panicked|test result|^value|^list' || true
+      - if: '!cancelled()'
+        name: the repair of the digits, on the common branch
+        working-directory: merge
+        run: |
+          git apply ../patches/chronicle.patch && grep -n '^serde_json' Cargo.toml
+          for t in number_digits materialize_equivalence patches list_places list_items_from_the_log ended_states convert field_index_registrations; do cargo test --test $t 2>&1 | grep -E '^test .*FAILED|^error|panicked|^test result' | sed "s/^/$t: /" | cut -c1-300; done

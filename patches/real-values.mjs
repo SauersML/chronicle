@@ -89,6 +89,10 @@ await part('tool call', async () => {
   const first = sent.findIndex((m, i) => m !== after[i]);
   say(`  the window compiled before and after the restart: ${sent.filter((m, i) => m !== after[i]).length} of ${sent.length} messages differ, the first is number ${first}`);
   if (first >= 0) { say(`    ${sent[first].slice(0, 230)}`); say(`    ${after[first].slice(0, 230)}`); }
+  const [was, is] = [sent, after].map((messages) => Buffer.from(`{"messages":[${messages.join(',')}]}`));
+  let at = 0;
+  while (at < was.length && was[at] === is[at]) at++;
+  say(`  same history, request before and after the restart: ${was.length} and ${is.length} bytes, ${was.equals(is) ? 'equal' : `first difference at byte ${at}`}`);
   await manager.close();
 });
 process.exit(0);
