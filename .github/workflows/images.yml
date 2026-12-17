@@ -1,0 +1,33 @@
+# Not for merging: a run for patches that name an image by its blob. Every store in here is made up.
+name: images
+on:
+  push:
+    branches: [feat/images]
+permissions:
+  contents: read
+concurrency:
+  group: images
+  cancel-in-progress: true
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.12.0' }
+      - run: cargo test --no-run --lib --test text_from_the_log
+      - run: |
+          cargo test --lib --no-fail-fast || red=1
+          for test in text_from_the_log patches convert state_at_record ended_states list_places; do
+            cargo test --test $test --no-fail-fast || red=1
+          done
+          exit ${red:-0}
+        shell: bash
+      - name: bytes and times
+        run: |
+          npm ci
+          bash from.sh images
+          node tools/check-tools.mjs | tail -12
+        shell: bash
