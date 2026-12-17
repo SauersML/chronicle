@@ -19,7 +19,7 @@ impl Index {
             if let Some(v) = self.map.get(&h) { for &p in v { if hay[p..p + w] == b[i..i + w] {
                 let back = b[done..i].iter().rev().zip(hay[..p].iter().rev()).take_while(|(x, y)| x == y).count();
                 let ahead = b[i + w..].iter().zip(&hay[p + w..to]).take_while(|(x, y)| x == y).count();
-                if back + w + ahead > best.1 - best.0 { best = (i - back, i + w + ahead, p - back); }
+                if back + w + ahead >= best.1 - best.0 { best = (i - back, i + w + ahead, p - back); }
             } } }
             if best.1 - best.0 >= least { out.push(best); done = best.1; i = best.1; if i + w > b.len() { return out; } h = hash(&b[i..i + w]); continue; }
             if i + w >= b.len() { return out; }
@@ -34,16 +34,18 @@ fn gaps(runs: &[(usize, usize, usize)], len: usize) -> Vec<(usize, usize)> {
     out
 }
 fn main() {
-    let a: Vec<String> = std::env::args().collect(); let least: usize = a[2].parse().unwrap(); let dir = &a[1];
+    let a: Vec<String> = std::env::args().collect(); let least: usize = a[2].parse().unwrap(); let dir = &a[1]; let whole = a[3] == "whole";
     let log = std::fs::read(format!("{dir}/log")).unwrap(); let list = std::fs::read_to_string(format!("{dir}/list")).unwrap();
     let w = least / 2; let (mut early, mut all) = (Index::new(w), Index::new(w)); all.grow(&log, log.len());
     let mut last: Option<Vec<u8>> = None;
     for line in list.lines() {
         let (at, k) = line.split_once(' ').unwrap(); let at: usize = at.parse().unwrap(); let body = std::fs::read(format!("{dir}/{k}")).unwrap();
         if at >= early.done { early.grow(&log, at); }
-        if let Some(prev) = &last {
+        let skip = whole && k.parse::<usize>().unwrap() % 20 != 0;
+        if let (Some(prev), false) = (&last, skip) {
             let mut one = Index::new(16); one.grow(prev, prev.len());
-            for (s, e) in gaps(&one.runs(&body, prev, prev.len(), 32), body.len()) {
+            let new = if whole { vec![(0, body.len())] } else { gaps(&one.runs(&body, prev, prev.len(), 32), body.len()) };
+            for (s, e) in new {
                 let part = &body[s..e]; let found = early.runs(part, &log, at, least);
                 for r in &found { println!("{k} {} {} 0 {}", s + r.0, s + r.1, r.2); }
                 for (x, y) in gaps(&found, part.len()) {
