@@ -353,7 +353,7 @@ fn a_copy_that_differs_never_becomes_a_store() {
 #[test]
 fn a_last_record_that_lost_its_payload_is_not_copied() {
     let dir = TempDir::new().unwrap();
-    let [first, from, copy] = ["first", "from", "copy"].map(|name| dir.path().join(name));
+    let [first, from] = ["first", "from"].map(|name| dir.path().join(name));
     fill(&open(&first).unwrap());
     // As a release before patches wrote it.
     convert(&first, &from, Form::Whole).unwrap();
@@ -365,24 +365,32 @@ fn a_last_record_that_lost_its_payload_is_not_copied() {
     let at = log.windows(4).rposition(|bytes| bytes == b"REC\0").unwrap();
     log.truncate(at + 38 + 2 + "note".len() + 1);
     log.extend([0; 4 + 2 + 2 + 4]);
+    // A raw one can be empty, but not where its flags say that it was to be
+    // sealed.
+    let mut raw = log.clone();
+    raw[at + 5] = 1;
+    raw[at + 38 + 2 + "note".len()] = 2;
 
-    for zeros in [30, 0] {
-        fs::write(&path, [&log[..], &[0; 30][..zeros]].concat()).unwrap();
-        let before = bytes(&from);
-        for form in [PATCHES, Form::Whole] {
-            let to = dir.path().join(format!("{zeros} {form:?}"));
-            let error = convert(&from, &to, form).unwrap_err().to_string();
-            assert!(zeros > 0 || error.contains("open the store, which cuts it off"), "{error}");
-            assert!(open(&to).is_err(), "a copy that stopped isn't a store");
+    for (kind, log) in [("json", &log), ("raw", &raw)] {
+        for zeros in [30, 0] {
+            fs::write(&path, [&log[..], &[0; 30][..zeros]].concat()).unwrap();
+            let before = bytes(&from);
+            for form in [PATCHES, Form::Whole] {
+                let to = dir.path().join(format!("{kind} {zeros} {form:?}"));
+                let error = convert(&from, &to, form).unwrap_err().to_string();
+                assert!(zeros > 0 || error.contains("open the store, which cuts it off"), "{error}");
+                assert!(open(&to).is_err(), "a copy that stopped isn't a store");
+            }
+            assert!(before == bytes(&from), "the store is only read");
         }
-        assert!(before == bytes(&from), "the store is only read");
-    }
 
-    assert!(open(&from).unwrap().recovery().is_some());
-    convert(&from, &copy, PATCHES).unwrap();
-    assert!(open(&copy).unwrap().recovery().is_none());
-    for path in [&from, &copy] {
-        assert!(moments == every_moment(path));
+        assert!(open(&from).unwrap().recovery().is_some());
+        let copy = dir.path().join(kind);
+        convert(&from, &copy, PATCHES).unwrap();
+        assert!(open(&copy).unwrap().recovery().is_none());
+        for path in [&from, &copy] {
+            assert!(moments == every_moment(path));
+        }
     }
 }
 

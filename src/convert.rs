@@ -213,8 +213,7 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
     while let Some(read) = reads.next() {
         let (offset, mut record) = read?;
         // The copy would give it a checksum that fits.
-        let empty = record.payload.is_empty() && record.encoding != PayloadEncoding::Raw;
-        if empty && !source.is_sealed(offset) && reads.peek().is_none() {
+        if record.payload.is_empty() && reads.peek().is_none() && source.is_front(offset)? {
             return Err(StoreError::InvalidFormat(format!(
                 "the last record of {} is the front of one, as a power cut leaves it: open the store, which cuts it \
                  off, and copy it then",

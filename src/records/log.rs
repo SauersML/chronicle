@@ -768,6 +768,20 @@ impl RecordLog {
         Ok((record, file.stream_position()?))
     }
 
+    /// Whether an open would cut off the record at `offset`, which no other
+    /// follows, as the front of one (`check_record`).
+    pub(crate) fn is_front(&self, offset: u64) -> Result<bool> {
+        let file_size = self.size();
+        let mut file = self.file.write();
+        file.seek(SeekFrom::Start(offset))?;
+        let mut reader = Counted { inner: BufReader::new(&mut *file), read: offset };
+        match Self::check_record(&mut reader, file_size, self.is_sealed(offset)) {
+            Ok(_) => Ok(false),
+            Err(StoreError::InvalidFormat(_)) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The start of the record at `offset`, which holds its ID, sequence,
     /// branch and time, and where the record ends. Its payload isn't read.
     pub(crate) fn head_at(&self, offset: u64) -> Result<([u8; 38], u64)> {

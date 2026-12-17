@@ -63,6 +63,8 @@ MUTANTS = [
     ("a copy goes on in the other form", "src/convert.rs",
      "copy.size() > 0 && copy.is_sealed(copy.size()) != sealed", "false", *STOPPED),
     ("the front of a last record is copied", "src/convert.rs", "&& reads.peek().is_none()", "&& false", *ZEROED_COPY),
+    ("the front of a last raw record is copied", "src/convert.rs",
+     "&& source.is_front(offset)?", "&& record.encoding != PayloadEncoding::Raw", *ZEROED_COPY),
 ]
 
 bad = 0
