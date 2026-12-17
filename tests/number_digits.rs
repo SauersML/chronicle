@@ -33,9 +33,12 @@ fn numbers() -> Vec<f64> {
     numbers
 }
 
-fn bits(value: &[u8]) -> Vec<u64> {
-    let values: Vec<Value> = serde_json::from_slice(value).unwrap();
-    values.iter().map(|entry| entry["n"].as_f64().unwrap().to_bits()).collect()
+/// The numbers in `{"n":...}` entries, read by the standard library, which
+/// reads exactly. Read by serde_json, a wrong one could be the test's own.
+fn bits(json: &[u8]) -> Vec<u64> {
+    let text = std::str::from_utf8(json).unwrap();
+    let numbers = text.split(r#""n":"#).skip(1).map(|rest| &rest[..rest.find('}').unwrap()]);
+    numbers.map(|number| number.parse::<f64>().unwrap().to_bits()).collect()
 }
 
 #[test]
@@ -67,8 +70,8 @@ fn fractions_come_back_bit_for_bit() {
         assert!(bits(&store.get_state("list").unwrap().unwrap()) == expected, "list, {when}");
         assert!(bits(&store.get_state_tail("list", 300).unwrap().unwrap()) == expected[COUNT - 300..], "tail, {when}");
         for index in (0..COUNT).step_by(501) {
-            let item: Value = serde_json::from_slice(&store.get_state_item("list", index).unwrap().unwrap()).unwrap();
-            assert_eq!(item["n"].as_f64().unwrap().to_bits(), expected[index], "item {index}, {when}");
+            let item = store.get_state_item("list", index).unwrap().unwrap();
+            assert_eq!(bits(&item), [expected[index]], "item {index}, {when}");
         }
     };
     check(&store, "as written");
