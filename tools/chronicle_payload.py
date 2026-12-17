@@ -10,7 +10,8 @@ READ = ('Set', 'Delta', 'Append', 'AppendMany', 'Redact', 'Edit', 'Snapshot', 'D
         'TreeSet', 'TreeRemove', 'TreeBatch', 'TreeDeltaSnapshot')
 # Kinds that no tool reads, each with its reason. A tool that meets one stops.
 NOT_READ = {'Field': "these tools don't replay an operation nested in a field, and chronicle writes Field only in its "
-                     'own tests'}
+                     'own tests',
+            'List': "it names a list's items by where the log holds them, and these tools don't look there"}
 
 def decode_update(enc, payload):
     if enc != 1: return json.loads(payload)
