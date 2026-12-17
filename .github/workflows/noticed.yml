@@ -1,0 +1,147 @@
+name: Lost records (throwaway)
+on:
+  push:
+    branches: [tmp/loss-noticed-ci]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          path: self
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - run: |
+          cc -shared -fPIC -o none.so self/tools/none.c
+          cc -shared -fPIC -o count.so self/tools/count.c -ldl
+          df -hT . | tail -1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          repository: anima-research/chronicle
+          ref: d2e95c558953729692405f1ca6329593180261a8
+          path: v060
+      - name: v060
+        if: always()
+        working-directory: v060
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/loss_noticed.rs examples/
+          cargo build --release --example loss_noticed 2>&1 | tail -40
+          LD_PRELOAD=$PWD/../none.so target/release/examples/loss_noticed losses | sed 's/^/v060 /'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          repository: SauersML/chronicle
+          ref: af739ef5064e6f6701d16e582088a8b5a92f406b
+          path: sync06
+      - name: sync06
+        if: always()
+        working-directory: sync06
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/loss_noticed.rs examples/
+          cargo build --release --example loss_noticed 2>&1 | tail -40
+          LD_PRELOAD=$PWD/../none.so target/release/examples/loss_noticed losses | sed 's/^/sync06 /'
+          LD_PRELOAD=$PWD/../count.so target/release/examples/loss_noticed time | sed 's/^/sync06 /'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          repository: anima-research/chronicle
+          ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b
+          path: v081
+      - name: v081
+        if: always()
+        working-directory: v081
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/loss_noticed.rs examples/
+          cargo build --release --example loss_noticed 2>&1 | tail -40
+          LD_PRELOAD=$PWD/../none.so target/release/examples/loss_noticed losses | sed 's/^/v081 /'
+          LD_PRELOAD=$PWD/../count.so target/release/examples/loss_noticed time | sed 's/^/v081 /'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          repository: SauersML/chronicle
+          ref: 3da25dcf11ebc47b3de50dd8db0cb9d3f6d5379d
+          path: pr99
+      - name: pr99
+        if: always()
+        working-directory: pr99
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/loss_noticed.rs examples/
+          cargo build --release --example loss_noticed 2>&1 | tail -40
+          LD_PRELOAD=$PWD/../none.so target/release/examples/loss_noticed losses | sed 's/^/pr99 /'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          repository: SauersML/chronicle
+          ref: 0d24c339ac6dd672d30b27ea4fb14f8e35dc2d6a
+          path: pr99look
+      - name: pr99look
+        if: always()
+        working-directory: pr99look
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/loss_noticed.rs examples/
+          cargo build --release --example loss_noticed 2>&1 | tail -40
+          LD_PRELOAD=$PWD/../none.so target/release/examples/loss_noticed losses | sed 's/^/pr99look /'
+          LD_PRELOAD=$PWD/../count.so target/release/examples/loss_noticed time | sed 's/^/pr99look /'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          repository: SauersML/chronicle
+          ref: 0d24c339ac6dd672d30b27ea4fb14f8e35dc2d6a
+          path: pr99branches
+      - name: pr99branches
+        if: always()
+        working-directory: pr99branches
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/loss_noticed.rs examples/
+          python3 ../self/tools/save_branches.py branches
+          cargo build --release --example loss_noticed 2>&1 | tail -40
+          LD_PRELOAD=$PWD/../none.so target/release/examples/loss_noticed losses | sed 's/^/pr99branches /'
+          LD_PRELOAD=$PWD/../count.so target/release/examples/loss_noticed time | sed 's/^/pr99branches /'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: always()
+        with:
+          persist-credentials: false
+          repository: SauersML/chronicle
+          ref: 0d24c339ac6dd672d30b27ea4fb14f8e35dc2d6a
+          path: pr99keep
+      - name: pr99keep
+        if: always()
+        working-directory: pr99keep
+        run: |
+          git log -1 --format='%H %s'
+          mkdir -p examples && cp ../self/tools/loss_noticed.rs examples/
+          python3 ../self/tools/save_branches.py keep
+          cargo build --release --example loss_noticed 2>&1 | tail -40
+          LD_PRELOAD=$PWD/../none.so target/release/examples/loss_noticed losses | sed 's/^/pr99keep /'
+          LD_PRELOAD=$PWD/../count.so target/release/examples/loss_noticed time | sed 's/^/pr99keep /'
+      - name: Older releases read its store
+        if: always()
+        run: |
+          for old in v060 sync06 v081; do
+            LD_PRELOAD=$PWD/none.so pr99keep/target/release/examples/loss_noticed make "$PWD/made-$old"
+            LD_PRELOAD=$PWD/none.so $old/target/release/examples/loss_noticed read "$PWD/made-$old" | sed "s/^/$old /"
+          done
