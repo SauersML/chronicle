@@ -5,7 +5,7 @@
 //! aged more DIR TURNS FORM        go on writing on every branch, in this form
 //! aged line DIR N                 one table, and N small changes to it
 //! aged read DIR                   open, and read that table
-//! aged values DIR N               a hash of N moments of every state, 0 for all
+//! aged values DIR N [STATE...]    a hash of N moments of every state, 0 for all
 //! aged open DIR                   open, the newest messages, every state
 
 use chronicle::{BranchId, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig};
@@ -236,13 +236,13 @@ fn branches(store: &Store) -> Vec<chronicle::Branch> {
 
 const STATES: [&str; 8] = ["receipts", "resolutions", "framework", "binding", "recent", "small", "messages", "summaries"];
 
-fn values(path: &Path, n: usize) {
+fn values(path: &Path, n: usize, ids: &[&str]) {
     let store = open(path);
     let random = &mut Random(0xD1B5_4A32_D192_ED03);
     let (mut all, mut count, mut slowest) = (Sha256::new(), 0, (0.0, "", 0));
     let began = Instant::now();
     for branch in branches(&store) {
-        for id in STATES {
+        for &id in ids {
             let moments: Vec<u64> = match n {
                 0 => (0..=branch.head.0).collect(),
                 n => (0..n).map(|_| random.next() % (branch.head.0 + 1)).collect(),
@@ -322,8 +322,9 @@ fn main() {
         ["more", dir, turns, form] => more(dir.as_ref(), turns.parse().unwrap(), form),
         ["line", dir, n] => line(dir.as_ref(), n.parse().unwrap()),
         ["read", dir] => read(dir.as_ref()),
-        ["values", dir, n] => values(dir.as_ref(), n.parse().unwrap()),
+        ["values", dir, n] => values(dir.as_ref(), n.parse().unwrap(), &STATES),
+        ["values", dir, n, ref ids @ ..] => values(dir.as_ref(), n.parse().unwrap(), ids),
         ["open", dir] => time_open(dir.as_ref()),
-        _ => panic!("aged write DIR TURNS FORM | more DIR TURNS FORM | line DIR N | read DIR | values DIR N | open DIR"),
+        _ => panic!("aged write DIR TURNS FORM | more DIR TURNS FORM | line DIR N | read DIR | values DIR N [STATE...] | open DIR"),
     }
 }

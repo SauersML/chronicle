@@ -23,6 +23,12 @@ $NEW more sp 20 once; $CONV share sp; $NEW values sp 0 > more.txt
 $CONV whole sp sb; $OLD values sb 0 > sb.txt; cat sb.txt
 same() { [ "$(head -1 $1)" = "$(head -1 $2)" ] && echo "SAME $1 $2" || echo "DIFFERENT $1 $2"; }
 same s.txt sp.txt; same more.txt sb.txt
+echo "== ended states, read by 0.8.1 once they are back"
+$PWD/target-p/release/examples/ended_jobs e 4
+IDS=$(for j in 0 1 2 3; do for s in table patched list; do echo job/$j/$s; done; done)
+$NEW values e 0 $IDS > e.txt; cat e.txt
+$CONV patches 2 256 e ep; $NEW values ep 0 $IDS > ep.txt; same e.txt ep.txt
+$CONV whole ep eb; $OLD values eb 0 $IDS > eb.txt; same e.txt eb.txt
 echo "== 0.8.1 writes"; $OLD write o $TURNS whole; echo "o $(size o)"
 sha256sum o/records.log o/state.bin o/branches.bin o/MANIFEST > before.txt
 for F in "2 256"; do
