@@ -11,41 +11,43 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_LTO: 'off'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-      CARGO_PROFILE_DEV_OPT_LEVEL: 1
       CARGO_TERM_COLOR: never
-      LEFT: ${{ github.workspace }}/left
     steps:
       - uses: actions/checkout@v4
         with: { path: mine }
       - uses: actions/checkout@v4
         with: { path: f789035a, ref: f789035a7369dbd76f00898e0d2a3f292ddcac30 }
       - uses: actions/checkout@v4
-        with: { path: 4e572fc5, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b }
-      - uses: actions/checkout@v4
-        with: { path: 53deb545, ref: 53deb545c77bfa15b4ebd4406f06aaaedbc672c9 }
-      - name: attacks on f789035a
+        with: { path: 6df1fb77, ref: 6df1fb7733c0423057915af3fc2a044206bbe653 }
+      - name: damage before the mend, f789035a
+        if: always()
         run: |
           cp mine/header.rs f789035a/src/header.rs
           cat mine/attack5.rs mine/attack6.rs > f789035a/src/attack.rs
           sed -i 's|// SEALED: ||' f789035a/src/attack.rs
           printf '\n#[cfg(test)]\nmod header;\n#[cfg(test)]\nmod attack;\n' >> f789035a/src/lib.rs
           cat mine/compiled_from.rs >> f789035a/src/lib.rs
-          bash mine/attack.sh f789035a attack:: --release
-      - name: the same with checks for overflow, f789035a
-        if: always()
-        run: bash mine/attack.sh f789035a attack::names_
-      - name: a release before them, 4e572fc5
+          bash mine/attack.sh f789035a attack::names_damage --release
+      - name: the test to keep, f789035a
         if: always()
         run: |
-          cat mine/compiled_from.rs mine/old_refuses.rs >> 4e572fc5/src/lib.rs
-          bash mine/attack.sh 4e572fc5 old_refuses --release
-      - name: where the new kind begins, alone, 53deb545
+          cat mine/keep_test.rs >> f789035a/tests/text_from_the_log.rs
+          cd f789035a
+          export CARGO_TARGET_DIR=$PWD/target
+          cargo test --release --test text_from_the_log -- damage_to_a_message_that_left
+      - name: all attacks on names, 6df1fb77
         if: always()
         run: |
-          cp mine/header.rs 53deb545/src/header.rs
-          cp mine/attack5.rs 53deb545/src/attack.rs
-          sed -i 's|// SEALED: ||' 53deb545/src/attack.rs
-          printf '\n#[cfg(test)]\nmod header;\n#[cfg(test)]\nmod attack;\n' >> 53deb545/src/lib.rs
-          cat mine/compiled_from.rs >> 53deb545/src/lib.rs
-          CHECKSUM_COVERS_ALL=1 bash mine/attack.sh 53deb545 attack::headers_where --release
-          bash mine/attack.sh 53deb545 attack::lock_held --release
+          cp mine/header.rs 6df1fb77/src/header.rs
+          cat mine/attack5.rs mine/attack6.rs > 6df1fb77/src/attack.rs
+          sed -i 's|// SEALED: ||' 6df1fb77/src/attack.rs
+          printf '\n#[cfg(test)]\nmod header;\n#[cfg(test)]\nmod attack;\n' >> 6df1fb77/src/lib.rs
+          cat mine/compiled_from.rs >> 6df1fb77/src/lib.rs
+          EVERY_ENTRY=1 bash mine/attack.sh 6df1fb77 attack::names_ --release
+      - name: the test to keep, 6df1fb77
+        if: always()
+        run: |
+          cat mine/keep_test.rs >> 6df1fb77/tests/text_from_the_log.rs
+          cd 6df1fb77
+          export CARGO_TARGET_DIR=$PWD/target
+          cargo test --release --test text_from_the_log -- damage_to_a_message_that_left

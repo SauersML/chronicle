@@ -241,6 +241,11 @@ impl Holds {
     }
 }
 
+/// Whether this version keeps a name only where the value has most of every entry of that record.
+fn every_entry() -> bool {
+    std::env::var("EVERY_ENTRY").is_ok_and(|value| value == "1")
+}
+
 /// How many places these ranges cover.
 fn covered(mut ranges: Vec<(u64, u64)>) -> u64 {
     ranges.sort_unstable();
@@ -283,6 +288,15 @@ fn look(path: &Path, what: &str) -> Holds {
                 let entry = entry.unwrap_or_else(|| panic!("{what}: record {id} names item {item} of record {from}, not brought before it"));
                 assert!(from < id && at + len <= entry.len() as u64, "{what}: record {id} names more than record {from} brought");
                 taken.entry((from, item)).or_default().push((at, at + len));
+            }
+            if made.anew && every_entry() {
+                // It has to have most of what else that record brought too.
+                let records: BTreeSet<u64> = taken.keys().map(|(from, _)| *from).collect();
+                for from in records {
+                    for (item, _) in (0u32..).zip(&holds.entries[&from]).filter(|(_, entry)| !entry.is_empty()) {
+                        taken.entry((from, item)).or_default();
+                    }
+                }
             }
             for ((from, item), taken) in taken.into_iter().filter(|_| made.anew) {
                 let len = holds.entries[&from][item as usize].len() as u64;
@@ -439,6 +453,9 @@ fn judge(store: &Store, holds: &Holds, talk: &Talk, record: u64, item: usize, wh
             "has or had only a little of it"
         };
         *lost.entry(why).or_default() += 1;
+        if every_entry() && holds.bodies[&id].anew {
+            assert!(has(item, id), "{what}: REACHES FURTHER: record {id}, made anew, lacks most of the damaged text of record {record}");
+        }
     }
     for (why, count) in lost {
         let (all, most) = reached.lost.entry(why).or_default();
@@ -482,16 +499,20 @@ fn names_damage_to_a_text_ends_where_it_is_promised() {
     assert!(damages > 200 && !lost.is_empty());
 }
 
-/// A batch of two messages: a short one that the app soon drops, and one that it keeps. What does damage to the first do?
+/// Two messages are logged, the next body has both, and all later ones only the second. Then the first is damaged. That may reach
+/// the bodies up to the next value made anew, and none after it.
 #[test]
 fn names_damage_to_a_message_that_left_and_the_one_logged_with_it() {
-    for batch in [false, true] {
+    let mut further = Vec::new();
+    for (batch, first) in [(false, "longer"), (false, "shorter"), (true, "longer"), (true, "shorter")] {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("store");
         let mut talk = Talk::new(&path, 77, 900, 1);
         let mut dice = Dice(78);
-        let long = |dice: &mut Dice| (0..4).map(|_| dice.text(300)).collect::<String>() + &"x".repeat(200);
-        let (gone, kept) = (long(&mut dice), long(&mut dice));
+        let long = |dice: &mut Dice, parts: usize| (0..parts).map(|_| dice.text(300)).collect::<String>() + &"x".repeat(200);
+        let gone = long(&mut dice, if first == "longer" { 12 } else { 1 });
+        let kept = long(&mut dice, 5);
+        assert_eq!(gone.len() > kept.len(), first == "longer", "the premise");
         let store = talk.store.as_ref().unwrap();
         let branch = talk.sides[0].branch;
         let set = |texts: &[&String], bodies: &mut Vec<Written>| {
@@ -510,40 +531,41 @@ fn names_damage_to_a_message_that_left_and_the_one_logged_with_it() {
         }
         set(&[&gone, &kept], &mut bodies);
         for _ in 0..700 {
-            let new = long(&mut dice);
+            let new = long(&mut dice, 4);
             store.update_state("places", StateOperation::Append(quoted(&new))).unwrap();
             set(&[&kept, &new], &mut bodies);
         }
         store.sync().unwrap();
         let bytes = fs::read(path.join("records.log")).unwrap();
-        let at = bytes.windows(gone.len()).position(|part| part == gone.as_bytes()).unwrap();
-        flip(&path, at as u64 + 100);
-        let lost = |body: &Written| match store.get_state_at_record("body", body.record) {
+        let at = bytes.windows(gone.len()).position(|part| part == gone.as_bytes()).unwrap() as u64 + 100;
+        flip(&path, at);
+        let is_lost = |body: &Written| match store.get_state_at_record("body", body.record) {
             Ok(value) => {
-                assert!(value == body.value);
+                assert!(value == body.value, "WRONG VALUE");
                 false
             }
             Err(_) => true,
         };
-        let lost: Vec<usize> = (0..bodies.len()).filter(|n| lost(&bodies[*n])).collect();
+        let lost: Vec<usize> = (0..bodies.len()).filter(|n| is_lost(&bodies[*n])).collect();
+        flip(&path, at);
         talk.close();
-        let holds = look(&path_without_damage(&path, at as u64 + 100), "batch");
+        let holds = look(&path, "beside");
+        let anew: Vec<usize> = (2..bodies.len()).filter(|n| holds.bodies[&bodies[*n].record.0].anew).collect();
+        let what = format!("logged {}, the damaged message is the {first} one", if batch { "in one record" } else { "in a record each" });
         println!(
-            "ATTACK beside: logged {}: a message that only body 1 of {} had is damaged: {} bodies lost, from {:?} to {:?}; {}",
-            if batch { "in one record with one that stays" } else { "in a record of its own" },
+            "ATTACK beside: {what}: of {} bodies only number 1 has it; {} are lost, from {:?} to {:?}; made anew: {anew:?}; {}",
             bodies.len(),
             lost.len(),
             lost.first(),
             lost.last(),
             said_of(holds.counts())
         );
+        assert!(!lost.is_empty() && !anew.is_empty(), "the premise: {what}");
+        if lost.iter().any(|n| *n >= anew[0]) {
+            further.push(what);
+        }
     }
-}
-
-/// The same store with that byte as it was.
-fn path_without_damage(path: &Path, at: u64) -> std::path::PathBuf {
-    flip(path, at);
-    path.into()
+    assert!(further.is_empty(), "the damage goes on after a value made anew: {further:#?}");
 }
 
 #[test]
@@ -835,7 +857,15 @@ fn names_at_the_edge_of_what_is_looked_at() {
             let began = Instant::now();
             let record = store.update_state("body", StateOperation::Set(value.clone())).unwrap();
             let slow = began.elapsed().as_secs_f64();
-            let named = size() - before < 700;
+            // What the patch stores itself. Each text is longer than 400 bytes, and what stands around them is far less.
+            let StateOperation::Patch(made) = StateUpdateRecord::decode(&store.get_record(record.id).unwrap().unwrap()).unwrap().operation else {
+                panic!("ATTACK edge: {kind}, {edge}: stored whole");
+            };
+            let stored: Vec<usize> = made.steps.iter().filter_map(|step| match step { PatchStep::Insert(text) => Some(text.len()), _ => None }).collect();
+            let named = stored.iter().sum::<usize>() < 400;
+            if edge <= 0 && !named {
+                println!("ATTACK edge: {kind}, {edge}: record of {} bytes, {} steps, pieces stored: {stored:?}", size() - before, made.steps.len());
+            }
             assert!(named || edge > 0 || kind == "another log", "{kind}, {edge}: both records are in the window, and a text is stored again");
             bodies.push(Written { branch, state: "body", record: record.id, sequence: record.sequence, value });
             let row = table.entry(kind).or_default();
