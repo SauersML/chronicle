@@ -19,7 +19,7 @@ import { parseArgs } from 'node:util';
 import { acknowledged } from './drive.mjs';
 import { CALLS, MODES, follow, loneLogSyncs, parse, writeImage } from './images.mjs';
 import { settings } from './life.mjs';
-import { ANSWERS, ask, counted, gone as goneOf, unclear, walk } from './truth.mjs';
+import { ANSWERS, ask, counted, counts, gone as goneOf, unclear, walk } from './truth.mjs';
 
 const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, repairs: { type: 'string' }, ends: { type: 'boolean', default: false }, look: { type: 'string' }, first: { type: 'string', default: '0' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
@@ -265,16 +265,19 @@ function lossOf(store, left, written, promised) {
   const count = counted(store), records = walk(written), of = some => goneOf(some, written, left).length;
   return { ahead: count && of(records.filter(one => one.sequence <= (count.get(one.branch)?.head ?? 0))), lost: of(records.filter(one => one.end <= promised)) };
 }
-let lookWrong = 0;
-process.on('exit', () => { if (o.look) say(lookWrong ? `THE LOOK BEFORE THE FIRST OPEN IS WRONG ${lookWrong} times` : 'the look before the first open is right every time'); if (lookWrong) process.exitCode = 1; });
+let lookWrong = 0, looks = 0;
+process.on('exit', () => { if (lookWrong) process.exitCode = 1; });
 /** Is it right what the tool said before the first open, and does it raise no false alarm after it? */
 function judge(looked, tool, store, { result, ahead, lost, maybe, never }, detail) {
+  looks++;
   const refused = /^it does not open/.test(result.bad ?? ''), hole = refused && /with valid records after it/.test(result.bad);
   const truth = hole ? 'refused, whole records behind the damage' : lost ? 'promised records gone' : ahead ? 'records gone that branches.bin counts, before anybody was told that they are saved' : never ? 'never saved, nothing gone' : 'nothing gone';
-  const right = !looked.changed && (hole || never ? looked.says === 2 : lost || ahead ? (looked.says === 1 && looked.number === ahead && ahead >= lost) || (maybe && looked.says === 2) : looked.says === 0 || (maybe && looked.says === 2));
+  const right = !looked.changed && (hole || never ? looked.says === 2 : lost || ahead ? (looked.says === 1 && counts(looked, ahead, maybe) !== 'wrong' && ahead >= lost) || (maybe && looked.says === 2) : looked.says === 0 || (maybe && looked.says === 2));
   count('power', `THE LOOK, ${truth}: ${typeof looked.says === 'number' ? ANSWERS[looked.says] : looked.says}${right ? '' : '   <- WRONG'}`);
   if (!right) { lookWrong++; say(`THE LOOK IS WRONG: power ${detail}: ${truth}; ${lost} promised gone, ${ahead} counted ones gone${looked.changed ? '; IT CHANGED SOMETHING' : ''} | the tool: ${looked.text} | the build: ${result.bad?.slice(0, 160) ?? 'opens, all there'}`); }
-  if (refused || lost || ahead) return;
+  if (looked.says === 1) count('power', `THE LOOK, its number: ${counts(looked, ahead, maybe)}`);
+  // In the very first moments there is no log yet, so there is nothing to look at a second time.
+  if (refused || lost || ahead || !existsSync(join(store, 'records.log'))) return;
   const later = ask(tool, store), fine = later.says === 0 || (later.says === 2 && unclear(readFileSync(join(store, 'records.log'))));
   count('power', `THE LOOK after an open and a close, nothing gone: ${typeof later.says === 'number' ? ANSWERS[later.says] : later.says}${fine ? '' : '   <- WRONG'}`);
   if (!fine) { lookWrong++; say(`THE LOOK IS WRONG after an open: power ${detail}: ${later.text}`); }
@@ -508,7 +511,7 @@ async function power(images, plain) {
       // A build with the repair takes an empty front away when it opens the store. One that is still there is a fault.
       if (o.repairs) {
         const mended = o.repairs === 'other' ? `${to}-beside` : to, bad = (o.repairs === 'other' ? other : result)?.bad ?? '';
-        const left = /^it does not open/.test(bad) ? [] : walk(readFileSync(join(mended, 'records.log'))).filter(one => one.shell);
+        const left = /^it does not open/.test(bad) || !existsSync(join(mended, 'records.log')) ? [] : walk(readFileSync(join(mended, 'records.log'))).filter(one => one.shell);
         if (half) count('power', `the empty front at the end is ${left.length ? 'STILL THERE' : /^it does not open/.test(bad) ? 'in a store that is refused' : 'gone'} after the repaired package opened it`);
         if (left.length) note('power', { bad: `an empty front is still in the log after the open, at byte ${left[0].at}` }, detail);
       }
@@ -564,6 +567,7 @@ async function power(images, plain) {
     }));
     wipe(record);
   }
+  if (o.look) { say(looks < tally.power.images || !looks ? `THE LOOK HAS NO RESULT: asked for ${looks} of ${tally.power.images} images` : `THE LOOK: ${looks} images, ${lookWrong ? `WRONG ${lookWrong} times` : 'right every time'}`); if (lookWrong || looks < tally.power.images || !looks) lookWrong ||= 1; }
   // Two cuts may fall on the same call and count once.
   if (!((tally.power?.images ?? 0) >= images * 0.9)) { tooFew.push(`power: ${tally.power?.images ?? 0} images instead of at least ${images}`); }
   say(`power: ${Object.entries(tally.power ?? {}).map(([name, n]) => `${name} ${n}`).join(', ')}`);

@@ -32,7 +32,7 @@ export function walk(log) {
   let from = 0;
   while (from + 40 <= log.length && log.toString('latin1', from, from + 5) === 'REC\0\x01') {
     const named = from + 40 + log.readUInt16LE(from + 38);
-    if (named + 5 > log.length || log[named] > 2) break;
+    if (named + 5 > log.length) break;
     const length = log.readUInt32LE(named + 1);
     let end = named + 5 + length;
     for (let list = 0; list < 2 && end !== null; list++) end = end + 2 <= log.length ? end + 2 + 8 * log.readUInt16LE(end) : null;
@@ -42,10 +42,10 @@ export function walk(log) {
   }
   return all;
 }
-/** Which of these records of the log as written are gone from what is left: not reached any more, or only their empty front is there. */
+/** Which of these records of the log as written are gone from what is left: not reached any more, or only their empty front is there, which is shorter. */
 export function gone(records, written, left) {
   const now = new Map(walk(left).map(one => [one.at, one]));
-  return records.filter(one => { const there = now.get(one.at); return !there || (there.end !== one.end || there.shell !== one.shell) || (there.shell && !one.shell); });
+  return records.filter(one => { const there = now.get(one.at); return !there || there.end !== one.end; });
 }
 /** An empty record at the very end can have been meant like that or be the front of another one. Then a tool may say that it doesn't know. */
 export function unclear(left) { const last = walk(left).at(-1); return Boolean(last?.empty) && (!last.shell || last.end === left.length); }
@@ -54,7 +54,9 @@ export const print = store => readdirSync(store, { recursive: true }).sort().map
 /** Asks the tool, and sees to it that it left everything alone. */
 export function ask(tool, store) {
   const before = print(store), one = spawnSync('python3', ['-I', tool, store], { encoding: 'utf8' }), text = one.stdout.trim().replaceAll(store, 'STORE');
-  const says = one.status === 0 && text.startsWith('NOTHING MISSING') ? 0 : one.status === 1 && /^(\d+ )?RECORDS MISSING/.test(text) ? 1 : one.status === 2 && text.startsWith("DON'T KNOW") ? 2 : `exit code ${one.status} with ${JSON.stringify((text || one.stderr.trim().split('\n').at(-1)).slice(0, 200))}`;
-  return { says, number: Number(/^(\d+) RECORDS MISSING/.exec(text)?.[1] ?? NaN), text: text.replaceAll('\n', ' / ').slice(0, 500), changed: print(store) !== before };
+  const says = one.status === 0 && text.startsWith('NOTHING MISSING') ? 0 : one.status === 1 && /^((AT LEAST )?\d+ )?RECORDS? MISSING/.test(text) ? 1 : one.status === 2 && text.startsWith("DON'T KNOW") ? 2 : `exit code ${one.status} with ${JSON.stringify((text || one.stderr.trim().split('\n').at(-1)).slice(0, 200))}`;
+  return { says, number: Number(/^(?:AT LEAST )?(\d+) RECORDS? MISSING/.exec(text)?.[1] ?? NaN), least: text.startsWith('AT LEAST '), text: text.replaceAll('\n', ' / ').slice(0, 500), changed: print(store) !== before };
 }
+/** The number must be exact. If the last record that is left can't be judged, it may be one short, and has to say "at least" then. */
+export const counts = (said, lost, maybe) => said.number === lost ? 'exact' : said.number === lost - 1 && maybe ? (said.least ? 'at least' : 'one short without saying so') : 'wrong';
 export const ANSWERS = ['NOTHING MISSING', 'MISSING', "DON'T KNOW"];

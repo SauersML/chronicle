@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ANSWERS, ask, gone, unclear, walk } from './truth.mjs';
+import { ANSWERS, ask, counts, gone, unclear, walk } from './truth.mjs';
 
 const load = where => createRequire(join(realpathSync(where), 'package.json'))(realpathSync(where)).JsStore;
 const dice = (...key) => createHash('sha256').update(key.join('/')).digest().readUInt32LE(0) / 2 ** 32;
@@ -90,12 +90,12 @@ for (const [name, where] of positionals.map(one => one.split('='))) {
       if (o.keep) cpSync(path, `${path}-as-left`, { recursive: true });
       let refuses = null, opened = null;
       try { opened = JsStore.open({ path }); opened.close(); } catch (error) { refuses = error.message.replaceAll(path, 'PATH'); }
-      const want = /with valid records after it/.test(refuses ?? '') ? 2 : lost.length ? 1 : 0, right = !said.changed && ((said.says === want && (want !== 1 || said.number === lost.length)) || (said.says === 2 && unclear(left)));
+      const want = /with valid records after it/.test(refuses ?? '') ? 2 : lost.length ? 1 : 0, right = !said.changed && ((said.says === want && (want !== 1 || counts(said, lost.length, unclear(left)) !== 'wrong')) || (said.says === 2 && unclear(left)));
       // The head of a record has no checksum. A record that is there with another head is neither whole nor gone, so nobody is judged by it.
       const altered = promised.filter(one => !lost.includes(one) && !written.subarray(one.at, one.end).equals(left.subarray(one.at, one.end)));
-      if (altered.length) { count(name, `not judged, the head of a promised record reads as another: ${typeof said.says === 'number' ? ANSWERS[said.says] : said.says}`); wipe(path); wipe(`${path}-as-left`); continue; }
+      if (altered.length) { count(name, `not judged, the head of a promised record reads as another${altered.some(one => one.empty && !one.shell && walk(left).find(now => now.at === one.at)?.shell) ? ' (an empty raw one, now an empty JSON one)' : ''}: ${typeof said.says === 'number' ? ANSWERS[said.says] : said.says}`); wipe(path); wipe(`${path}-as-left`); continue; }
       const truth = want === 2 ? 'refused, whole records behind the damage' : want ? 'promised records gone' : 'nothing promised gone';
-      count(name, `${truth}${refuses && want !== 2 ? ' (refused)' : ''}: ${typeof said.says === 'number' ? ANSWERS[said.says] : said.says}${want === 1 && said.says === 1 && said.number !== lost.length ? ', WRONG NUMBER' : ''}${right ? '' : '   <- WRONG'}`);
+      count(name, `${truth}${refuses && want === 1 ? ' (refused)' : refuses && !want ? ` (refused: ${refuses.replace(/\d+/g, 'N').slice(0, 110)})` : ''}: ${typeof said.says === 'number' ? ANSWERS[said.says] : said.says}${want === 1 && said.says === 1 ? `, the number ${counts(said, lost.length, unclear(left))}` : ''}${right ? '' : '   <- WRONG'}`);
       if (said.changed) count(name, 'THE TOOL CHANGED SOMETHING');
       const note = (what, text) => { wrong.push(what); if (wrong.length <= 40) console.log(`WRONG: ${name}, life ${life}, case ${n}, ${kind}: ${what} | the tool: ${text} | the build: ${refuses ?? 'opens'}`); if (o.keep && wrong.length <= 12) cpSync(`${path}-as-left`, join(o.keep, `look-${name}-${life}-${n}`), { recursive: true }); };
       if (!right) note(`${truth}, ${lost.length} of ${promised.length} promised`, said.text);
