@@ -30,7 +30,14 @@ jobs:
           cp mine/attack3b.rs v495/src/attack.rs
           cp mine/attack5.rs new/src/attack.rs
           for d in v495 new; do printf '\n#[cfg(test)]\nmod attack;\n' >> $d/src/lib.rs; done
+      - name: read times alone, before the index and with it
+        run: |
+          for n in 1 2; do
+            bash mine/attack.sh v495 attack::a_long_chain --release
+            bash mine/attack.sh new attack::a_long_chain --release
+          done
       - name: headers, 0.8.1
+        if: always()
         run: bash mine/attack.sh v081 header:: --release
       - name: headers, new
         if: always()
