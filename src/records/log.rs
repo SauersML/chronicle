@@ -467,6 +467,10 @@ impl RecordLog {
     pub fn sync(&self) -> Result<()> {
         let mut file = self.file.write();
         let standing = self.durability_failure.lock().is_some();
+        // The last fsync, or the open's, already took every record.
+        if !standing && self.unsynced.lock().synced_len == *self.file_size.read() {
+            return Ok(());
+        }
         let synced = if standing {
             self.write_unsynced_again(&mut file)
                 .and_then(|()| self.fsync(&file))
@@ -1296,6 +1300,20 @@ mod tests {
         log.sync().unwrap();
         assert_eq!(kept(), (log.size(), 0), "sync()'s fsync");
         assert!(released(), "sync()'s fsync");
+    }
+
+    #[test]
+    fn a_sync_with_nothing_new_leaves_the_file_alone() {
+        let dir = TempDir::new().unwrap();
+        let log = RecordLog::open_with_sync_interval(dir.path().join("log.bin"), 100).unwrap();
+        append_byte(&log, 1).unwrap();
+        log.sync().unwrap();
+        *log.fsync_failures.lock() = 1;
+        log.sync().unwrap();
+        assert_eq!(*log.fsync_failures.lock(), 1, "it asked for an fsync");
+        append_byte(&log, 2).unwrap();
+        lost(log.sync());
+        log.sync().unwrap();
     }
 
     #[test]
