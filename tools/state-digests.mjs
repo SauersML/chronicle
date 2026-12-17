@@ -2,7 +2,7 @@
 // Print a digest of a Chronicle store as its own read gives it, on every branch, so a store can be compared with
 // itself before and after compact-set-states.py by `diff`. For each branch: every record that is not a state update,
 // the raw bytes of each registered state's value (a tree state by its entries) with the counts that listStates gives
-// for it, and eight reads of each state that is no tree, at sequences spread over the branch. Give it the --state patterns that compact-set-states.py gets, and it
+// for it, and eight reads of each state that is no tree, at sequences spread over the branch. Give it the --state and --list patterns that compact-set-states.py gets, and it
 // leaves out the reads at those sequences for the states they name, whose old values the tool frees. So the two
 // outputs of a run that went right are equal. It also prints the store's current branch, and reads each branch
 // through a view where the binding has one, so it switches none. It prints names, counts and digests, and no
@@ -13,7 +13,7 @@
 // What the open reports goes to stderr, outside the digest. A torn end of the log shows at the first open after an
 // unclean stop alone, so a check after a run would differ from the check before it for that reason alone.
 //
-// Usage: CHRONICLE_MODULE=<path to @animalabs/chronicle> node state-digests.mjs <store-dir> [--state <pattern> ...]
+// Usage: CHRONICLE_MODULE=<path to @animalabs/chronicle> node state-digests.mjs <store-dir> [--state <pattern> ...] [--list <pattern> ...]
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
@@ -24,10 +24,10 @@ if (!mod) { console.error('set CHRONICLE_MODULE to the @animalabs/chronicle pack
 const [path, ...rest] = process.argv.slice(2);
 const patterns = [];
 for (let i = 0; i < rest.length; i += 2) {
-  if (rest[i] !== '--state' || rest[i + 1] === undefined) { console.error(`unknown argument ${rest[i]}`); process.exit(2); }
+  if (!['--state', '--list'].includes(rest[i]) || rest[i + 1] === undefined) { console.error(`unknown argument ${rest[i]}`); process.exit(2); }
   patterns.push(patternToRegExp(rest[i + 1]));
 }
-if (!path) { console.error('usage: node state-digests.mjs <store-dir> [--state <pattern> ...]'); process.exit(2); }
+if (!path) { console.error('usage: node state-digests.mjs <store-dir> [--state <pattern> ...] [--list <pattern> ...]'); process.exit(2); }
 const named = (id) => patterns.some((pattern) => pattern.test(id));
 
 // A pattern is literal text in which each * stands for any text, as in compact-set-states.py.

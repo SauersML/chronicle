@@ -49,6 +49,24 @@ as state-indexes.bin.pre-compact. Other reads that change:
     values of a named state that no head reaches stay, and no later run frees
     them (the dry run counts them).
 
+--list <pattern> names lists, states with the append_log strategy, that are
+written whole again and again beside their appends and edits, such as a list of
+summaries. A read of a list walks back from its head to the newest Set or
+Snapshot and applies the updates after it. So of each branch's list the tool
+keeps that Set or Snapshot and every update after it, and drops the updates
+before it that no other head's read needs. A list whose links reach no Set or
+Snapshot keeps every update.
+
+What is lost of a named list: its value at a sequence before the Set or Snapshot
+that stays, where a read then gives nothing and a branch made there lacks the
+list. A read at a later sequence gives what it gave, and a branch made there
+holds the list; it counts the list's operations from the value that stays, so
+its next snapshot can come later than it would have. An item that was removed
+from the list before that point is in no record of the list any more, and an
+edited item's earlier text is gone. So keep records.log.pre-compact, packed if
+it is large, where any of that may be wanted. To free more, call compactState on
+each branch before the run: it writes the list whole at its head.
+
 records.log, state.bin and state-indexes.bin can each be a symbolic link, as
 chronicle allows: the tool works on the file that the link leads to, in that
 file's directory, and leaves the link as it is.
@@ -58,8 +76,10 @@ It refuses, and changes nothing, when:
   * LOCK is missing or is not a regular file, or records.log or state.bin
     leads to no regular file,
   * MANIFEST names a store version or a format feature that it doesn't read,
-  * a named state has an update that the walk reaches and that is not a Set or
-    a Snapshot of bytes in the named MessagePack form that chronicle writes,
+  * a state that --state names, and --list does not, has an update that the walk
+    reaches and that is not a Set or a Snapshot of bytes in the named
+    MessagePack form that chronicle writes,
+  * a state that --list names does not have the append_log strategy in state.bin,
   * a link from a head leads to a record that is not a state update of the
     same state,
   * a record typed state_update lies after the newest head on a branch that
@@ -117,7 +137,8 @@ On a host:
   9. Once the host has run well, delete records.log.pre-compact,
      state.bin.pre-compact, state-indexes.bin.pre-compact and
      state.bin.compact-run to free the space.
-A --state pattern is literal text in which each * stands for any text.
+A pattern is literal text in which each * stands for any text. Give the check the
+same --state and --list patterns as the run.
 
 --go-back, with the host stopped, finds where the run is from the run's record,
 state.bin.compact-run, which the run writes before the old files get their
@@ -143,7 +164,7 @@ record of the log, a few times the size of the largest record, and the size of
 state-indexes.bin, which it reads whole.
 
 Usage:
-    compact-set-states.py <store-dir> --state <pattern> [--state <pattern> ...] [--apply]
+    compact-set-states.py <store-dir> [--state <pattern> ...] [--list <pattern> ...] [--apply]
     compact-set-states.py <store-dir> --go-back
 
 Python 3.9+, Unix. Exit 0: done, a dry run, or nothing to do; 1: refused, and
@@ -171,7 +192,8 @@ FIELDS = ('record_id', 'global_sequence', 'state_id', 'prev_update_offset', 'ope
 
 
 def pattern_matches(pattern, sid):
-    """A --state pattern is literal text in which each * stands for any text, in this tool and in state-digests.mjs."""
+    """A --state or --list pattern is literal text in which each * stands for any text, in this tool and in
+    state-digests.mjs."""
     return re.fullmatch('.*'.join(re.escape(part) for part in pattern.split('*')), sid, re.DOTALL) is not None
 
 # ── minimal MessagePack ────────────────────────────────────────────────────
@@ -640,7 +662,8 @@ def human(n):
 
 # ── the plan ───────────────────────────────────────────────────────────────
 
-def plan(recs, heads, patterns, branches):
+def plan(recs, index, patterns, lists, branches):
+    heads, strategies = index[0], dict(index[1])
     by_offset = {r.offset: r for r in recs}
     # A record after the newest head proves nothing by its place, so the tool changes none of them. chronicle's open
     # replays only an update whose branch branches.bin holds (Store::open in src/store.rs).
@@ -682,9 +705,14 @@ def plan(recs, heads, patterns, branches):
                               'is. chronicle links each update to an update of its own state, so records.log is not '
                               'as chronicle wrote it.' % (r.sid, r.offset, r.prev, r.sid))
             r = prior
-    named = lambda sid: any(pattern_matches(p, sid) for p in patterns)
+    a_list = lambda sid: any(pattern_matches(p, sid) for p in lists)
+    named = lambda sid: a_list(sid) or any(pattern_matches(p, sid) for p in patterns)
+    for sid in sorted({by_offset[offset].sid for offset in reached}):
+        if a_list(sid) and variant_of(strategies.get(sid))[0] != 'AppendLog':
+            raise Refusal('%s does not have the append_log strategy in state.bin, and --list names only states that '
+                          'have it. To run on the other states, give --list patterns that do not match %s.' % (sid, sid))
     for r in recs:
-        if r.offset in reached and named(r.sid) and not r.whole:
+        if r.offset in reached and named(r.sid) and not a_list(r.sid) and not r.whole:
             if r.form != 'map':
                 raise Refusal('the update of %s at offset %d is in the %s form, and this tool does not read whether an '
                               'update in that form sets a whole value. So it frees no old value of %s. To run on the '
@@ -694,9 +722,16 @@ def plan(recs, heads, patterns, branches):
                           'tool frees only the old values of a state that each update sets whole, with Set or Snapshot. '
                           'To run on the other states, give --state patterns that do not match %s.'
                           % (r.sid, r.offset, r.op, r.sid))
-    # chronicle's read of a whole value stops at the head where it starts, so of a named state each head's record
-    # stays, and the other updates that the walk reaches go.
-    keep = {head[HEAD] for key, head in heads if named(key[1])}
+    # chronicle's read of a state starts at a head and stops at the first whole value (src/state/chain_walk.rs). So of
+    # a named state the updates from each head back to that one stay, and the others that the walk reaches go. An
+    # update that chronicle may read as whole and this tool doesn't, such as one in the JSON form, doesn't stop the
+    # walk here, so more stays. Where another head's walk was before, everything from there on is kept already.
+    keep = set()
+    for key, head in heads:
+        r = by_offset[head[HEAD]] if named(key[1]) else None
+        while r is not None and r.offset not in keep:
+            keep.add(r.offset)
+            r = None if r.whole or r.prev is None else by_offset[r.prev]
     drop = {offset for offset in reached if named(by_offset[offset].sid) and offset not in keep}
 
     new_offset, links, at = {}, {}, 0
@@ -749,26 +784,26 @@ def read_bytes(path):
         raise Refusal('could not read %s (%s).' % (path, error))
 
 
-def run(store, patterns, apply):
+def run(store, patterns, lists, apply):
     def act():
         files = Files(store)
         state_bin = read_bytes(files.sb)
         earlier_run(files, state_bin)
         read_manifest(store)
-        compact(files, patterns, apply, state_bin)
+        compact(files, patterns, lists, apply, state_bin)
     locked(store, act)
 
 
-def compact(files, patterns, apply, state_bin):
+def compact(files, patterns, lists, apply, state_bin):
     print('scanning %s (%s)' % (files.log, human(os.path.getsize(files.log))))
     recs = scan_log(files.log)
     index = read_state_bin(state_bin)
     heads = index[0]
-    named = sorted({r.sid for r in recs if r.update and any(pattern_matches(p, r.sid) for p in patterns)})
+    named = sorted({r.sid for r in recs if r.update and any(pattern_matches(p, r.sid) for p in patterns + lists)})
     if not named:
         raise Refusal('no state update in records.log belongs to a state that %s names.'
-                      % ' or '.join('--state %s' % p for p in patterns))
-    drop, reached, new_offset, links, new_size = plan(recs, heads, patterns, branch_ids(files.store))
+                      % ' or '.join(['--state %s' % p for p in patterns] + ['--list %s' % p for p in lists]))
+    drop, reached, new_offset, links, new_size = plan(recs, index, patterns, lists, branch_ids(files.store))
 
     dropped_by_state, unreached_by_state = {}, {}
     for r in recs:
@@ -779,7 +814,8 @@ def compact(files, patterns, apply, state_bin):
     print('%d records, %d branches; %d named state(s):' % (len(recs), len({r.branch for r in recs}), len(named)))
     for sid in named:
         n, b = dropped_by_state.get(sid, (0, 0))
-        line = '  %s: drop %d old value(s), %s' % (sid, n, human(b))
+        listed = any(pattern_matches(p, sid) for p in lists)
+        line = '  %s: drop %d old %s(s), %s' % (sid, n, 'update' if listed else 'value', human(b))
         if sid in unreached_by_state:
             n, b = unreached_by_state[sid]
             line += '; %d update(s), %s, stay, since no head reaches them' % (n, human(b))
@@ -1007,20 +1043,21 @@ def run_changed(files, left):
 def main(argv):
     if len(argv) < 2 or argv[1] in ('-h', '--help'):
         print(__doc__); return 2
-    store = argv[1]; patterns = []; apply = back = False
+    store = argv[1]; patterns = []; lists = []; apply = back = False
     i = 2
     while i < len(argv):
         if argv[i] == '--state' and i + 1 < len(argv): patterns.append(argv[i + 1]); i += 2
+        elif argv[i] == '--list' and i + 1 < len(argv): lists.append(argv[i + 1]); i += 2
         elif argv[i] == '--apply': apply = True; i += 1
         elif argv[i] == '--go-back': back = True; i += 1
         else: print('unknown argument %s' % argv[i]); return 2
-    if back and (patterns or apply):
+    if back and (patterns or lists or apply):
         print('--go-back takes no other argument'); return 2
-    if not back and not patterns:
-        print('at least one --state <pattern> is required'); return 2
+    if not back and not patterns and not lists:
+        print('at least one --state <pattern> or --list <pattern> is required'); return 2
     try:
         if back: go_back(store)
-        else: run(store, patterns, apply)
+        else: run(store, patterns, lists, apply)
     except Refusal as refusal:
         print('refusing: %s No file of the store changed.' % refusal); return 1
     except Stopped as stopped:

@@ -138,8 +138,8 @@ function compact(store, ...args) {
   return python([join(tools, 'compact-set-states.py'), store, ...args]);
 }
 
-function digest(store, label, patterns = [WHOLE]) {
-  const run = spawnSync(process.execPath, [join(tools, 'state-digests.mjs'), store, ...patterns.flatMap((p) => ['--state', p])],
+function digest(store, label, patterns = [WHOLE], lists = []) {
+  const run = spawnSync(process.execPath, [join(tools, 'state-digests.mjs'), store, ...patterns.flatMap((p) => ['--state', p]), ...lists.flatMap((p) => ['--list', p])],
     { encoding: 'utf8', env: { ...process.env, CHRONICLE_MODULE: MODULE } });
   assert.equal(run.status, 0, `state-digests.mjs on ${label} exited ${run.status}:\n${run.stdout}${run.stderr}`);
   return run.stdout;
@@ -759,6 +759,182 @@ console.error('peak ' + readFileSync('/proc/self/status', 'utf8').match(/VmHWM:\
         return Buffer.concat([Buffer.from([map[0] + 1]), map.subarray(1), msgpack('timestamp'), msgpack(1)]);
       }, { asHead: true });
       refuses(twice, 'a set with a field two times', `${WHOLE} is not a state whose every update is a whole value`);
+    },
+
+    'a list that is written whole again and again': () => {
+      const path = join(scratch, 'whole-list');
+      const store = JsStore.create({ path });
+      // No snapshot of chronicle's own comes at this cadence, so each whole value is one that the caller set.
+      for (const id of ['notes', 'other']) store.registerState({ id, strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
+      let n = 0;
+      const item = (branch) => ({ n: n++, branch, text: CONTENT, padding: 'x'.repeat(200) });
+      const round = (on, branch, whole) => {
+        on.switchBranch(branch);
+        for (const id of ['notes', 'other']) {
+          if (whole) on.setStateJson(id, [...(on.getStateJson(id) ?? []).slice(1), item(branch)]);
+          for (let k = 0; k < 3; k++) on.appendToStateJson(id, item(branch));
+          on.editStateItem(id, 0, Buffer.from(JSON.stringify(item(branch))));
+          on.redactStateItems(id, 1, 2);
+        }
+      };
+      round(store, 'main', false);
+      for (let k = 0; k < 3; k++) round(store, 'main', true);
+      store.createBranch('idle', 'main');
+      round(store, 'main', true);
+      store.createBranch('side', 'main');
+      for (let k = 0; k < 3; k++) round(store, 'side', true);
+      store.createBranch('deep', 'side');
+      round(store, 'deep', false);
+      for (let k = 0; k < 2; k++) round(store, 'main', true);
+      const BRANCHES = ['main', 'idle', 'side', 'deep'];
+      const tops = Object.fromEntries(BRANCHES.map((branch) => (store.switchBranch(branch), [branch, store.currentSequence()])));
+      store.switchBranch('main');
+      store.sync();
+      store.close();
+
+      const history = (at) => {
+        const reader = JsStore.open({ path: at });
+        const read = {};
+        for (const branch of BRANCHES) {
+          reader.switchBranch(branch);
+          for (const id of ['notes', 'other']) read[`${branch} ${id}`] = Array.from({ length: tops[branch] }, (_, k) => reader.getStateAt(id, k + 1)?.toString() ?? null);
+        }
+        reader.switchBranch('main');
+        reader.close();
+        return read;
+      };
+      const readBefore = history(path);
+      const twin = join(scratch, 'whole-list-twin');
+      cpSync(path, twin, { recursive: true });
+      const before = digest(path, 'the store with a list written whole', [], ['notes']);
+      const log = readFileSync(join(path, 'records.log'));
+      const index = readFileSync(join(path, 'state.bin'));
+      const kept = keptByRule(path, ['notes']);
+      const held = updates(path).filter(({ state }) => state === 'notes');
+      assert.ok(kept.length < held.length / 2, `the premise: most of the ${held.length} updates of notes are older than the whole values its reads start at, not ${kept.length}`);
+      const dry = compact(path, '--list', 'notes');
+      assert.equal(dry.status, 0, `the dry run exited ${dry.status}:\n${dry.out}${dry.err}`);
+      assert.ok(dry.out.includes(`  notes: drop ${held.length - kept.length} old update(s), `), `the dry run should count what it would drop:\n${dry.out}`);
+      assert.ok(readFileSync(join(path, 'records.log')).equals(log), 'the dry run changed the log');
+      const run = compact(path, '--list', 'notes', '--apply');
+      assert.equal(run.status, 0, `compact-set-states.py on a list written whole exited ${run.status}:\n${run.out}${run.err}`);
+      assert.equal(digest(path, 'the store with a list written whole, after the tool', [], ['notes']), before, 'the store should read the same after the tool');
+      assert.deepEqual(updates(path).filter(({ state }) => state === 'notes').map(({ id }) => id).sort(), kept, 'the updates of notes that stay should be those a read from a head reads');
+      assert.equal(updates(path).filter(({ state }) => state === 'other').length, updates(twin).filter(({ state }) => state === 'other').length, 'a list that no pattern names should keep every update');
+      const readAfter = history(path);
+      for (const [name, values] of Object.entries(readBefore)) {
+        const since = name.endsWith('other') ? 0 : readAfter[name].findIndex((value) => value !== null);
+        assert.ok(since >= 0, `${name} should still have a value`);
+        assert.deepEqual(readAfter[name].slice(since), values.slice(since), `${name} should read at each sequence from ${since + 1} on as before`);
+      }
+      const cutAt = readAfter['main notes'].findIndex((value) => value !== null);
+      assert.ok(cutAt > 0 && readBefore['main notes'][cutAt - 1] !== null, 'the premise: main read notes before the cut, and doesn\'t after the tool');
+
+      const back = join(scratch, 'whole-list-back');
+      cpSync(twin, back, { recursive: true });
+      digest(back, 'a store to go back to', [], ['notes']);
+      const [oldLog, oldIndex] = [readFileSync(join(back, 'records.log')), readFileSync(join(back, 'state.bin'))];
+      assert.equal(compact(back, '--list', 'notes', '--apply').status, 0);
+      const undone = compact(back, '--go-back');
+      assert.equal(undone.status, 0, `--go-back after a run on a list exited ${undone.status}:\n${undone.out}${undone.err}`);
+      assert.ok(readFileSync(join(back, 'records.log')).equals(oldLog) && readFileSync(join(back, 'state.bin')).equals(oldIndex), '--go-back should put the old log and state.bin back');
+      assert.ok(log.equals(oldLog) && index.length > 0, 'the premise: the twin had the same log');
+
+      // Both stores live on: more of the same, a fork of each branch at a sequence that both still hold, and a full copy.
+      const more = n;
+      for (const at of [path, twin]) {
+        n = more;
+        const later = JsStore.open({ path: at });
+        for (const branch of BRANCHES) {
+          round(later, branch, false);
+          later.createBranchAt(`${branch}-fork`, branch, tops[branch]);
+          round(later, `${branch}-fork`, branch === 'side');
+          later.switchBranch(branch);
+          later.compactState('notes');
+          round(later, branch, true);
+        }
+        later.switchBranch('main');
+        later.createBranchAt('past', 'main', cutAt);
+        later.switchBranch('past');
+        assert.equal(later.getStateJson('notes') === null, at === path, 'a branch made before the cut should lack the list after the tool, and hold it in the twin');
+        later.switchBranch('main');
+        later.deleteBranch('past');
+        later.close();
+      }
+      // A branch made at an older sequence counts the operations of its list back to the newest snapshot, or as far as the
+      // links go: after the tool that is the whole value that stayed. Only the time of a next snapshot hangs on that count.
+      const reads = (text) => text.replace(/(-fork\tnotes\t.*) ops=\d+$/gm, '$1');
+      const [lived, twins] = [digest(path, 'the store with a list, written after the tool', [], ['notes']), digest(twin, 'its twin that the tool never ran on', [], ['notes'])];
+      assert.equal(lived.match(/-fork\tnotes\t.* ops=\d+$/gm).length, BRANCHES.length, 'the premise: each branch has a fork that holds notes');
+      assert.equal(reads(lived), reads(twins),
+        'the store written after the tool should read as its twin does');
+      console.log(`ok: compact-set-states.py --list drops ${held.length - kept.length} of ${held.length} updates of a list written whole again and again on four branches, every read from its newest whole value on gives what it gave, --go-back undoes it, and the store lives on as its twin`);
+    },
+
+    'lists with snapshots, with no whole value, and in the JSON form': () => {
+      const { path } = branchedStore('list-snapshots');
+      const kinds = new Set(updates(path).filter(({ state }) => state === 'messages').map(({ kind }) => kind));
+      assert.ok(kinds.has('Snapshot') && kinds.has('DeltaSnapshot'), `the premise: messages holds both kinds of snapshot, not ${[...kinds]}`);
+      const reached = new Set();
+      const at = new Map(updates(path).map((update) => [update.record, update]));
+      for (const { state, offset } of savedHeads(path)) {
+        for (let update = at.get(offset); state === 'messages' && update && !reached.has(update.id); update = at.get(update.prev)) reached.add(update.id);
+      }
+      const unreached = updates(path).filter(({ state, id }) => state === 'messages' && !reached.has(id)).map(({ id }) => id);
+      const kept = [...new Set([...keptByRule(path, ['messages']), ...unreached])].sort();
+      const before = digest(path, 'the store with branches before --list', [WHOLE], ['mess*']);
+      const run = compact(path, '--state', WHOLE, '--list', 'mess*', '--apply');
+      assert.equal(run.status, 0, `compact-set-states.py with --state and --list exited ${run.status}:\n${run.out}${run.err}`);
+      assert.equal(digest(path, 'the store with branches after --list', [WHOLE], ['mess*']), before, 'the store with branches should read the same after --state and --list');
+      assert.deepEqual(updates(path).filter(({ state }) => state === 'messages').map(({ id }) => id).sort(), kept, 'messages should keep what its reads read and what no head reaches');
+
+      const plain = join(scratch, 'list-no-whole');
+      const store = JsStore.create({ path: plain });
+      store.registerState({ id: 'messages', strategy: 'append_log', deltaSnapshotEvery: 1000, fullSnapshotEvery: 1000 });
+      for (let k = 0; k < 9; k++) store.appendToStateJson('messages', { k });
+      store.close();
+      const unchanged = filesOf(plain);
+      const nothing = compact(plain, '--list', 'messages', '--apply');
+      assert.ok(nothing.status === 0 && nothing.out.includes('Nothing to drop'), `a list with no whole value should keep every update:\n${nothing.out}${nothing.err}`);
+      assert.deepEqual(filesOf(plain), unchanged, 'a run with nothing to drop changed a file');
+      const full = JsStore.open({ path: plain });
+      full.compactState('messages');
+      full.close();
+      const compacted = compact(plain, '--list', 'messages', '--apply');
+      assert.equal(compacted.status, 0, `the run after compactState exited ${compacted.status}:\n${compacted.out}${compacted.err}`);
+      assert.deepEqual(updates(plain).map(({ kind }) => kind), ['Snapshot'], 'after compactState the list should keep its snapshot alone');
+
+      const json = fixture(join(scratch, 'list-json'));
+      const later = JsStore.open({ path: json });
+      later.appendToStateJson('messages', { n: 50, text: 'after' });
+      later.setStateJson('messages', [{ n: 0, text: 'written whole' }]);
+      later.appendToStateJson('messages', { n: 1, text: 'last' });
+      later.close();
+      const readBefore = digest(json, 'the 0.2.1 store before --list', [], ['messages']);
+      const jsonRun = compact(json, '--list', 'messages', '--apply');
+      assert.equal(jsonRun.status, 0, `compact-set-states.py --list on updates in the JSON form exited ${jsonRun.status}:\n${jsonRun.out}${jsonRun.err}`);
+      assert.equal(digest(json, 'the 0.2.1 store after --list', [], ['messages']), readBefore, 'the 0.2.1 store should read the same after --list');
+      assert.deepEqual(updates(json).filter(({ state }) => state === 'messages').map(({ kind }) => kind), ['Set', 'Append'], 'the updates in the JSON form before the set should be gone');
+      console.log('ok: compact-set-states.py --list keeps a list\'s snapshots and what follows them, keeps every update of a list with no whole value, frees them after compactState, and drops older updates in the JSON form');
+    },
+
+    'what --list refuses': () => {
+      const { path } = branchedStore('list-refuses');
+      const before = filesOf(path);
+      for (const [args, status, says] of [
+        [['--list', 'files'], 1, 'files does not have the append_log strategy in state.bin'],
+        [['--list', WHOLE], 1, `${WHOLE} does not have the append_log strategy in state.bin`],
+        [['--list', '*'], 1, 'does not have the append_log strategy in state.bin'],
+        [['--state', 'messages', '--list', 'mess'], 1, 'messages is not a state whose every update is a whole value'],
+        [['--list', 'nothing'], 1, 'no state update in records.log belongs to a state that --list nothing names'],
+        [['--list'], 2, 'unknown argument --list'],
+        [['--go-back', '--list', 'messages'], 2, '--go-back takes no other argument'],
+      ]) {
+        const run = compact(path, '--apply', ...args);
+        assert.ok(run.status === status && run.out.includes(says), `compact-set-states.py ${args.join(' ')} should exit ${status} and say "${says}", not ${run.status}:\n${run.out}${run.err}`);
+        assert.deepEqual(filesOf(path), before, `compact-set-states.py ${args.join(' ')} changed a file as it refused`);
+      }
+      console.log('ok: compact-set-states.py --list refuses a tree, a state that is set whole, a pattern that names nothing and an argument without a pattern, and changes no file');
     },
 
     'what a run may change': () => {
