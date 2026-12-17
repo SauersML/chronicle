@@ -24,6 +24,13 @@ jobs:
           exit ${red:-0}
         shell: bash
       - if: always()
-        run: npm ci && npm run build:debug && npm test
+        run: |
+          npm ci && npm run build:debug || exit 1
+          while read -r test; do
+            echo "== $test"
+            sh -c "$test" < /dev/null || red=1
+          done < <(node -p "require('./package.json').scripts.test.replaceAll(' && ', '\n')")
+          exit ${red:-0}
+        shell: bash
       - if: always()
         run: df -h . && nproc && free -g | head -2 && bash .github/aged.sh
