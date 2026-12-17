@@ -36,13 +36,16 @@ def sync(fd):
     if F_FULLFSYNC is not None: fcntl(fd, F_FULLFSYNC)
     else: os.fsync(fd)
 
-def write_whole(blobs, path, content_type, content):
+def whole_file(content_type, content):
+    return (b'BLB\0\x01' + struct.pack('<H', len(content_type)) + content_type + struct.pack('<Q', len(content))
+            + content + struct.pack('<I', zlib.crc32(content)))
+
+def write_file(blobs, path, data):
     staging = os.path.join(blobs, STAGING_PREFIX + secrets.token_hex(8))
     fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o666)
     try:
         with os.fdopen(fd, 'wb') as f:
-            f.write(b'BLB\0\x01' + struct.pack('<H', len(content_type)) + content_type + struct.pack('<Q', len(content))
-                    + content + struct.pack('<I', zlib.crc32(content)))
+            f.write(data)
             f.flush(); sync(f.fileno())
         os.replace(staging, path)
     except BaseException:
@@ -90,9 +93,9 @@ def main():
             except (OSError, ValueError) as e:
                 sys.exit(f'{path}: {e}. It was left as it is, and nothing after it was listed or rewritten.')
             found += 1
-            if apply: write_whole(blobs, path, content_type, content)
+            if apply: write_file(blobs, path, whole_file(content_type, content))
             print(f'{name}: {content_len} bytes in {len(chunks)} chunks{", rewritten whole" if apply else ""}')
         if apply: sync_directory(shard_dir)
     print(f'{found} chunked blob(s){" rewritten whole" if apply else "; --apply rewrites them whole"}')
 
-main()
+if __name__ == '__main__': main()

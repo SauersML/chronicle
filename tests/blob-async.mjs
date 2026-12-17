@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -137,6 +137,31 @@ try {
   const after = JsStore.open({ path: unchunked });
   for (const [i, hash] of blobHashes.entries()) assert.deepEqual(after.getBlob(hash), blobs[i]);
   after.close();
+
+  if (process.platform !== 'win32') {
+    const rows = Array.from({ length: 60 }, (_, i) => varied(4_000, 71 + 2 * i).toString('base64'));
+    const bodies = [20, 40, 60].map((n) => Buffer.from(JSON.stringify({ system: `turn ${n}`, messages: rows.slice(0, n) })));
+    const chunk = (...args) => execFileSync(python, [join(import.meta.dirname, '..', 'tools', 'chunk-blobs.py'), ...args], { encoding: 'utf8', stdio: 'pipe' });
+    const filesOf = (at) => new Map(readdirSync(join(at, 'blobs'), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile()).map((entry) => [entry.name, readFileSync(join(entry.parentPath, entry.name))]).sort());
+    const [wholeAt, chunkedAt] = [false, true].map((chunked) => join(dir, `chunk-${chunked}`));
+    for (const at of [wholeAt, chunkedAt]) {
+      const store = JsStore.openOrCreate({ path: at });
+      for (const body of bodies) await store.storeBlobAsync(body, 'application/json', { chunked: at === chunkedAt });
+      store.storeBlob(varied(100_000, 69), 'image/png');
+      if (at === wholeAt) assert.throws(() => chunk(at, '--apply'), /The store is open/);
+      store.close();
+    }
+    const whole = filesOf(wholeAt);
+    assert.match(chunk(wholeAt), /^3 JSON blob/);
+    assert.deepEqual(filesOf(wholeAt), whole, 'without --apply it writes nothing');
+    chunk(wholeAt, '--apply');
+    assert.deepEqual(filesOf(wholeAt), filesOf(chunkedAt), 'the tool leaves the files that storeBlobAsync leaves');
+    assert.match(chunk(wholeAt), /^0 JSON blob/);
+    const store = JsStore.open({ path: wholeAt });
+    for (const body of bodies) assert.deepEqual(store.getBlob(createHash('sha256').update(body).digest('hex')), body);
+    store.close();
+  }
 
   const damagedAt = join(dir, 'unchunk-damaged');
   const damaged = JsStore.openOrCreate({ path: damagedAt });
