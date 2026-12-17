@@ -2,6 +2,15 @@ name: full copies (throwaway measurement)
 on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
 jobs:
+  back:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, macos-latest] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash variants/use.sh back; cargo test --release --lib records 2>&1 | grep -E '^test |^error|^  *-->|panicked|test result'
+      - if: runner.os == 'macOS'
+        run: mkdir -p "$RUNNER_TEMP/s"; bash variants/cold.sh "$RUNNER_TEMP/s" edits 4000
   cold:
     strategy: { fail-fast: false, matrix: { shape: ['edits 0', 'edits 4000', 'edits 30000', 'appends 4000'] } }
     runs-on: ubuntu-latest

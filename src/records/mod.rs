@@ -3,6 +3,7 @@
 //! Records are stored in an append-only log with a sequence index
 //! for O(1) access by sequence number.
 
+mod backward;
 mod log;
 mod index;
 
