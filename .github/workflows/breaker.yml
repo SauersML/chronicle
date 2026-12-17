@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        target: [{"name": "a look before the first open: one store with a log of 6 GB and state files of 150 MB", "binary": 49674578954, "tests": "df -h \"$RUNNER_TEMP\" | tail -1; nproc; free -m | head -2\nstep node tests/never-repeat/look-big.mjs --tool tests/never-repeat/missing.py --build \"$(at fewer)\" --writer tests/crash/writer.mjs --dir \"$RUNNER_TEMP/yard\"", "builds": ""}]
+        target: [{"name": "several processes on one store, then the power goes", "builds": "joined SauersML/chronicle 3a1d13b08b46c85feeb77610c0a5dcbba40c0e36", "tests": "step node tests/never-repeat/relay.mjs --build \"$(at joined)\" --name joined --dir \"$RUNNER_TEMP/yard\"\nstep yard kills --build \"$(at joined)\" --name joined --kills 120 --rounds power --wide --journal --broken lonelog\nstep yard kills --build \"$(at joined)\" --name joined --kills 480 --rounds power --wide --journal --repairs this --keep \"$RUNNER_TEMP/kept\""}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { persist-credentials: false }

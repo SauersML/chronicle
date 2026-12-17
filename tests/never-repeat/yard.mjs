@@ -505,6 +505,13 @@ async function power(images, plain) {
       const [result, other] = await Promise.all([step('check', { module: BUILD, store: to, ...asked }), BESIDE ? step('check', { module: BESIDE, store: `${to}-beside`, ...asked }) : null]);
       // A build may keep what is left of a promised record that is damaged. On any other image it has nothing to keep.
       const rest = existsSync(to) && readdirSync(to).some(name => name.startsWith('records.log.cut-'));
+      // A build with the repair takes an empty front away when it opens the store. One that is still there is a fault.
+      if (o.repairs) {
+        const mended = o.repairs === 'other' ? `${to}-beside` : to, bad = (o.repairs === 'other' ? other : result)?.bad ?? '';
+        const left = /^it does not open/.test(bad) ? [] : walk(readFileSync(join(mended, 'records.log'))).filter(one => one.shell);
+        if (half) count('power', `the empty front at the end is ${left.length ? 'STILL THERE' : /^it does not open/.test(bad) ? 'in a store that is refused' : 'gone'} after the repaired package opened it`);
+        if (left.length) note('power', { bad: `an empty front is still in the log after the open, at byte ${left[0].at}` }, detail);
+      }
       const lookWas = lookWrong;
       if (looked) judge(looked, o.look, to, { result, ahead, lost: lostHere, maybe, never: ahead === null }, detail);
       wipe(to);
