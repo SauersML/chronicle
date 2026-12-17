@@ -4,46 +4,67 @@ on:
     branches: [breaker]
 permissions:
   contents: read
+  actions: read
 jobs:
-  lists:
+  yard:
     name: ${{ matrix.target.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        target: [{"name": "the version for the upgrade, a put-off save", "repo": "SauersML/chronicle", "ref": "b463c0ce16ec8111adc5ee6be8143d2567f67c74", "tests": "step \"kills, long batches only in the log\" node harness/tests/crash/large.mjs --build target --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir /stores --gib 1 --sets 5 --batches --rounds gap,index,after,early,ops --times 2 --chain\nstep \"power cut in that save\" node harness/tests/crash/save.mjs --build target --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir /stores --sets --batches --seed 1\nstep \"small\" crash --only kill,versions,power,cut,flip --seeds 4-4 --ops 200 --bulk"}, {"name": "the version for the upgrade, kills early in the burst and in the branch calls", "repo": "SauersML/chronicle", "ref": "b463c0ce16ec8111adc5ee6be8143d2567f67c74", "tests": "step \"kills at random calls\" node harness/tests/crash/large.mjs --build target --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir /stores --gib 1 --sets 5 --batches --rounds early,ops --times 10\nstep \"the repaired control\" node harness/tests/crash/large.mjs --build target --plain \"$(at 0.6.0)\" --forgets \"$(at 0.4.0)\" --dir /stores --gib 1 --sets 5 --batches --rounds gap --times 1"}]
+        target: [{"name": "the version for the upgrade: power cuts, and are the promised bytes there", "builds": "joined SauersML/chronicle b463c0ce16ec8111adc5ee6be8143d2567f67c74", "tests": "step yard kills --build \"$(at joined)\" --name joined --kills 120 --rounds power --wide --journal --broken lonelog\nstep yard kills --build \"$(at joined)\" --name joined --kills 120 --rounds power --wide --journal --broken nologsync\nstep yard kills --build \"$(at joined)\" --name joined --kills 480 --rounds power --wide --journal --repairs this --beside \"$(at 0.8.1)\" --keep \"$RUNNER_TEMP/kept\"\nstep yard kills --build \"$(at 0.6.0)\" --name 0.6.0 --kills 240 --rounds power --wide --journal --first 40 --repairs other --beside \"$(at joined)\" --keep \"$RUNNER_TEMP/kept\""}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { path: harness, persist-credentials: false }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { repository: '${{ matrix.target.repo }}', ref: '${{ matrix.target.ref }}', path: target, persist-credentials: false }
+        with: { persist-credentials: false }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '24' }
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-        with: { toolchain: stable }
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
-        with: { shared-key: breaker, workspaces: target }
-      - name: Build that commit, and fetch published versions
+      - name: Fetch published versions
         run: |
-          (cd target && git log -1 --format='%H %s' && npm ci --no-audit --no-fund && npm run build && shasum -a 256 *.node)
-          for v in 0.4.0 0.5.1 0.6.0 0.7.1 0.8.1; do
+          for v in 0.6.0 0.8.1; do
             mkdir -p "$RUNNER_TEMP/npm/$v" && cd "$RUNNER_TEMP/npm/$v" && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund "@animalabs/chronicle@$v" >/dev/null
           done
-          which strace mkfs.xfs || sudo apt-get install -y strace xfsprogs
-          sudo mkdir -p /mnt/small && sudo mount -t tmpfs -o size=48m,uid=$(id -u) tmpfs /mnt/small
-          read -r free where < <(df -BG --output=avail,target / /mnt | tail -n +2 | tr -d G | sort -n | tail -1)
-          sudo truncate -s 18G "$where/stores.img" && sudo mkfs.xfs -q -m reflink=1 "$where/stores.img"
-          sudo mkdir -p /stores && sudo mount -o loop "$where/stores.img" /stores && sudo chown "$(id -u)" /stores
-          echo "$free GB free on $where"
-      - name: Break it
+          which strace || sudo apt-get install -y strace
+          cc -shared -fPIC -o "$RUNNER_TEMP/nosync.so" "$GITHUB_WORKSPACE/tests/never-repeat/nosync.c"
+          df -h / | tail -1; nproc; free -g | head -2
+      - uses: actions/download-artifact@v4
+        if: matrix.target.binary
+        with: { name: bindings-x86_64-unknown-linux-gnu, path: binary, run-id: '${{ matrix.target.binary }}', github-token: '${{ github.token }}' }
+      - uses: actions/download-artifact@v4
+        if: matrix.target.kept
+        with: { name: 'kept 0', path: earlier, run-id: '${{ matrix.target.kept }}', github-token: '${{ github.token }}' }
+      - name: The published 0.6.0 with that run's binary
+        if: matrix.target.binary
         run: |
+          cp -R "$RUNNER_TEMP/npm/0.6.0" "$RUNNER_TEMP/npm/fewer"
+          cp $(find binary -name '*linux-x64*.node') "$RUNNER_TEMP/npm/fewer/node_modules/@animalabs/chronicle/"
+          find "$RUNNER_TEMP/npm/0.6.0" "$RUNNER_TEMP/npm/fewer" -name '*linux-x64-gnu*.node' -exec sha256sum {} +
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        if: matrix.target.builds
+        with: { toolchain: stable }
+      - name: Build branches
+        if: matrix.target.builds
+        run: |
+          # each line: name owner/repo commit
+          while read -r name repo sha; do
+            [ -n "$name" ] || continue
+            to="$RUNNER_TEMP/npm/$name/node_modules/@animalabs/chronicle"
+            git init -q "$to" && cd "$to" && git fetch -q --depth 1 "https://github.com/$repo" "$sha" && git checkout -q FETCH_HEAD && git log -1 --format='%H %s'
+            npm ci --no-audit --no-fund >/dev/null && npm run build 2>&1 | tail -3 && ls *.node
+          done <<'LIST'
+          ${{ matrix.target.builds }}
+          LIST
+      - name: Measure
+        run: |
+          export NOSYNC="$RUNNER_TEMP/nosync.so"
           at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
-          step() { echo "=== $1, $(date -u +%H:%M:%S)"; shift; "$@" || { echo "=== that step failed"; red=1; }; }
-          crash() {
-            sudo systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=continue --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" \
-              node harness/tests/crash/run.mjs --new target --old "$(at 0.4.0)" --old "$(at 0.5.1)" --old "$(at 0.6.0)" --old "$(at 0.7.1)" --old "$(at 0.8.1)" --small /mnt/small "$@"
-          }
+          yard() { node --max-old-space-size=4000 tests/never-repeat/yard.mjs "$@" --dir "$RUNNER_TEMP/yard"; }
+          disk() { sudo python3 tests/never-repeat/disk.py --node "$(which node)" --dir "$RUNNER_TEMP/yard" "$@"; }
+          kernel() { sudo apt-get update -q >/dev/null; sudo apt-get install -y "linux-modules-extra-$(uname -r)" dmsetup | tail -2; sudo modprobe dm-log-writes; }
+          step() { "$@" || { echo "=== that step ended red"; red=1; }; }
           ${{ matrix.target.tests }}
           exit ${red:-0}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'kept ${{ strategy.job-index }}', path: '${{ runner.temp }}/kept', if-no-files-found: ignore, retention-days: 3 }
