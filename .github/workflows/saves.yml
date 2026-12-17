@@ -1,16 +1,22 @@
-name: the memory rule, five runs per case
+name: the memory tests, asked for as macos-latest
 on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
+# Twins of `why` (run 50045364982) and `rule` (run 50045370602), same scripts, same binary, only the name of the machine differs.
+# Said before any of them has started: of each pair, the one that starts first counts, and the other is cancelled then, whatever it shows.
 jobs:
-  rule:
-    # the script's check on Linux is in the run before this one
-    strategy: { fail-fast: false, matrix: { machine: [2, 3] } }
-    runs-on: macos-26
-    timeout-minutes: 210
-    steps:
+  why:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps: &steps
+      - run: sw_vers; uname -m; [[ "$(sw_vers -productVersion)" == 26.* && "$(uname -m)" == arm64 ]]
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.4.4 }
       - uses: actions/download-artifact@v4
         with: { name: bindings-aarch64-apple-darwin, run-id: 49674578954, github-token: '${{ github.token }}', path: with99 }
       - run: bash mac.sh ${{ github.job }}
+  rule:
+    strategy: { fail-fast: false, matrix: { machine: [2, 3] } }
+    runs-on: macos-latest
+    timeout-minutes: 210
+    steps: *steps
