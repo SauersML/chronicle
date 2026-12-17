@@ -59,10 +59,10 @@ index 478b60a0..0cf55adf 100644
    }
  
 diff --git a/test/dendrite-lifecycle.test.ts b/test/dendrite-lifecycle.test.ts
-index e72ee9bb..3c0de696 100644
+index e72ee9bb..efadd935 100644
 --- a/test/dendrite-lifecycle.test.ts
 +++ b/test/dendrite-lifecycle.test.ts
-@@ -841,6 +841,35 @@ describe('Dendrite restart', () => {
+@@ -841,6 +841,62 @@ describe('Dendrite restart', () => {
      );
    });
  
@@ -93,6 +93,33 @@ index e72ee9bb..3c0de696 100644
 +    calls.length = 0;
 +    await process(new GateModule());
 +    assert.deepEqual(calls.map((call) => call.namespace), ['subagent/job'], 'and no resident\'s');
++  });
++
++  it("a finished agent's tables leave the store's list, read as before, and a resume goes on from them", { skip: !('endStates' in JsStore.prototype) }, async () => {
++    const listed = () => store.listStates().map((state) => state.id).filter((id) => id.startsWith('subagent/job/'));
++    const gates = new GateModule();
++    const first = await process(gates);
++    first.start();
++    await blockedJob(first, gates, 'job', workerSpec('job', { spawnedBy: 'mira' }));
++    assert.ok(listed().length > 0, 'premise: a running job has tables of its own');
++    gates.release('job');
++    await until(() => first.getAgentRecord('job')?.ended !== undefined, 'the job to end');
++    await first.stop();
++
++    const second = await process(new GateModule());
++    assert.deepEqual(listed(), [], 'none is left after the next start, whatever was written late');
++    assert.match(JSON.stringify(store.getStateJson('subagent/job/messages')), /Go\..*job done/);
++    second.start();
++    const resumed = await second.resumeAgent('job', { model: 'test-model', systemPrompt: 'Do the task.' });
++    assert.match(JSON.stringify(resumed.contextManager.getAllMessages()), /Go\..*job done/);
++    membrane.script('job', say('job again'));
++    resumed.contextManager.addMessage('user', [{ type: 'text', text: 'Once more.' }]);
++    assert.equal((await second.runEphemeralToCompletion(resumed.agent, resumed.contextManager)).speech, 'job again');
++    await second.stop();
++
++    await process(new GateModule());
++    assert.deepEqual(listed(), []);
++    assert.match(JSON.stringify(store.getStateJson('subagent/job/messages')), /Go\..*job done.*Once more\..*job again/);
 +  });
 +
    it('tells a result recipient about bounded work a restart interrupted', async () => {

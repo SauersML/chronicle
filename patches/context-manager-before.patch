@@ -1,0 +1,627 @@
+diff --git a/changelog.d/parent-from-list.changed.md b/changelog.d/parent-from-list.changed.md
+new file mode 100644
+index 00000000..6c712f17
+--- /dev/null
++++ b/changelog.d/parent-from-list.changed.md
+@@ -0,0 +1,8 @@
++- A merge stores its new summary and nothing else. It used to store each of its
++  sources again, text and all, to put the parent's name on it, and read the
++  whole list of summaries once for each. A summary stored without a parent has
++  the one a level up that lists it, which is how a load has repaired a missing
++  pointer since 0.15.0. Where the list alone doesn't give the parent, as when
++  two summaries list the source, it is stored on the source as before. Summaries in memory have `mergedInto` as before, and
++  stores written before read as before. A program that reads
++  `<namespace>/autobio:summaries` itself gets the parents from `withParents`.
+diff --git a/scripts/dump-corruption-context.ts b/scripts/dump-corruption-context.ts
+index 82b83df5..800995e0 100644
+--- a/scripts/dump-corruption-context.ts
++++ b/scripts/dump-corruption-context.ts
+@@ -13,6 +13,7 @@
+ import { mkdirSync, writeFileSync } from 'node:fs';
+ import { JsStore } from '@animalabs/chronicle';
+ import type { SummaryEntry } from '../src/types/index.js';
++import { withParents } from '../src/strategies/summary-parents.js';
+ 
+ const [storePath, stateId, outDir, idsCsv] = process.argv.slice(2);
+ if (!storePath || !stateId || !outDir || !idsCsv) {
+@@ -23,7 +24,7 @@ const targetIds = idsCsv.split(',').map((s) => s.trim()).filter(Boolean);
+ const targetSet = new Set(targetIds);
+ 
+ const store = JsStore.open({ path: storePath });
+-const summaries = store.getStateJson(stateId) as SummaryEntry[];
++const summaries = withParents(store.getStateJson(stateId)) as SummaryEntry[];
+ if (!Array.isArray(summaries)) {
+   console.error(`State ${stateId} is not an array`);
+   process.exit(1);
+diff --git a/scripts/inspect-store-main.ts b/scripts/inspect-store-main.ts
+index 191ddf91..868752b8 100644
+--- a/scripts/inspect-store-main.ts
++++ b/scripts/inspect-store-main.ts
+@@ -1,6 +1,6 @@
+ import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+ import { JsStore } from '@animalabs/chronicle';
+-import { ContextManager, AutobiographicalStrategy, MessageStore, bodyBoundsIn } from '../src/index.js';
++import { ContextManager, AutobiographicalStrategy, MessageStore, bodyBoundsIn, withParents } from '../src/index.js';
+ 
+ interface SummaryEntry {
+   id: string;
+@@ -188,7 +188,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
+     const messages = slot === undefined ? [] : new MessageStore(store, slot === 'isolated' ? { namespace } : {}).getAll();
+     // Read as stored. A value the strategy wouldn't have written is reported, never read as empty.
+     const shapeOf = (value: unknown) => (value === null ? 'null' : Array.isArray(value) ? 'a list' : typeof value === 'object' ? 'a map' : `a ${typeof value}`);
+-    const stored = store.getStateJson(summariesId);
++    const stored = withParents(store.getStateJson(summariesId));
+     const summariesUnreadable = stored !== undefined && stored !== null && !Array.isArray(stored);
+     if (summariesUnreadable) {
+       console.error(`⚠️ ${summariesId} holds ${shapeOf(stored)}, not a list of summaries; the summaries are shown as unreadable.`);
+diff --git a/scripts/repair-pyramid.ts b/scripts/repair-pyramid.ts
+index 0a9447fa..41fee754 100644
+--- a/scripts/repair-pyramid.ts
++++ b/scripts/repair-pyramid.ts
+@@ -42,6 +42,7 @@
+ 
+ import { JsStore } from '@animalabs/chronicle';
+ import { selectKeeperL1s } from '../src/strategies/keeper-selection.js';
++import { withParents } from '../src/strategies/summary-parents.js';
+ 
+ interface SummaryEntry {
+   id: string;
+@@ -96,7 +97,7 @@ const RESOLUTIONS = `${namespace}/autobio:resolutions`;
+ const store = JsStore.open({ path: storePath });
+ 
+ // ---- load, mirroring loadPersistedState (empty filter + id dedupe) ----
+-const rawSums = store.getStateJson(SUMS);
++const rawSums = withParents(store.getStateJson(SUMS));
+ const loaded: SummaryEntry[] = (Array.isArray(rawSums) ? rawSums : []).filter(
+   (s: SummaryEntry | null) => s && typeof s.content === 'string' && s.content.trim().length > 0,
+ );
+diff --git a/scripts/repair-topology.ts b/scripts/repair-topology.ts
+index c5c55a5b..50a32faf 100644
+--- a/scripts/repair-topology.ts
++++ b/scripts/repair-topology.ts
+@@ -89,6 +89,7 @@ import { ContextManager, AutobiographicalStrategy } from '../src/index.js';
+ import { loadedAsWritten, planTopologyRepair, type RepairInputs, type RepairRecord, type RepairSummary } from '../src/repair/topology.js';
+ import { compressionQuarantineHolds } from '../src/strategies/autobiographical.js';
+ import { releasedRecordsLine, summaryIdCounterPast } from '../src/strategies/settle-summaries.js';
++import { withParents } from '../src/strategies/summary-parents.js';
+ import { flagValue, positionalArg, runsFromArgs, runsLine, RUN_VALUE_FLAGS, RUNS_USAGE } from './run-flags.js';
+ import { WindowIndex } from '../src/window-index.js';
+ import type { StoredMessage } from '../src/types/index.js';
+@@ -131,7 +132,7 @@ const sumsState = `${namespace}/autobio:summaries`;
+ const chunksState = `${namespace}/autobio:chunks`;
+ const resolutionsState = `${namespace}/autobio:resolutions`;
+ const stateArray = <T>(id: string): T[] => { const value = store.getStateJson(id); return Array.isArray(value) ? value as T[] : []; };
+-const summaries = stateArray<RepairSummary>(sumsState);
++const summaries = withParents(stateArray<RepairSummary>(sumsState));
+ const records = stateArray<RepairRecord>(chunksState);
+ const storedResolutions = store.getStateJson(resolutionsState);
+ const resolutions = (storedResolutions != null && typeof storedResolutions === 'object' && !Array.isArray(storedResolutions) ? storedResolutions : {}) as Record<string, number>;
+diff --git a/scripts/scan-corrupt-memories.ts b/scripts/scan-corrupt-memories.ts
+index bfe354d6..dbd31c59 100644
+--- a/scripts/scan-corrupt-memories.ts
++++ b/scripts/scan-corrupt-memories.ts
+@@ -32,6 +32,7 @@
+ import { existsSync, writeFileSync } from 'node:fs';
+ import { JsStore } from '@animalabs/chronicle';
+ import type { SummaryEntry } from '../src/types/index.js';
++import { withParents } from '../src/strategies/summary-parents.js';
+ 
+ // ---------------------------------------------------------------------------
+ // Heuristics
+@@ -251,7 +252,7 @@ function main(): void {
+   const levelCounts = new Map<number, number>();
+ 
+   for (const stateId of summaryStates) {
+-    const value = store.getStateJson(stateId);
++    const value = withParents(store.getStateJson(stateId));
+     if (!Array.isArray(value)) continue;
+     const entries = (value as SummaryEntry[]).filter(
+       (raw) => raw && typeof raw.content === 'string',
+diff --git a/scripts/split-merge-quarantine.ts b/scripts/split-merge-quarantine.ts
+index 53e1999f..31ec3e65 100644
+--- a/scripts/split-merge-quarantine.ts
++++ b/scripts/split-merge-quarantine.ts
+@@ -3,6 +3,7 @@
+  * every source must still exist, be unparented, and be absent from the queue. */
+ 
+ import { JsStore } from '@animalabs/chronicle';
++import { withParents } from '../src/strategies/summary-parents.js';
+ 
+ interface SummaryEntry {
+   id: string;
+@@ -34,7 +35,7 @@ const queueState = `${namespace}/autobio:mergeQueue`;
+ const summariesState = `${namespace}/autobio:summaries`;
+ const rawQuarantine = store.getStateJson(quarantineState);
+ const rawQueue = store.getStateJson(queueState);
+-const rawSummaries = store.getStateJson(summariesState);
++const rawSummaries = withParents(store.getStateJson(summariesState));
+ if (!Array.isArray(rawQuarantine) || !Array.isArray(rawQueue) || !Array.isArray(rawSummaries)) {
+   console.error('FATAL: expected quarantine, queue, and summaries arrays');
+   store.close();
+diff --git a/src/index.ts b/src/index.ts
+index 0a03cbdc..5ffcce84 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -49,6 +49,7 @@ export { OverBudgetError, UncoveredDropError } from './adaptive/picker.js';
+ export type { OverBudgetClearedBy } from './adaptive/picker.js';
+ export { CompressionWithdrawn } from './compression-withdrawn.js';
+ export { StoreTopologyError, type TopologyViolation } from './strategies/autobiographical.js';
++export { withParents } from './strategies/summary-parents.js';
+ export { planTopologyRepair, type RepairPlan, type RepairInputs, type RepairOptions } from './repair/topology.js';
+ export type { OverBudgetDiagnostics, OverBudgetRawPin } from './adaptive/picker.js';
+ 
+diff --git a/src/strategies/autobiographical.ts b/src/strategies/autobiographical.ts
+index 638d28b4..3646fe4f 100644
+--- a/src/strategies/autobiographical.ts
++++ b/src/strategies/autobiographical.ts
+@@ -56,6 +56,7 @@ import {
+   hasSummaryText, isIdList, isReadableRange, loadedChunkRecords, releasedRecordsLine, releaseUnsummarizedRecords,
+   settleRepairLine, settleStoredSummaries, settlingRepaired, summaryIdCounterPast,
+ } from './settle-summaries.js';
++import { listGivesParent, withParents } from './summary-parents.js';
+ import { resolveEffectiveConfig, type ConfigLayer, type EffectiveConfigReport } from '../config-provenance.js';
+ import { selectKeeperL1s } from './keeper-selection.js';
+ import { answeredCallIndexes, splitMixedToolMessages, stripUnpairedToolBlocks } from '../normalize-tool-messages.js';
+@@ -3900,7 +3901,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+   /**
+    * Mark a chunk's record compressed, linking its L1. Resolves the log slot
+    * by ID against the persisted array — never by in-memory index (see
+-   * setMergedInto for the clobber this avoids).
++   * writeStoredSummary for the clobber this avoids).
+    */
+   protected markChunkRecordCompressed(recordId: string | undefined, summaryId: string): void {
+     if (!this.chunkPersistenceEnabled || !recordId) return;
+@@ -4071,7 +4072,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+         return Number.isFinite(n) && n >= max ? n + 1 : max;
+       }, 0);
+     }
+-    const summaries = this.store.getStateJson(this.summariesStateId);
++    const summaries = withParents(this.store.getStateJson(this.summariesStateId));
+     const loaded = Array.isArray(summaries) ? (summaries as unknown[]) : [];
+     const settled = settleStoredSummaries<SummaryEntry>(loaded, this.chunkRecords);
+     // The counter starts past every summary id the store holds, dropped ones
+@@ -4763,6 +4764,13 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+       );
+       entry.sourceRange = { first: ids[0]!, last: ids[ids.length - 1]! };
+     }
++    // Once a second summary lists a source, the list alone no longer gives its
++    // parent (withParents), so the source is stored with it first. A merge
++    // takes no source that has a parent, and writes nothing here.
++    if (entry.level > 1) for (const id of new Set(ids)) {
++      const source = this.summaryById(id);
++      if (source && getSummaryParentId(source) != null) this.writeStoredSummary(source, 'pushSummary', 'parent');
++    }
+     this.summaries.push(entry);
+     this.writeHeldState(this.summariesStateId, () => this.store?.appendToStateJson(this.summariesStateId, entry));
+   }
+@@ -4782,8 +4790,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+    * every compile.
+    */
+   /**
+-   * The persisted summary list, for callers that only read it, shared while the slot's head stays
+-   * where it was: one compression read the whole list several times
++   * The persisted summary list, for callers that only read it, each with its parent (withParents), shared while
++   * the slot's head stays where it was: one compression read the whole list several times
+    * (11-20 s of main-thread time in 8 minutes on a 276k-message resident).
+    * Only the newest copy is held, until this job ends. (A new WeakRef keeps every copy until then.)
+    * Callers must not mutate what it returns.
+@@ -4794,14 +4802,14 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+     if (!store) return undefined;
+     const heads = store as { stateHeadOffset?: (id: string) => number | null };
+     if (typeof heads.stateHeadOffset !== 'function') {
+-      return store.getStateJson(this.summariesStateId);
++      return withParents(store.getStateJson(this.summariesStateId));
+     }
+     const branch = store.currentBranch().id;
+     const head = heads.stateHeadOffset(this.summariesStateId) ?? -1;
+     const memo = this._persistedSummariesMemo;
+     if (memo?.store === store && memo.branch === branch && memo.head === head) return memo.value;
+     this._persistedSummariesMemo = null; // before the read, so the old copy can go
+-    const value = store.getStateJson(this.summariesStateId);
++    const value = withParents(store.getStateJson(this.summariesStateId));
+     this._persistedSummariesMemo = { store, branch, head, value };
+     setImmediate(() => { this._persistedSummariesMemo = null; });
+     return value;
+@@ -7703,11 +7711,20 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+     };
+   }
+ 
++  /**
++   * Give a summary its parent. The store has it already where the parent, in
++   * the store by now, is the one summary a level up that lists this one
++   * (withParents), as every merge's and every carry's is. Then nothing is
++   * written: the entry holds the summary's whole text, and would only repeat
++   * it. Any other parent is written on the entry.
++   */
+   protected setMergedInto(entry: SummaryEntry, mergedIntoId: string): void {
+     this.requireBranchMutation('setMergedInto');
+     // A load during the merge's call replaces the sources it was given: mark the copy held now.
+     const held = this.summaryById(entry.id) ?? entry;
++    const named = getSummaryParentId(held);
+     held.mergedInto = mergedIntoId;
++    if (named == null && listGivesParent(this.summaries, held, mergedIntoId)) return;
+     this.writeStoredSummary(held, 'setMergedInto', 'merge state');
+   }
+ 
+@@ -9384,7 +9401,8 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+    * held it as the store did (heldAsStoredAt) is alike, and isn't read:
+    * nothing has written it since. Only a state some other write moved, or
+    * one whose revision this instance doesn't know, is read and compared,
+-   * and one found alike keeps its revision for the next compare. The chunk
++   * and one found alike keeps its revision for the next compare. The
++   * summaries are compared with their parents (withParents). The chunk
+    * records are compared as the load keeps them (loadedChunkRecords), so a
+    * stored record the load leaves out, with no id or no rows, which no
+    * write of this instance's puts back, doesn't read as another writer's.
+@@ -9409,6 +9427,7 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+ 
+   /** A stored list as a load takes it up: without a chunk record that has no id or no rows, which it notes (recordsLeftOut). */
+   private asLoaded(stateId: string, stored: unknown): unknown {
++    if (stateId === this.summariesStateId) return withParents(stored ?? []);
+     if (stateId !== this.chunksStateId) return stored ?? [];
+     const records = loadedChunkRecords<ChunkRecord>(stored);
+     this.recordsLeftOut = Array.isArray(stored) && stored.length > records.length;
+@@ -16585,13 +16604,9 @@ export class AutobiographicalStrategy implements ResettableStrategy {
+       };
+       logNewSummaryId = newEntry.id;
+ 
+-      // Append the new merged entry first, then mark sources. Persist each
+-      // mergedInto edit individually so chronicle reflects the same shape as
+-      // the in-memory mirror. (If the process crashes mid-loop, restart sees
+-      // the new entry plus a partial set of marked sources, and the open makes
+-      // the new entry the parent of each unmarked one, as the one summary a
+-      // level up that lists it, unless another instance's merge lists it too:
+-      // see loadPersistedState.)
++      // The new entry is all a merge writes. It lists its sources, and that
++      // makes it their parent in the store (withParents), so a crash leaves
++      // the merge whole or not there at all.
+       this.pushSummary(newEntry);
+       for (const source of sources) {
+         this.setMergedInto(source, newEntry.id);
+diff --git a/src/strategies/summary-parents.ts b/src/strategies/summary-parents.ts
+new file mode 100644
+index 00000000..f827827e
+--- /dev/null
++++ b/src/strategies/summary-parents.ts
+@@ -0,0 +1,53 @@
++import { isIdList } from './settle-summaries.js';
++
++interface Listed {
++  id: string;
++  level: number;
++  sourceIds: readonly string[];
++  parentId?: string | null;
++  mergedInto?: string | null;
++}
++
++/**
++ * A stored list of summaries, each with its parent on it.
++ *
++ * A merge stores its new summary, which lists its sources, and leaves the
++ * sources as they are stored: writing one again, text and all, for its
++ * parent's name alone would repeat it. So a summary stored with no parent has
++ * the one a level up that lists it, where exactly one does. A parent that the
++ * entry names itself stands, as in a store an earlier version wrote. This is
++ * the rule by which a load repairs a missing pointer (settleStoredSummaries),
++ * so a version from before this one repairs such a store when it opens it.
++ *
++ * What it is given isn't changed. A value that isn't a list comes back as is.
++ */
++export function withParents<T>(stored: T): T {
++  if (!Array.isArray(stored)) return stored;
++  // By the level and id of the summary listed: its parent, or null where two list it.
++  const parents = new Map<string, string | null>();
++  for (const entry of stored as Array<Listed | null>) {
++    if (!entry || !(entry.level > 1) || !isIdList(entry.sourceIds)) continue;
++    for (const id of entry.sourceIds) {
++      const key = `${entry.level - 1} ${id}`;
++      const other = parents.get(key);
++      parents.set(key, other === undefined || other === entry.id ? entry.id : null);
++    }
++  }
++  if (parents.size === 0) return stored;
++  return (stored as Array<Listed | null>).map((entry) => {
++    if (!entry || entry.parentId != null || entry.mergedInto != null) return entry;
++    const parent = parents.get(`${entry.level} ${entry.id}`);
++    return parent ? { ...entry, mergedInto: parent } : entry;
++  }) as T;
++}
++
++/** Whether `summaries` alone give a child stored with no parent the parent `parentId` (withParents). */
++export function listGivesParent(summaries: readonly Listed[], child: Listed, parentId: string): boolean {
++  let given = false;
++  for (const summary of summaries) {
++    if (summary.level !== child.level + 1 || !isIdList(summary.sourceIds) || !summary.sourceIds.includes(child.id)) continue;
++    if (summary.id !== parentId) return false;
++    given = true;
++  }
++  return given;
++}
+diff --git a/test/parent-from-list.test.ts b/test/parent-from-list.test.ts
+new file mode 100644
+index 00000000..1e4db419
+--- /dev/null
++++ b/test/parent-from-list.test.ts
+@@ -0,0 +1,282 @@
++/**
++ * A merge stores its own summary and leaves its sources as they are stored:
++ * the store's list gives each summary its parent (withParents).
++ */
++
++import { describe, it, after } from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtempSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import type { JsStore } from '@animalabs/chronicle';
++import { AutobiographicalStrategy, ContextManager, withParents } from '../src/index.js';
++import type { SummaryEntry } from '../src/index.js';
++import { settleStoredSummaries, settlingRepaired } from '../src/strategies/settle-summaries.js';
++
++const SUMMARIES = 'default/autobio:summaries';
++
++const roots: string[] = [];
++after(() => {
++  for (const root of roots) rmSync(root, { recursive: true, force: true });
++});
++function storePath(): string {
++  const root = mkdtempSync(join(tmpdir(), 'cm-parent-from-list-'));
++  roots.push(root);
++  return join(root, 'store');
++}
++
++class Probe extends AutobiographicalStrategy {
++  constructor() {
++    super({ autoTickOnNewMessage: false, speculativeProduction: false });
++  }
++  get all(): SummaryEntry[] { return this.summaries; }
++  push(entry: SummaryEntry): void { this.pushSummary(entry); }
++  /** What a merge writes, in its order: the summary, then each source's parent. */
++  merge(id: string, level: number, sourceIds: string[], name = true): void {
++    const sources = sourceIds.map((source) => this.summaries.find((s) => s.id === source)!);
++    this.pushSummary(entryOf(id, level, sourceIds, { first: sources[0]!.sourceRange.first, last: sources.at(-1)!.sourceRange.last }));
++    if (name) for (const source of sources) this.setMergedInto(source, id);
++  }
++  mark(source: string, parent: string): void { this.setMergedInto(this.summaries.find((s) => s.id === source)!, parent); }
++  /** What a row that leaves the window does to the summary over it. */
++  letGo(id: string): void {
++    (this as unknown as { unfold(seeds: Set<string>, sourcesOf: () => undefined): unknown }).unfold(new Set([id]), () => undefined);
++  }
++  parentedInStore(ids: string[]): string[] {
++    return (this as unknown as { parentedMergeSources(s: SummaryEntry[]): string[] })
++      .parentedMergeSources(ids.map((id) => this.summaries.find((s) => s.id === id)!));
++  }
++  writtenElsewhere(): boolean {
++    const own = this as unknown as { heldAsStoredAt: Map<string, unknown>; storeWrittenElsewhere(): boolean };
++    own.heldAsStoredAt.clear(); // so that it reads and compares
++    return own.storeWrittenElsewhere();
++  }
++}
++
++function entryOf(id: string, level: number, sourceIds: string[], sourceRange = { first: sourceIds[0]!, last: sourceIds.at(-1)! }): SummaryEntry {
++  return { id, level, content: `memory ${id}`, tokens: 5, sourceLevel: level - 1, sourceIds, sourceRange, created: 0 } as SummaryEntry;
++}
++
++async function open(path: string): Promise<{ strategy: Probe; manager: ContextManager; store: JsStore; warned: string[] }> {
++  const strategy = new Probe();
++  const warned: string[] = [];
++  const real = console.error;
++  const realWarn = console.warn;
++  console.error = console.warn = (...args: unknown[]) => { warned.push(args.map(String).join(' ')); };
++  try {
++    const manager = await ContextManager.open({ path, strategy });
++    return { strategy, manager, store: manager.getStore(), warned };
++  } finally {
++    console.error = real;
++    console.warn = realWarn;
++  }
++}
++
++const parentsOf = (list: unknown) => Object.fromEntries((list as SummaryEntry[]).map((s) => [s.id, s.parentId ?? s.mergedInto ?? null]));
++const FOUR = { 'L1-0': 'L2-4', 'L1-1': 'L2-4', 'L1-2': 'L2-5', 'L1-3': 'L2-5', 'L2-4': 'L3-6', 'L2-5': 'L3-6', 'L3-6': null };
++
++/** Four L1s over eight messages, two L2s over them, one L3. */
++function build(strategy: Probe, manager: ContextManager): void {
++  const ids = Array.from({ length: 8 }, (_, i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
++  for (let n = 0; n < 4; n++) strategy.push(entryOf(`L1-${n}`, 1, ids.slice(2 * n, 2 * n + 2)));
++  strategy.merge('L2-4', 2, ['L1-0', 'L1-1']);
++  strategy.merge('L2-5', 2, ['L1-2', 'L1-3']);
++  strategy.merge('L3-6', 3, ['L2-4', 'L2-5']);
++}
++
++describe('a merge and its sources in the store', () => {
++  it('writes the new summary alone, and the parents are there after reopening without a write', async () => {
++    const path = storePath();
++    let { strategy, manager, store } = await open(path);
++    const edits: string[] = [];
++    const edit = store.editStateItem.bind(store);
++    store.editStateItem = (id: string, ...rest) => { edits.push(id); return edit(id, ...rest); };
++    build(strategy, manager);
++    assert.deepEqual(edits, [], 'no summary is stored again');
++    const stored = store.getStateJson(SUMMARIES) as SummaryEntry[];
++    assert.ok(stored.every((s) => s.mergedInto === undefined && s.parentId === undefined));
++    assert.deepEqual(parentsOf(strategy.all), FOUR, 'memory has them as before');
++    assert.deepEqual(parentsOf(withParents(stored)), FOUR);
++    assert.equal(strategy.writtenElsewhere(), false, 'the store says what memory does');
++    const head = store.stateHeadOffset(SUMMARIES);
++    await manager.close();
++
++    let warned: string[];
++    ({ strategy, manager, store, warned } = await open(path));
++    assert.deepEqual(parentsOf(strategy.all), FOUR);
++    assert.equal(store.stateHeadOffset(SUMMARIES), head, 'the open has nothing to repair');
++    assert.ok(!warned.some((line) => line.includes('repaired summary state')), warned.join('\n'));
++    await manager.close();
++  });
++
++  it('is whole after a crash between its summary and the marks on its sources', async () => {
++    const path = storePath();
++    let { strategy, manager } = await open(path);
++    const ids = Array.from({ length: 4 }, (_, i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
++    strategy.push(entryOf('L1-0', 1, ids.slice(0, 2)));
++    strategy.push(entryOf('L1-1', 1, ids.slice(2)));
++    strategy.merge('L2-2', 2, ['L1-0', 'L1-1'], false);
++    await manager.close();
++    ({ strategy, manager } = await open(path));
++    assert.deepEqual(parentsOf(strategy.all), { 'L1-0': 'L2-2', 'L1-1': 'L2-2', 'L2-2': null });
++    await manager.close();
++  });
++
++  it('is seen by another instance on the store, and at every earlier moment as it was then', async () => {
++    const path = storePath();
++    const { strategy, manager, store } = await open(path);
++    const ids = Array.from({ length: 4 }, (_, i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
++    strategy.push(entryOf('L1-0', 1, ids.slice(0, 2)));
++    strategy.push(entryOf('L1-1', 1, ids.slice(2)));
++    const before = store.currentSequence();
++    const other = new Probe();
++    const second = await ContextManager.open({ store, strategy: other });
++    assert.deepEqual(other.parentedInStore(['L1-0', 'L1-1']), [], 'premise: neither has a parent yet');
++    strategy.merge('L2-2', 2, ['L1-0', 'L1-1']);
++    assert.deepEqual(other.parentedInStore(['L1-0', 'L1-1']), ['L1-0', 'L1-1']);
++    assert.deepEqual(parentsOf(other.all), { 'L1-0': 'L2-2', 'L1-1': 'L2-2', 'L2-2': null }, 'and it takes the merge up');
++    assert.deepEqual(parentsOf(withParents(store.getStateJsonAt(SUMMARIES, before))), { 'L1-0': null, 'L1-1': null });
++    second.close();
++    await manager.close();
++  });
++
++  it('a second summary over a source leaves the source its parent, whether or not it takes it over', async () => {
++    for (const takesOver of [false, true]) {
++      const path = storePath();
++      let { strategy, manager, store } = await open(path);
++      const ids = Array.from({ length: 6 }, (_, i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
++      for (let n = 0; n < 3; n++) strategy.push(entryOf(`L1-${n}`, 1, ids.slice(2 * n, 2 * n + 2)));
++      strategy.merge('L2-3', 2, ['L1-0', 'L1-1']);
++      assert.deepEqual(parentsOf(store.getStateJson(SUMMARIES)), { 'L1-0': null, 'L1-1': null, 'L1-2': null, 'L2-3': null });
++      strategy.merge('L2-4', 2, ['L1-1', 'L1-2'], takesOver); // without its marks: a crash right after it
++      const parent = takesOver ? 'L2-4' : 'L2-3';
++      const stored = store.getStateJson(SUMMARIES) as SummaryEntry[];
++      assert.equal(stored[1]!.mergedInto, parent, 'two list L1-1, so it says itself which one is its parent');
++      assert.equal(stored[0]!.mergedInto, undefined);
++      assert.deepEqual(parentsOf(withParents(stored)), { 'L1-0': 'L2-3', 'L1-1': parent, 'L1-2': 'L2-4', 'L2-3': null, 'L2-4': null });
++      await manager.close();
++      // The load keeps the summary L1-1 names, and drops the other, as it did when every source named its parent.
++      ({ strategy, manager, store } = await open(path));
++      assert.deepEqual(parentsOf(strategy.all), takesOver
++        ? { 'L1-0': null, 'L1-1': 'L2-4', 'L1-2': 'L2-4', 'L2-4': null }
++        : { 'L1-0': 'L2-3', 'L1-1': 'L2-3', 'L1-2': null, 'L2-3': null });
++      await manager.close();
++    }
++  });
++
++  it('a parent that is not in the list is written on the source', async () => {
++    const path = storePath();
++    const { strategy, manager, store } = await open(path);
++    const id = manager.addMessage('user', [{ type: 'text', text: 'message' }]);
++    strategy.push(entryOf('L1-0', 1, [id]));
++    strategy.mark('L1-0', 'L2-9');
++    assert.deepEqual(parentsOf(store.getStateJson(SUMMARIES)), { 'L1-0': 'L2-9' });
++    await manager.close();
++  });
++
++  it('is undone on a branch from before it, where the sources merge anew, and stays on its own', async () => {
++    const path = storePath();
++    let { strategy, manager, store } = await open(path);
++    const ids = Array.from({ length: 4 }, (_, i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
++    strategy.push(entryOf('L1-0', 1, ids.slice(0, 2)));
++    strategy.push(entryOf('L1-1', 1, ids.slice(2)));
++    const last = manager.addMessage('user', [{ type: 'text', text: 'the last one before the merge' }]);
++    const main = manager.currentBranch().name;
++    strategy.merge('L2-2', 2, ['L1-0', 'L1-1']);
++    const merged = { 'L1-0': 'L2-2', 'L1-1': 'L2-2', 'L2-2': null };
++    const none = { 'L1-0': null, 'L1-1': null };
++
++    const back = manager.branchAt(last, 'before-the-merge');
++    await manager.switchBranch(back);
++    assert.deepEqual(parentsOf(strategy.all), none);
++    assert.deepEqual(parentsOf(withParents(store.getStateJson(SUMMARIES))), none);
++    assert.deepEqual(strategy.parentedInStore(['L1-0', 'L1-1']), [], 'both may merge again');
++    strategy.merge('L2-7', 2, ['L1-0', 'L1-1']);
++    await manager.switchBranch(main);
++    assert.deepEqual(parentsOf(strategy.all), merged);
++    await manager.close();
++
++    ({ strategy, manager, store } = await open(path));
++    assert.deepEqual(parentsOf(strategy.all), merged);
++    await manager.switchBranch(back);
++    assert.deepEqual(parentsOf(strategy.all), { 'L1-0': 'L2-7', 'L1-1': 'L2-7', 'L2-7': null });
++    await manager.close();
++  });
++
++  it('is undone where a summary is let go of: what it was made from has no parent', async () => {
++    const path = storePath();
++    let { strategy, manager, store } = await open(path);
++    build(strategy, manager);
++    strategy.letGo('L2-4');
++    const left = { 'L1-0': null, 'L1-1': null, 'L1-2': 'L2-5', 'L1-3': 'L2-5', 'L2-5': null };
++    assert.deepEqual(parentsOf(strategy.all), left);
++    assert.deepEqual(parentsOf(withParents(store.getStateJson(SUMMARIES))), left);
++    await manager.close();
++    ({ strategy, manager, store } = await open(path));
++    assert.deepEqual(parentsOf(strategy.all), left);
++    await manager.close();
++  });
++
++  it('a parent that the list does not give is written on the source', async () => {
++    const path = storePath();
++    const { strategy, manager, store } = await open(path);
++    const ids = Array.from({ length: 4 }, (_, i) => manager.addMessage('user', [{ type: 'text', text: `message ${i}` }]));
++    strategy.push(entryOf('L1-0', 1, ids.slice(0, 2)));
++    strategy.push(entryOf('L1-1', 1, ids.slice(2)));
++    strategy.merge('L3-2', 3, ['L1-0', 'L1-1']); // two levels up, as no merge writes one
++    assert.deepEqual(parentsOf(store.getStateJson(SUMMARIES)), { 'L1-0': 'L3-2', 'L1-1': 'L3-2', 'L3-2': null });
++    await manager.close();
++  });
++});
++
++describe('withParents', () => {
++  it('keeps a parent the entry names, and gives none where two list it, or one from another level', () => {
++    const named = { ...entryOf('L1-0', 1, ['1']), mergedInto: 'L2-9' };
++    const byParentId = { ...entryOf('L1-1', 1, ['2']), parentId: 'L2-9' };
++    const list = [
++      named, byParentId, entryOf('L1-2', 1, ['3']), entryOf('L1-3', 1, ['4']),
++      entryOf('L2-4', 2, ['L1-0', 'L1-1', 'L1-2']), entryOf('L2-5', 2, ['L1-2']), entryOf('L3-6', 3, ['L1-3']),
++    ];
++    const before = structuredClone(list);
++    const given = withParents(list);
++    assert.deepEqual(parentsOf(given), { 'L1-0': 'L2-9', 'L1-1': 'L2-9', 'L1-2': null, 'L1-3': null, 'L2-4': null, 'L2-5': null, 'L3-6': null });
++    assert.equal(given[0], named, 'an entry that needs nothing is the same object');
++    assert.deepEqual(list, before, 'what it is given stays');
++  });
++
++  it('takes two stored copies of a parent for one, and leaves what is no summary alone', () => {
++    const parent = entryOf('L2-1', 2, ['L1-0']);
++    const odd = [null, 7, 'text', { id: 'x' }, { id: 'L2-3', level: 2, sourceIds: 'none' }];
++    const given = withParents<unknown[]>([entryOf('L1-0', 1, ['L1-0']), parent, { ...parent }, ...odd]);
++    assert.equal((given[0] as SummaryEntry).mergedInto, 'L2-1');
++    assert.deepEqual(given.slice(3), odd);
++    for (const other of [null, undefined, { not: 'a list' }]) assert.equal(withParents(other), other);
++  });
++
++  it('gives a random pyramid the parents its merges set, as a load reads the stored ones', () => {
++    for (let seed = 1; seed <= 300; seed++) {
++      let state = seed * 2654435761 % 4294967296;
++      const below = (n: number) => { state = (state * 1664525 + 1013904223) % 4294967296; return Math.floor(state / 4294967296 * n); };
++      const marked: SummaryEntry[] = []; // as a store in the earlier form
++      let messages = 0;
++      for (let step = 0; step < 60; step++) {
++        const level = below(4);
++        const roots = marked.filter((s) => s.level === level && s.mergedInto === undefined).slice(0, 1 + below(5));
++        const id = `L${level + 1}-${marked.length}`;
++        if (level === 0) marked.push(entryOf(id, 1, [`m${messages++}`, `m${messages++}`]));
++        else if (roots.length > 0) {
++          marked.push(entryOf(id, level + 1, roots.map((s) => s.id), { first: roots[0]!.sourceRange.first, last: roots.at(-1)!.sourceRange.last }));
++          // Now and then an earlier version marked them, on the entry.
++          for (const root of roots) root.mergedInto = id;
++        }
++      }
++      const bare = marked.map(({ mergedInto, ...s }) => (below(4) === 0 && mergedInto !== undefined ? { ...s, mergedInto } : s)) as SummaryEntry[];
++      assert.deepEqual(withParents(bare), marked, `seed ${seed}`);
++      const [now, then] = [withParents(bare), marked].map((list) => settleStoredSummaries<SummaryEntry>(list, []));
++      assert.deepEqual(now!.summaries, then!.summaries, `seed ${seed}: loaded`);
++      assert.equal(settlingRepaired(now!), false, `seed ${seed}: nothing to repair`);
++      // An earlier version's load, which has only its own repair, comes to the same.
++      assert.deepEqual(settleStoredSummaries<SummaryEntry>(bare, []).summaries, marked, `seed ${seed}: in an earlier version`);
++    }
++  });
++});
