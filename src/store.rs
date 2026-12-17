@@ -3804,6 +3804,9 @@ impl Store {
     /// The features that a converted store names.
     pub(crate) const CONVERTED: u64 = FEATURE_PATCH | FEATURE_LIST;
 
+    /// The features that a store may name to be converted.
+    pub(crate) const CONVERTIBLE: u64 = Self::CONVERTED | FEATURE_APPEND_MANY;
+
     fn is_patched(&self, state_id: &str) -> bool {
         self.state.get_strategy(state_id).is_some_and(|strategy| strategy.is_patched())
     }

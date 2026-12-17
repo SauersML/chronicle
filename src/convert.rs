@@ -65,6 +65,7 @@ type Moved = HashMap<u64, u64>;
 /// `convert` to go on with. It takes no lock, so a process may go on writing
 /// `from`, and `convert` then copies only what it wrote since.
 pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
+    known_features(from)?;
     let _to = claim(to)?;
     copy_log(from, to, form).map(|(done, _)| done)
 }
@@ -76,7 +77,7 @@ pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
 /// on where it was.
 pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     let _from = lock(from)?;
-    let features = Store::verify_manifest(from)?;
+    let features = known_features(from)?;
     let _to = claim(to)?;
     let (done, moved) = copy_log(from, to, form)?;
     compare(from, to)?;
@@ -94,6 +95,17 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
         Store::write_manifest_features(to, features)?;
     }
     Ok(done)
+}
+
+/// The features that `store` names, where a copy keeps what each stands for.
+fn known_features(store: &Path) -> Result<u64> {
+    let features = Store::verify_manifest(store)?;
+    match features & !Store::CONVERTIBLE {
+        0 => Ok(features),
+        other => Err(StoreError::InvalidOperation(format!(
+            "the store uses format features that a copy wouldn't keep (bits {other:#x})"
+        ))),
+    }
 }
 
 /// Lock a store as `Store::open` does. A copy that nothing opened yet has no
@@ -557,6 +569,18 @@ mod tests {
         let StateOperation::Set(value) = &next else { unreachable!() };
         open(&patches).update_state("body", next.clone()).unwrap();
         assert!(open(&patches).get_state("body").unwrap().as_ref() == Some(value));
+    }
+
+    #[test]
+    fn a_store_with_an_unknown_feature_is_left_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let [from, to] = ["from", "to"].map(|name| dir.path().join(name));
+        drop(open(&from));
+        for bit in (0..64).filter(|bit| Store::CONVERTIBLE & 1 << bit == 0) {
+            Store::write_manifest_features(&from, 1 << bit).unwrap();
+            assert!(copy_records(&from, &to, Form::Whole).is_err() && convert(&from, &to, Form::Whole).is_err());
+            assert!(!to.exists());
+        }
     }
 
     #[test]
