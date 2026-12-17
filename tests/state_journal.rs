@@ -173,6 +173,99 @@ fn a_store_reads_as_its_twin_without_a_journal_after_every_kill() {
     assert!(wholes > 0);
 }
 
+/// A save syncs the log, then writes `state.bin` or a line of the journal,
+/// then `branches.bin`. A kill between any two of them, or in the middle of
+/// one, leaves each branch as it was before the change or after it.
+#[test]
+fn a_kill_at_any_step_of_a_save_leaves_each_branch_whole() {
+    type Change<'a> = &'a dyn Fn(&Store, usize);
+    let changes: [(&str, Change); 5] = [
+        ("branch", &|store, round| {
+            for n in 0..150 {
+                set(store, &format!("state-{n}"), &round.to_string());
+            }
+            store.create_branch(&format!("b{round}"), None).unwrap();
+        }),
+        ("register", &|store, round| register(store, &format!("new-{round}"), StateStrategy::Snapshot)),
+        ("update", &|store, round| {
+            set(store, "state-7", &format!("\"{round}\""));
+            store.checkpoint().unwrap();
+        }),
+        ("switch", &|store, round| {
+            store.switch_branch(&format!("b{round}")).unwrap();
+            set(store, "state-9", &format!("\"on b{round}\""));
+            store.switch_branch("main").unwrap();
+        }),
+        ("delete", &|store, round| {
+            if round >= 2 {
+                store.delete_branch(&format!("b{}", round - 2)).unwrap();
+            }
+        }),
+    ];
+    let values = |store: &Store| {
+        let branches = store.list_branches().into_iter();
+        let states = |id| [0, 7, 9, 149, 150, 299].map(|n| store.get_state_on(id, &format!("state-{n}")).unwrap());
+        branches.map(|branch| (branch.name, states(branch.id))).collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = journaled(&path, 300);
+    let (mut lines, mut wholes, mut images) = (0, 0, 0);
+    for round in 0..16 {
+        for (what, change) in changes {
+            let was = values(&store);
+            let before = killed(&path, &dir.path().join(format!("{what}-{round}")));
+            change(&store, round);
+            let now = values(&store);
+            // The log is synced first. The other files change in this order.
+            let steps: Vec<(&str, Vec<u8>)> = ["state.bin", "state.journal", "branches.bin"]
+                .into_iter()
+                .filter(|file| fs::read(before.join(file)).ok() != fs::read(path.join(file)).ok())
+                .map(|file| (file, read(&path, file)))
+                .collect();
+            let is_whole = steps.iter().any(|(file, _)| *file == "state.bin");
+            wholes += usize::from(is_whole);
+            lines += usize::from(!is_whole && steps.iter().any(|(file, _)| *file == "state.journal"));
+
+            for done in 0..=steps.len() {
+                for half in [false, true] {
+                    let what = format!("round {round}, {what}: {done} of {} steps, half of the next: {half}", steps.len());
+                    images += 1;
+                    let image = killed(&before, &dir.path().join(format!("image-{images}")));
+                    fs::copy(path.join("records.log"), image.join("records.log")).unwrap();
+                    for (file, bytes) in &steps[..done] {
+                        fs::write(image.join(file), bytes).unwrap();
+                    }
+                    match steps.get(done).filter(|_| half) {
+                        // The journal grows in place, unless its first line makes the file.
+                        Some(("state.journal", bytes)) if bytes.starts_with(&fs::read(before.join("state.journal")).unwrap_or_default()) => {
+                            let old = fs::metadata(before.join("state.journal")).map_or(0, |found| found.len() as usize);
+                            if old > 0 {
+                                fs::write(image.join("state.journal"), &bytes[..(old + bytes.len()) / 2]).unwrap();
+                            }
+                        }
+                        Some((_, bytes)) => {
+                            fs::write(image.join(".chronicle-checkpoint-1"), &bytes[..bytes.len() / 2]).unwrap();
+                        }
+                        None => {}
+                    }
+                    let opened = Store::open(config(&image)).unwrap_or_else(|error| panic!("{what}: {error}"));
+                    for (branch, found) in values(&opened) {
+                        let expected = now.get(&branch).or(was.get(&branch));
+                        assert_eq!(Some(&found), expected, "{what}: {branch}");
+                    }
+                    assert!(done < steps.len() || values(&opened) == now, "{what}");
+                    drop(opened);
+                    let again = Store::open(config(&image)).unwrap_or_else(|error| panic!("{what}, again: {error}"));
+                    assert_eq!(values(&again).len(), again.list_branches().len(), "{what}");
+                }
+            }
+        }
+    }
+    assert!(lines >= 20 && wholes >= 2, "{lines} lines and {wholes} whole files");
+}
+
 /// What the journal is for: a small change costs its own size, not that of
 /// all heads, and it isn't written again by an open or a close.
 #[test]
