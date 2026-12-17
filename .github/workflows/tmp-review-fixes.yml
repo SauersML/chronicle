@@ -1,0 +1,35 @@
+name: Temporary review fixes
+on:
+  push:
+    branches: [tmp/review-fixes]
+concurrency: { group: review-fixes, cancel-in-progress: true }
+permissions:
+  contents: read
+jobs:
+  # #105 and #106 (with #102) as one tree, with the fixes for their reviews.
+  suite:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, macos-latest] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22.12.0' }
+      - run: npm ci
+      - run: cargo test
+      - run: npx napi build --platform --features napi-bindings
+        if: ${{ !cancelled() }}
+      - run: npm test
+        if: ${{ !cancelled() }}
+      - run: node -e "console.log(require('fs').readFileSync('index.d.ts','utf8').match(/How many bytes[^]*?getBlobLen.*/)[0])"
+        if: ${{ !cancelled() }}
+  mutations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: python3 tmp-mutate.py
