@@ -1,49 +1,60 @@
-name: the common line, and the digits on 0.8.1 (throwaway)
+name: the parent's name from the list, and a finished agent's tables (throwaway)
 on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
 concurrency: { group: ts-changes, cancel-in-progress: false }
 jobs:
-  line:
+  one:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: { repository: SauersML/chronicle, ref: 0b97a236ebe295ba8fee28f4ea2302ef17d2e372, path: line, persist-credentials: false }
+        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: cm, persist-credentials: false }
       - uses: actions/checkout@v4
-        with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
+        with: { repository: anima-research/context-manager, ref: 0f4a3404c39f81ac902e755e45daaaecf4ba794c, path: base, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: anima-research/agent-framework, ref: da58b431049ca4a7858497bd790b416b510e64de, path: af, persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
-      - name: its Rust tests, one file at a time
-        working-directory: line
+      - if: '!cancelled()'
+        name: build with the change, and its types
+        working-directory: cm
+        run: |
+          git apply ../patches/context-manager.patch && npm ci > /dev/null && npx tsc --noEmit && echo "TYPES OK" && npm run build 2>&1 | tail -5
+      - if: '!cancelled()'
+        name: its own tests and those beside it
+        working-directory: cm
         run: |
           red=0
-          cargo test --lib > ../rust.log 2>&1 || { red=1; echo "RED lib"; }
-          for t in tests/*.rs; do cargo test --test $(basename $t .rs) > ../one.log 2>&1 && echo "green $t: $(grep -E '^test result' ../one.log | cut -c1-60)" || { red=1; echo "RED $t"; }; cat ../one.log >> ../rust.log; done
-          grep -E '^test .*FAILED|^error|^warning: (unused|function|method)' ../rust.log | cut -c1-300 | head -60 || true
-          sed -n '/^failures:/,/^test result/p' ../rust.log | cut -c1-400 | head -200
-          grep -E '^test result' ../rust.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
+          for t in parent-from-list summary-log-consistency stored-json held-lists-not-reread unfold-half-write on-retracted retraction-across-instances; do node dist/test/$t.test.js > ../one.log 2>&1 && echo "green $t" || { red=1; echo "RED $t"; }; grep -E '^# (tests|pass|fail)' ../one.log | tr '\n' ' '; echo; grep -E -A 12 '^ *not ok' ../one.log | cut -c1-240 | head -60; done
           exit $red
       - if: '!cancelled()'
-        name: its Node tests, every group
-        working-directory: line
+        name: how the log grows, without the change and with it
+        working-directory: cm
+        timeout-minutes: 20
         run: |
-          npm ci > /dev/null && npm run build:debug 2>&1 | tail -3
-          node -p "require('./package.json').scripts.test.replaceAll(' && ', '\n')" > ../groups.txt
-          red=0
-          while read -r t; do sh -c "$t" < /dev/null > ../node.log 2>&1 && echo "green: $t" | cut -c1-160 || { red=1; echo "RED: $t" | cut -c1-160; grep -nE '^ *not ok|Error|^ +(error|expected|actual): ' ../node.log | cut -c1-260 | head -40; tail -4 ../node.log | cut -c1-300; }; done < ../groups.txt
-          exit $red
+          (cd ../base && npm ci > /dev/null && npm run build > /dev/null)
+          cp ../patches/days.mjs days.mjs; cp days.mjs ../base
+          (cd ../base && node days.mjs before .); node days.mjs after .
       - if: '!cancelled()'
-        name: the digits on 0.8.1, with the switch and without
-        working-directory: ch
+        name: older versions read what it writes
+        working-directory: cm
+        timeout-minutes: 14
         run: |
-          git apply ../patches/chronicle.patch && npm ci > /dev/null
-          both() { grep -n '^serde_json' Cargo.toml; cargo test --test number_digits 2>&1 | grep -E -A 2 'panicked|^error|^test result' | cut -c1-300; npm run build:debug > /dev/null 2>&1; node --test tests/number-digits.test.mjs 2>&1 | grep -E '^not ok|^ok|^# (pass|fail)|error:|at .*number-digits' | cut -c1-300; }
-          cargo test --no-fail-fast > ../ch.log 2>&1 && echo "0.8.1 WITH THE SWITCH, RUST GREEN" || echo "0.8.1 WITH THE SWITCH, RUST RED"
-          sed -n '/^failures:/,/^test result/p' ../ch.log | cut -c1-400 | head -80
-          grep -E '^test result' ../ch.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
-          both
-          npm test > ../chnode.log 2>&1 && echo "0.8.1 WITH THE SWITCH, NODE GREEN" || echo "0.8.1 WITH THE SWITCH, NODE RED"
-          grep -E '^# (tests|pass|fail)' ../chnode.log || true
-          sed -i 's/, "float_roundtrip"//' Cargo.toml
-          both
+          cp ../patches/old-versions.mjs . && node old-versions.mjs
+      - if: '!cancelled()'
+        name: the whole suite
+        working-directory: cm
+        run: |
+          bash scripts/test-each-file.sh > ../suite.log 2>&1 && echo "SUITE GREEN" || { echo "SUITE RED"; red=1; }
+          awk '/^# tests /{t+=$3} /^# pass /{p+=$3} /^# fail /{f+=$3} END{print "suite: tests", t, "pass", p, "fail", f}' ../suite.log
+          grep -nE '^ *not ok|^::error|^ +(error|expected|actual): ' ../suite.log | cut -c1-300 | head -100 || true
+          exit ${red:-0}
+      - if: '!cancelled()'
+        name: a finished agent ends its tables
+        working-directory: af
+        run: |
+          git apply ../patches/agent-framework.patch && npm install > /dev/null && npm run build 2>&1 | tail -20 && npm run pretest 2>&1 | tail -5
+          node --test --test-force-exit --test-timeout=600000 dist/test/dendrite-lifecycle.test.js dist/test/dendrite-registry.test.js dist/test/usage-tracker.test.js > ../af.log 2>&1 && echo "AF GREEN" || { echo "AF RED"; red=1; }
+          grep -E '^# (tests|pass|fail)|^ *not ok|ends a finished|^ +(error|expected|actual): ' ../af.log | cut -c1-300 | head -60
+          exit ${red:-0}
