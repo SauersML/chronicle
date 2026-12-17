@@ -59,7 +59,7 @@ index 478b60a0..0cf55adf 100644
    }
  
 diff --git a/test/dendrite-lifecycle.test.ts b/test/dendrite-lifecycle.test.ts
-index e72ee9bb..3d5635a1 100644
+index e72ee9bb..3c0de696 100644
 --- a/test/dendrite-lifecycle.test.ts
 +++ b/test/dendrite-lifecycle.test.ts
 @@ -841,6 +841,35 @@ describe('Dendrite restart', () => {
@@ -78,10 +78,10 @@ index e72ee9bb..3d5635a1 100644
 +    } });
 +    const gates = new GateModule();
 +    framework = await process(gates);
-+    assert.deepEqual(calls, [], 'nothing has ended yet');
++    assert.equal(calls.length, 0, 'nothing has ended yet');
 +    framework.start();
 +    await blockedJob(framework, gates, 'job', workerSpec('job', { spawnedBy: 'mira' }));
-+    assert.deepEqual(calls, [], 'nor while it works');
++    assert.equal(calls.length, 0, 'nor while it works');
 +    failing = true;
 +    gates.release('job');
 +    await until(() => framework!.getAgentRecord('job')?.ended !== undefined, 'the job to end, whatever its tables do');

@@ -27,10 +27,10 @@ written.forEach((entry, i) => store.editStateItem('list', i, Buffer.from(JSON.st
 store.sync(); store.close();
 const compare = (read, what) => {
   const off = {};
-  let far = 0;
-  read.forEach((entry, i) => { const n = written[i].n; if (!Object.is(entry.n, n)) { off[entry.kind] = (off[entry.kind] ?? 0) + 1; far = Math.max(far, Math.abs(entry.n - n) / Math.abs(n)); } });
+  let [far, big] = [0, 0];
+  read.forEach((entry, i) => { const n = written[i].n; if (typeof entry.n === 'bigint') { big++; entry = { ...entry, n: Number(entry.n) }; } if (!Object.is(entry.n, n)) { off[entry.kind] = (off[entry.kind] ?? 0) + 1; far = Math.max(far, Math.abs(entry.n - n) / Math.abs(n)); } });
   const total = Object.values(off).reduce((a, b) => a + b, 0);
-  console.log(`${name}: ${what}: ${total} of ${read.length} differ${total ? `, at most by ${far.toExponential(1)} of the number; ${JSON.stringify(off)}` : ''}`);
+  console.log(`${name}: ${what}: ${total} of ${read.length} differ${total ? `, at most by ${far.toExponential(1)} of the number; ${JSON.stringify(off)}` : ''}${big ? `; ${big} whole numbers came as BigInt` : ''}`);
 };
 store = JsStore.openOrCreate({ path });
 compare(store.getStateJson('table'), 'table after a reopen');
@@ -44,7 +44,7 @@ store = JsStore.openOrCreate({ path });
 compare(JSON.parse(store.getState('list').toString()).slice(0, COUNT), 'list after new full copies, its bytes read by JavaScript');
 const whole = [2 ** 53, 2 ** 60, 2 ** 63, 1e19, 1e21, 1e300, -1e300];
 store.setStateJson('table', whole);
-console.log(`${name}: whole numbers ${JSON.stringify(whole)} come back as ${JSON.stringify(store.getStateJson('table'))}`);
+console.log(`${name}: whole numbers ${JSON.stringify(whole)} come back as ${store.getStateJson('table').map(String).join(', ')}`);
 // Reading time: a list of texts as a conversation has them, and one of numbers alone.
 const time = (id, value) => {
   store.registerState({ id, strategy: 'snapshot' });
