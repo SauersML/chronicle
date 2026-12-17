@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        target: [{"name": "the last record stops in its head, and zeros follow", "binary": 49674578954, "tests": "mkdir -p \"$RUNNER_TEMP/fw\" && (cd \"$RUNNER_TEMP/fw\" && npm pack --silent @animalabs/agent-framework@0.33.0 && tar xzf *.tgz && ls package/dist/src/record-journal.js)\nexport RECORD_JOURNAL=\"$RUNNER_TEMP/fw/package/dist/src/record-journal.js\"\nstep node tests/never-repeat/halfrecord.mjs --dir \"$RUNNER_TEMP/yard\" --tail tests/never-repeat/zerotail.py \"0.6.0=$(at 0.6.0)\" \"fewer=$(at fewer)\" \"0.8.1=$(at 0.8.1)\"\nstep yard kills --build \"$(at 0.6.0)\" --name 0.6.0 --kills 60 --rounds power --wide --journal --keep \"$RUNNER_TEMP/kept\" || true\nstep node tests/never-repeat/halfrecord.mjs --dir \"$RUNNER_TEMP/yard\" --tail tests/never-repeat/zerotail.py --kept \"$RUNNER_TEMP/kept\" --drive tests/never-repeat/drive.mjs \"0.6.0=$(at 0.6.0)\" \"fewer=$(at fewer)\" \"0.8.1=$(at 0.8.1)\"", "builds": ""}]
+        target: [{"name": "a writer like a host: power cuts of plain 0.6.0", "binary": 49674578954, "tests": "step yard kills --build \"$(at 0.6.0)\" --name 0.6.0 --kills 120 --rounds power --wide --journal --broken lonelog\nstep yard kills --build \"$(at 0.6.0)\" --name 0.6.0 --kills 300 --rounds power --wide --journal --beside \"$(at fewer)\" --keep \"$RUNNER_TEMP/kept\"", "builds": ""}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { persist-credentials: false }
