@@ -92,7 +92,11 @@ for (let at = 0; at < log.length;) {
   const size = log.readUInt32LE(at); at += 4; const from = at; at += size;
   at += 2 + 8 * log.readUInt16LE(at); at += 2 + 8 * log.readUInt16LE(at); at += 4;
   let name = type;
-  if (type === 'state_update') { const p = from + 1, c = log[p]; const n = (c & 0xe0) === 0xa0 ? c & 31 : c === 0xd9 ? log[p + 1] : 0; const s = p + (c === 0xd9 ? 2 : 1); name = n ? log.toString('utf8', s, s + n) : `? ${log.toString('latin1', from, from + 40)}`; }
+  if (type === 'state_update') {
+    const key = log.indexOf('state_id', from); if (key < 0 || key > from + 200) throw new Error(`no state's name: ${log.toString('latin1', from, from + 80)}`);
+    const p = key + 8, c = log[p], short = (c & 0xe0) === 0xa0; if (!short && c !== 0xd9) throw new Error(`a name that starts with ${c}`);
+    name = short ? log.toString('utf8', p + 1, p + 1 + (c & 31)) : log.toString('utf8', p + 2, p + 2 + log[p + 1]);
+  }
   records.push({ start, from, end: from + size, name });
 }
 const store = JsStore.open({ path: storePath });
