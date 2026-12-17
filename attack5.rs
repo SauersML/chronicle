@@ -6,7 +6,7 @@ use crate::records::RecordLog;
 use crate::state::{patch, StateManager};
 use crate::types::*;
 use crate::{Store, StoreConfig};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -920,7 +920,7 @@ fn headers_under_patches_that_name_records() {
     let dir = tempfile::TempDir::new().unwrap();
     let (names, written) = named_store(dir.path(), &mut Dice(800), 200);
     drop(open(&names));
-    crate::header::attack(&names, "patches that name records", &mut crate::header::Die(2), 100, usize::MAX, &|store, answers| {
+    crate::header::attack(&names, "patches that name records", &mut crate::header::Die(2), 100, usize::MAX, true, &|store, answers| {
         for body in &written {
             let read = catch_unwind(AssertUnwindSafe(|| store.get_state_at_record_on(body.branch, body.state, body.record)));
             let read = read.unwrap_or_else(|_| panic!("a panic while reading record {}", body.record.0));
@@ -935,7 +935,8 @@ fn headers_under_a_saved_index() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut die = crate::header::Die(1);
     let path = dir.path().join("store");
-    crate::header::history(&path, &mut die, 220);
+    // Registered before the first record, so that every record is of the new kind.
+    crate::header::history_after(&path, &mut die, 220, &|store| patches(store, "a body in patches"));
     let until = fs::metadata(path.join("records.log")).unwrap().len() as usize;
     {
         let store = open(&path);
@@ -945,7 +946,7 @@ fn headers_under_a_saved_index() {
         }
     }
     assert!(fs::metadata(path.join("records.idx")).is_ok_and(|file| file.len() > 0), "the premise: a saved index");
-    crate::header::attack(&path, "whole values, saved index", &mut die, 100, until, &|_, _| {});
+    crate::header::attack(&path, "whole values, saved index", &mut die, 100, until, true, &|_, _| {});
 }
 
 /// Read times alone: a body after 200 patches, with the index in memory and after the store was closed and opened again.
@@ -980,4 +981,148 @@ fn read_times() {
             );
         }
     }
+}
+
+fn patches(store: &Store, id: &str) {
+    store.register_state(StateRegistration { id: id.into(), strategy: StateStrategy::PatchFromLog, initial_value: None }).unwrap();
+}
+
+fn log_of(path: &Path) -> Vec<u8> {
+    fs::read(path.join("records.log")).unwrap()
+}
+
+/// Where the records' flags are.
+fn flags_of(bytes: &[u8]) -> Vec<usize> {
+    crate::header::starts(bytes).into_iter().map(|start| start + 5).collect()
+}
+
+/// `turns` patches and messages on a store that has such a state.
+fn patches_and_messages(store: &Store, die: &mut crate::header::Die, turns: usize) {
+    let branch = store.current_branch().id;
+    for n in 0..turns {
+        let mut value = store.get_state_on(branch, "a body in patches").unwrap().unwrap_or_default();
+        value.extend_from_slice(format!("{n} {:x} ", die.next()).repeat(9).as_bytes());
+        match n % 3 {
+            1 => drop(store.append(RecordInput::raw("message", value[..40].to_vec())).unwrap()),
+            _ => drop(store.update_state_on(branch, "a body in patches", StateOperation::Set(value)).unwrap()),
+        }
+    }
+}
+
+/// The first record of the new kind, right behind old ones: the open can't know there yet that the new kind has begun.
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn headers_where_the_new_kind_begins() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut die = crate::header::Die(3);
+    let at = |name: &str| dir.path().join(name);
+    crate::header::history(&at("old"), &mut die, 60);
+    copy_all(&at("old"), &at("mixed"));
+    let store = open(&at("mixed"));
+    patches(&store, "a body in patches");
+    store.sync().unwrap();
+    copy_all(&at("mixed"), &at("before the first"));
+    patches_and_messages(&store, &mut die, 1);
+    let log_with_one = log_of(&at("mixed"));
+    patches_and_messages(&store, &mut die, 45);
+    drop(store);
+
+    let log = log_of(&at("mixed"));
+    let flags = flags_of(&log);
+    let old = flags_of(&log_of(&at("old"))).len();
+    let kinds: Vec<u8> = flags.iter().map(|at| log[*at]).collect();
+    println!("ATTACK new kind: {} records, the first {old} written before the patches; flags then {:?}, from there {:?}", kinds.len(), distinct(&kinds[..old]), distinct(&kinds[old..]));
+    if kinds[old] == kinds[old - 1] {
+        assert!(!crate::header::strict(), "no record of a new kind");
+        println!("ATTACK new kind: this version has none");
+        return;
+    }
+    let bit = kinds[old] ^ kinds[old - 1];
+    assert_eq!(flags_of(&log_with_one).len(), old + 1);
+    use crate::header::{attack_records, Expect};
+    let covered = || Expect { covered: true, at_open: true };
+    attack_records(&at("mixed"), "the first new record", &mut die, 60, old..old + 1, covered(), &|_, _| {});
+    attack_records(&at("mixed"), "later new records", &mut die, 60, old + 1..kinds.len() - 1, covered(), &|_, _| {});
+    attack_records(&at("mixed"), "the last old record", &mut die, 60, old - 1..old, Expect { covered: false, at_open: true }, &|_, _| {});
+    attack_records(&at("mixed"), "other old records", &mut die, 60, 5..old - 1, Expect { covered: false, at_open: true }, &|_, _| {});
+
+    // `log`, with the state files of `from`: refused, or what it answers otherwise than `good`.
+    let opened = |from: &Path, log: &[u8], good: &Path| -> String {
+        let case = tempfile::TempDir::new().unwrap();
+        let hurt = case.path().join("store");
+        copy_all(from, &hurt);
+        fs::write(hurt.join("records.log"), log).unwrap();
+        match catch_unwind(AssertUnwindSafe(|| Store::open_or_create(StoreConfig { path: hurt.clone(), blob_cache_size: 10, create_if_missing: true }).map(|store| {
+            let cut = store.recovery().is_some_and(|report| report.dropped_bytes > 0);
+            let different = crate::header::compare(good, &store);
+            // The old store has no such state.
+            if from != at("old") {
+                let branch = store.current_branch().id;
+                patches_and_messages(&store, &mut crate::header::Die(9), 4);
+                let value = store.get_state_on(branch, "a body in patches").unwrap();
+                drop(store);
+                assert_eq!(open(&hurt).get_state_on(branch, "a body in patches").unwrap(), value, "written afterwards");
+            }
+            format!("opened, {}, against the undamaged one: {different}", if cut { "says that it cut" } else { "says nothing" })
+        }))) {
+            Err(_) => "PANIC".into(),
+            Ok(Err(error)) => format!("refused: {}", error.to_string().chars().filter(|c| !c.is_ascii_digit()).take(90).collect::<String>()),
+            Ok(Ok(text)) => text,
+        }
+    };
+    let count = |what: &str, outcomes: Vec<String>| {
+        let mut found = BTreeMap::<String, usize>::new();
+        outcomes.into_iter().for_each(|outcome| *found.entry(outcome).or_default() += 1);
+        println!("ATTACK new kind, {what}: {found:?}");
+        assert!(!found.contains_key("PANIC"), "{what}");
+        found
+    };
+    let with_flags = |log: &[u8], n: usize, value: u8| {
+        let mut log = log.to_vec();
+        let at = flags_of(&log)[n];
+        log[at] = value;
+        log
+    };
+
+    // Old stores whose flags bytes hold anything open today, also when the first patch has come since.
+    for (what, from, n) in [
+        ("an old store, any flags in a middle record", "old", old / 2),
+        ("an old store, any flags in its last record", "old", old - 1),
+        ("a mixed store, any flags in a middle old record", "mixed", old / 2),
+        ("a mixed store, any flags in the last old record", "mixed", old - 1),
+    ] {
+        let good = at(from);
+        let log = log_of(&good);
+        count(&format!("{what}, without the new bit"), (0..=255).filter(|value| value & bit == 0).map(|value| opened(&good, &with_flags(&log, n, value), &good)).collect());
+        count(&format!("{what}, with the new bit"), (0..=255).filter(|value| value & bit != 0).map(|value| opened(&good, &with_flags(&log, n, value), &good)).collect());
+    }
+    let others = |value: &u8| *value != kinds[old];
+    count("the first new record, any other flags", (0..=255).filter(others).map(|value| opened(&at("mixed"), &with_flags(&log, old, value), &at("mixed"))).collect());
+    count("a later new record, any other flags", (0..=255).filter(others).map(|value| opened(&at("mixed"), &with_flags(&log, old + 9, value), &at("mixed"))).collect());
+
+    // Two bytes: the first new record says that it is an old one, and another part of its header is damaged too.
+    count("the first new record without its bit, and one more byte", (0..200).map(|_| {
+        let mut hurt = with_flags(&log, old, kinds[old - 1]);
+        let start = flags[old] - 5;
+        hurt[start + 6 + die.below(32)] ^= 1 + die.below(255) as u8;
+        opened(&at("mixed"), &hurt, &at("mixed"))
+    }).collect());
+
+    // The crash: the first new record is the log's last, and the state files are from before it.
+    let (before, start) = (at("before the first"), flags[old] - 5);
+    let torn = count("the first new record is the last, cut anywhere", (start..log_with_one.len()).map(|end| opened(&before, &log_with_one[..end], &before)).collect());
+    let hurt = count("the first new record is the last, one byte damaged", (start..log_with_one.len()).map(|at| {
+        let mut log = log_with_one.clone();
+        log[at] ^= 1 + die.below(255) as u8;
+        opened(&before, &log, &before)
+    }).collect());
+    let whole = count("the first new record is the last, undamaged", vec![opened(&before, &log_with_one, &before)]);
+    assert!(torn.keys().chain(whole.keys()).all(|outcome| outcome.starts_with("opened")), "a crash that keeps the store shut");
+    if crate::header::strict() {
+        assert!(hurt.keys().all(|outcome| outcome.starts_with("opened, says that it cut")), "damage in the last record isn't cut");
+    }
+}
+
+fn distinct(values: &[u8]) -> BTreeSet<u8> {
+    values.iter().copied().collect()
 }

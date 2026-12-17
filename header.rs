@@ -89,7 +89,13 @@ fn open(path: &Path) -> crate::Result<Store> {
 
 /// Messages that name each other, a list, two states written whole, three branches. Closed as a host closes a store.
 pub(crate) fn history(path: &Path, die: &mut Die, turns: usize) {
+    history_after(path, die, turns, &|_| {});
+}
+
+/// With something done to the store before its first record.
+pub(crate) fn history_after(path: &Path, die: &mut Die, turns: usize, first: &dyn Fn(&Store)) {
     let store = open(path).unwrap();
+    first(&store);
     let list = StateStrategy::AppendLog { delta_snapshot_every: 5, full_snapshot_every: 4 };
     for (id, strategy) in [("body", StateStrategy::Snapshot), ("list", list), ("table", StateStrategy::Snapshot)] {
         store.register_state(StateRegistration { id: id.into(), strategy, initial_value: None }).unwrap();
@@ -306,10 +312,28 @@ struct Tally {
 }
 
 /// One damaged byte in one part of a record in the middle of the log, `each` times for every part. Records from `until` on stay out of it.
-pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until: usize, extra: &dyn Fn(&Store, &mut Answers)) {
+pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until: usize, covered: bool, extra: &dyn Fn(&Store, &mut Answers)) {
+    let starts = starts(&fs::read(store.join("records.log")).unwrap());
+    let middle = 10..starts.partition_point(|start| *start < until) - 10;
+    attack_records(store, what, die, each, middle, Expect { covered, at_open: until == usize::MAX }, extra);
+}
+
+pub(crate) struct Expect {
+    /// The checksum of these records covers all of them, in a version that has such a format.
+    pub(crate) covered: bool,
+    /// The open reads these records, so it's the open that has to refuse.
+    pub(crate) at_open: bool,
+}
+
+/// Whether this run is of a version whose new records have a checksum over all of them.
+pub(crate) fn strict() -> bool {
+    std::env::var("CHECKSUM_COVERS_ALL").is_ok_and(|on| on == "1")
+}
+
+/// The same for some records only, counted from 0.
+pub(crate) fn attack_records(store: &Path, what: &str, die: &mut Die, each: usize, middle: Range<usize>, expect: Expect, extra: &dyn Fn(&Store, &mut Answers)) {
     let bytes = fs::read(store.join("records.log")).unwrap();
     let starts = starts(&bytes);
-    let middle = 10..starts.partition_point(|start| *start < until) - 10;
     let dir = tempfile::TempDir::new().unwrap();
     let good = dir.path().join("good");
     copy_all(store, &good);
@@ -339,6 +363,9 @@ pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until
         let name = fields(&bytes, 0)[part].0;
         let (mut alone, mut with) = (0, 0);
         let mut done = 0;
+        if middle.clone().all(|n| fields(&bytes, starts[n]).swap_remove(part).1.is_empty()) {
+            continue;
+        }
         while done < each {
             let range = fields(&bytes, starts[middle.start + die.below(middle.len())]).swap_remove(part).1;
             if range.is_empty() {
@@ -379,9 +406,9 @@ pub(crate) fn attack(store: &Path, what: &str, die: &mut Die, each: usize, until
         if (3..6).contains(&part) {
             println!("ATTACK numbers, {what}, the same cases, {name}: of {each} the log alone shows {alone}, with branches.bin {with}");
         }
-        // For a format whose checksum covers the whole record. An open with a saved index doesn't read every record, so there an error will do.
-        let noticed = if until == usize::MAX { tally.refused } else { tally.refused + tally.says_so };
-        if std::env::var("CHECKSUM_COVERS_ALL").is_ok_and(|on| on == "1") && noticed < each {
+        // An open with a saved index doesn't read every record, so there an error will do.
+        let noticed = if expect.at_open { tally.refused } else { tally.refused + tally.says_so };
+        if expect.covered && strict() && noticed < each {
             missed.push(name);
         }
     }
@@ -395,7 +422,8 @@ fn whole_values() {
     let mut die = Die(1);
     let store = dir.path().join("store");
     history(&store, &mut die, 220);
-    attack(&store, "whole values", &mut die, 100, usize::MAX, &|_, _| {});
+    // Such a store never uses the new format, so that earlier releases can go on reading it.
+    attack(&store, "whole values", &mut die, 100, usize::MAX, false, &|_, _| {});
 }
 
 /// Do the numbers go up by one in stores that nothing damaged?
