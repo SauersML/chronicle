@@ -1014,6 +1014,7 @@ impl StateManager {
             Err(
                 error @ (StoreError::Io(_)
                 | StoreError::ChecksumMismatch { .. }
+                | StoreError::DamagedItem { .. }
                 | StoreError::InvalidFormat(_)),
             ) => return Err(error),
             Err(_) => (head.item_count, false),
@@ -1453,7 +1454,7 @@ impl StateManager {
             return Ok(vec![None; ordinals.len()]);
         };
         let exact = check.is_some_and(|check| check.exact);
-        let pick = |items: &StateItems| ordinals.iter().map(|&i| items.get(i)).collect();
+        let pick = |items: &StateItems| items.get_many(ordinals);
 
         let cache_key = format!("{}:{}", branch_id.0, state_id);
         if let Some(cached) = self.cached_items(&cache_key, head.head_offset) {

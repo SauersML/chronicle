@@ -356,11 +356,49 @@ fn damage_where_a_place_points_is_an_error() {
     file.seek(SeekFrom::Start(at as u64)).unwrap();
     file.write_all(&[log[at] ^ 1]).unwrap();
 
-    assert!(matches!(store.get_state("s"), Err(StoreError::ChecksumMismatch { .. })));
+    let refused = store.get_state("s").unwrap_err();
+    assert!(matches!(refused, StoreError::DamagedItem { index: 98, .. }), "{refused}");
     assert_eq!(store.get_state_item("s", 97).unwrap().unwrap(), item(97).into_bytes());
-    let items: Vec<String> = (0..100).map(item).collect();
+    let mut items: Vec<String> = (0..100).map(item).collect();
+    items.remove(98);
+    assert_eq!(store.get_undamaged_items("s").unwrap().unwrap(), (list(&items), vec![98]));
+    items.insert(98, item(98));
     write(&store, StateOperation::Set(list(&items)));
     check_readers(&store, &list(&items), "set again");
+}
+
+/// Damage to a table that a later copy names loses the items it names, and
+/// no others.
+#[test]
+fn damage_to_a_table_loses_only_its_items() {
+    let dir = TempDir::new().unwrap();
+    let store = create(dir.path(), StateStrategy::List);
+    append(&store, 0..5000);
+    let copy = store.compact_state("s").unwrap().unwrap();
+    append(&store, 5000..5003);
+    store.compact_state("s").unwrap();
+    store.sync().unwrap();
+    let StateOperation::List(copy) = stored(&store, &copy).operation else { panic!("not a copy") };
+    store.clear_state_caches();
+    let path = dir.path().join("records.log");
+    let log = std::fs::read(&path).unwrap();
+    // In the third of its five tables.
+    let at = log.windows(copy.tables.len()).position(|bytes| bytes == copy.tables).unwrap() + copy.tables.len() / 2;
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(at as u64)).unwrap();
+    file.write_all(&[log[at] ^ 1]).unwrap();
+
+    let refused = store.get_state("s").unwrap_err();
+    assert!(matches!(refused, StoreError::DamagedItem { index: 2048, .. }), "{refused}");
+    let (left, damaged) = store.get_undamaged_items("s").unwrap().unwrap();
+    assert_eq!(damaged, (2048..3072).collect::<Vec<_>>());
+    assert!(left == list(&(0..2048).chain(3072..5003).map(item).collect::<Vec<_>>()));
+    let some = store.get_state_items_by_ordinal("s", &[4999, 0, 9999, 3072, 0]).unwrap();
+    let expected = [Some(4999), Some(0), None, Some(3072), Some(0)].map(|n| n.map(|n| item(n).into_bytes()));
+    assert_eq!(some, expected);
+    // What is left can be written as the list, and is one again.
+    write(&store, StateOperation::Set(left.clone()));
+    assert!(value(&store) == left);
 }
 
 /// Releases that can't read a place must refuse the store, so its MANIFEST

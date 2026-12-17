@@ -68,6 +68,11 @@ pub enum StoreError {
     #[error("Checksum mismatch{}: expected {expected}, got {got}", record_at(.offset))]
     ChecksumMismatch { expected: u32, got: u32, offset: Option<u64> },
 
+    /// An item of a list that the log no longer holds as it was written. The
+    /// list's other items still read (`Store::get_undamaged_items`).
+    #[error("Item {index} of the list is damaged: records.log has changed at offset {offset} since it was written")]
+    DamagedItem { index: usize, offset: u64 },
+
     #[error("Hash mismatch: expected {expected}, got {got}")]
     HashMismatch { expected: Hash, got: Hash },
 
@@ -180,8 +185,8 @@ pub enum ErrorCode {
     /// `storeBlobAsync`), it's also the code when the blob's file is
     /// damaged, or a chunk it names is missing, damaged or holds other bytes.
     InvalidFormat,
-    /// A record, or a blob stored whole, read from its file doesn't match its
-    /// checksum. (A chunked blob's file or chunk that doesn't is
+    /// A record, an item of a list, or a blob stored whole, read from its file
+    /// doesn't match its checksum. (A chunked blob's file or chunk that doesn't is
     /// `InvalidFormat`.)
     ChecksumMismatch,
     /// A blob's bytes don't match the hash they're stored under.
@@ -265,7 +270,7 @@ impl StoreError {
             StoreError::Locked => ErrorCode::Locked,
             StoreError::NotInitialized => ErrorCode::NotInitialized,
             StoreError::InvalidFormat(_) => ErrorCode::InvalidFormat,
-            StoreError::ChecksumMismatch { .. } => ErrorCode::ChecksumMismatch,
+            StoreError::ChecksumMismatch { .. } | StoreError::DamagedItem { .. } => ErrorCode::ChecksumMismatch,
             StoreError::HashMismatch { .. } => ErrorCode::HashMismatch,
             StoreError::Transaction(_) => ErrorCode::Transaction,
             StoreError::InvalidOperation(_) => ErrorCode::InvalidOperation,
@@ -321,6 +326,7 @@ mod tests {
                 },
                 "ChecksumMismatch",
             ),
+            (StoreError::DamagedItem { index: 3, offset: 9 }, "ChecksumMismatch"),
             (
                 StoreError::HashMismatch {
                     expected: hash,
