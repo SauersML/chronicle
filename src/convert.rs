@@ -554,8 +554,9 @@ mod tests {
                 store.update_state("table", json(&table)).unwrap();
             }
         }
-        // As a release that writes such steps goes on after one that lost its
-        // place in a crash and gave an ID twice.
+        // As a release that writes such steps would. One ID is given to two
+        // records, which no release does in a log that opens: the store and
+        // the converter must take the same one, the later.
         let mut entries: Vec<(RecordId, usize, Vec<u8>)> = Vec::new();
         let mut twice = None;
         rewrite(&plain, &names, false, |record, update| {
@@ -564,6 +565,8 @@ mod tests {
             }
             if record.payload == second.as_bytes() {
                 record.id = twice.unwrap();
+                // The index expects the IDs of each type to rise.
+                record.record_type = "note".into();
                 entries.retain(|(id, ..)| *id != record.id);
             }
             if let Some(StateUpdateRecord { operation: StateOperation::Patch(patch), .. }) = update {
