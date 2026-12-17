@@ -9,16 +9,16 @@ nothing in the store shows any more that something was there, so this has to loo
 
 First line, and exit code:
     NOTHING MISSING      0
-    N RECORDS MISSING    1   (or RECORDS MISSING, where only state.bin knows of them and nothing says how many)
+    N RECORDS MISSING    1   (AT LEAST N, where the last record can't be judged; RECORDS MISSING without a number, where only
+                             state.bin knows of them)
     DON'T KNOW           2   (a file can't be read, damage with whole records behind it, or an empty last record that
                              branches.bin counts: an earlier open may have taken it over, promised or not)
-Looks at records only, not at the files in blobs/. Prints numbers and times, never a name or a content. Everything from the last save of state.bin on, at least the last 256 MB,
-is checked against its checksums; further up only the frame of each record is read.
+Checks every record against its checksum, as an open does. Looks at records only, not at the files in blobs/. Prints numbers and
+times, never a name or a content.
 """
 import os, struct, sys, time, zlib
 
 NUMBERS = {0xCA: '>f', 0xCB: '>d', 0xCC: '>B', 0xCD: '>H', 0xCE: '>I', 0xCF: '>Q', 0xD0: '>b', 0xD1: '>h', 0xD2: '>i', 0xD3: '>q'}
-TAIL = 256 << 20
 
 
 def unpack(b, i=0):
@@ -76,22 +76,20 @@ class Log:
             if len(self.data) < n: raise EOFError
         return self.data[at - self.at:at - self.at + n]
 
-    def record(self, at, check):
+    def record(self, at):
         """(id, sequence, branch, time, end, encoding if it's empty, else None) of the record at `at`; raises if there's no whole one."""
         head = self.get(at, 40)
         if head[:5] != b'REC\0\1': raise ValueError('no record begins here')
         ident, sequence, branch, when = struct.unpack('<QQQq', head[6:38])
         body = at + 40 + struct.unpack('<H', head[38:40])[0] + 5
         kind, n = struct.unpack('<BI', self.get(body - 5, 5))
-        if kind > 2: raise ValueError('no such encoding')
         end = body + n
         for _ in range(2): end += 2 + 8 * struct.unpack('<H', self.get(end, 2))[0]
         checksum = struct.unpack('<I', self.get(end, 4))[0]
-        if check:
-            crc = 0
-            for i in range(body, body + n, 1 << 20): crc = zlib.crc32(self.get(i, min(1 << 20, body + n - i)), crc)
-            if crc != checksum: raise ValueError('checksum')
-        return ident, sequence, branch, when, end + 4, None if n or checksum else kind
+        crc = 0
+        for i in range(body, body + n, 1 << 20): crc = zlib.crc32(self.get(i, min(1 << 20, body + n - i)), crc)
+        if crc != checksum: raise ValueError('checksum')
+        return ident, sequence, branch, when, end + 4, None if n else min(kind, 2)  # chronicle takes any other encoding for raw
 
     def whole_after(self, at, newest):
         """Does a whole record newer than all before it begin behind `at`? Then an open refuses and cuts nothing."""
@@ -100,7 +98,7 @@ class Log:
             i = piece.find(b'REC\0')
             while i >= 0:
                 try:
-                    if self.record(at + i, True)[0] > newest: return True
+                    if self.record(at + i)[0] > newest: return True
                 except (ValueError, EOFError): pass
                 i = piece.find(b'REC\0', i + 1)
             at += 1 << 20
@@ -119,11 +117,10 @@ def compare(store):
     heads = [h[0] for _, h in saved(path, b'STI\0', 2, 0)[0]] if os.path.exists(path) else []
     log = Log(os.path.join(store, 'records.log'))
     last_head = max(heads, default=-1)
-    check_from = min(max(last_head, 0), max(0, log.size - TAIL))
     at, many, newest, last, hollow, notes = 0, 0, 0, {}, 0, []
     final = None  # the last record: where it begins, itself, and what its branch had before it
     while at < log.size:
-        try: record = log.record(at, at >= check_from)
+        try: record = log.record(at)
         except (ValueError, EOFError): break
         final = at, record, last.get(record[2])
         if record[1] > last.get(record[2], (0, 0))[0]: last[record[2]] = record[1], record[3]
@@ -158,7 +155,7 @@ def compare(store):
     read = f'{many} whole records, {len(branches)} branches'
     if last_head >= opens_to: notes.append('state.bin names a record that is missing, so an open refuses this store. Leave it as it is.')
     if lost:
-        first = f'{sum(gone for _, gone, _ in lost)} RECORDS MISSING since {stamp(min(when for when, _, _ in lost))}. They had been reported as saved. ({read})'
+        first = f'{"AT LEAST " * bool(doubt)}{sum(gone for _, gone, _ in lost)} RECORDS MISSING since {stamp(min(when for when, _, _ in lost))}. They had been reported as saved. ({read})'
         return 1, [first] + [f'branch {number}: the last {gone}, after {stamp(when)}' for when, gone, number in lost] + notes
     if last_head >= at: return 1, [f'RECORDS MISSING, and nothing says how many. ({read})'] + notes
     if doubt: return 2, [f"DON'T KNOW: the last record is empty, and branches.bin counts it. Nothing tells whether it had been saved with a content. ({read})"] + notes

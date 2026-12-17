@@ -93,8 +93,9 @@ function record(processes, fail) {
 function cut({ room, store, acks, parts }, modes, less = () => true) {
   const before = parts.slice(0, -1).flat(), last = parts.at(-1).filter(less), images = [], lines = [];
   let torn = false, i = 0;
-  const from = before.filter(call => !(call.name === 'write' && nameIn(call) === acks)).length;
-  let seen = 0;
+  // Only calls that touch the store count, so the earlier processes are followed once alone.
+  let from = 0, seen = 0;
+  follow(before, { root: store, acks, line: () => {}, at: () => from++ });
   follow([...before, ...last], { root: store, acks, line: line => { lines.push(line); if (line === 't') torn = true; }, at: disk => {
     if (seen++ < from) return;
     for (const mode of modes) {

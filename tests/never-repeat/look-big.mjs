@@ -89,7 +89,7 @@ const CASES = [
   ['the front of the last promised record, a hole, then its own rest, and nothing after it', { from: end(1).named, rest: end(1).end }, 1],
   ['a page of zeros in a content, 100 MB before the end', { page: page(before(100e6).at + 100) }, 2],
   ['a page of zeros over the front of a record, 1 GB before the end', { page: page(before(1e9).at) - 4096 + (page(before(1e9).at) - before(1e9).at < 40 ? 4096 : 0) }, 2],
-  ['a page of zeros in a content, 1 GB before the end, long since saved', { page: page(before(1e9).at + 100), limit: true }, 2],
+  ['a page of zeros in a content, 1 GB before the end, long since saved', { page: page(before(1e9).at + 100) }, 2],
   ['cut off 200 MB before the end, before the last save of state.bin', cut(before(200e6).at + 500), 1],
 ];
 for (const [what, damage, want] of CASES) {
@@ -100,8 +100,8 @@ for (const [what, damage, want] of CASES) {
   if (what.endsWith('nothing read before')) say(`the system's memory of files is emptied: ${run('sudo', ['-n', 'sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches']).status === 0}`);
   const said = ask(store), lost = want === 1 ? promised.filter(one => one.end > from).length : 0;
   const right = said.code === want && (want !== 1 || said.number === lost) && !said.changed;
-  if (!right && !damage?.limit) wrong++;
-  say(`${right ? 'right' : damage?.limit ? 'BEYOND ITS LIMIT' : 'WRONG'}: ${what}${lost ? ` (${lost} promised ones)` : ''}: ${said.wall} s, ${said.busy} s of computing, ${said.most} MB of memory | ${said.text}${said.changed ? ' | IT CHANGED SOMETHING' : ''}`);
+  if (!right) wrong++;
+  say(`${right ? 'right' : 'WRONG'}: ${what}${lost ? ` (${lost} promised ones)` : ''}: ${said.wall} s, ${said.busy} s of computing, ${said.most} MB of memory | ${said.text}${said.changed ? ' | IT CHANGED SOMETHING' : ''}`);
   say(`       the build: ${run(process.execPath, [me, '--open', o.build, store]).stdout.trim()}`);
   if (damage) put(kept, base); else if (statSync(log).size !== full) throw new Error('premise: an open of the whole store changed the length of its log');
   for (const name of SIDE) copyFileSync(join(side, name), join(store, name));
