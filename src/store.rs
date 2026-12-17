@@ -492,10 +492,19 @@ impl Store {
         Self::refuse_a_lost_log(&config.path)?;
 
         // Open components
-        let log = Arc::new(RecordLog::open(config.path.join("records.log"))?);
         let mut state = StateManager::load(config.path.join("state.bin"))?;
         let branches = BranchManager::load(config.path.join("branches.bin"))?;
+        let log_path = config.path.join("records.log");
+        let mut missing_saved = None;
+        let log = RecordLog::open_checked(&log_path, RecordLog::DEFAULT_SYNC_INTERVAL, |log_end, newest| {
+            missing_saved = Self::missing_records(&log_path, &branches, &state, log_end, newest)?;
+            Ok(())
+        })?;
+        let log = Arc::new(log);
         Self::refuse_an_emptied_log(&config.path, &log, &state)?;
+        if log.size() == 0 && missing_saved.is_none() {
+            missing_saved = Self::missing_records(&log_path, &branches, &state, 0, log.max_sequences())?;
+        }
         let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
         blobs.remove_staging_files();
 
@@ -529,10 +538,6 @@ impl Store {
         if let Some(id) = state.max_branch_id() {
             branches.reserve_id_after(id)?;
         }
-
-        // Fail loudly if state metadata points past the (possibly truncated)
-        // valid log — its offsets would otherwise dereference to garbage.
-        state.validate_offsets(log.size())?;
 
         // Surface any torn-tail recovery the log performed on open.
         if let Some(rec) = log.recovery() {
@@ -656,11 +661,13 @@ impl Store {
                 unregistered_states,
                 undecodable_state_updates: undecodable,
                 updates_on_missing_branches: on_missing_branches,
+                missing: missing_saved,
                 ..torn.clone()
             }),
             None if !unregistered_states.is_empty()
                 || undecodable > 0
-                || on_missing_branches > 0 =>
+                || on_missing_branches > 0
+                || missing_saved.is_some() =>
             {
                 Some(RecoveryReport {
                     truncated_at: log.size(),
@@ -669,6 +676,7 @@ impl Store {
                     unregistered_states,
                     undecodable_state_updates: undecodable,
                     updates_on_missing_branches: on_missing_branches,
+                    missing: missing_saved,
                 })
             }
             None => None,
@@ -3913,6 +3921,85 @@ impl Store {
         )))
     }
 
+    /// One sentence on the saved records that the log lacks, if any are
+    /// missing. `branches.bin` and `state.bin` are saved only once the log is
+    /// synced, so it held every record they name. The open asks before it cuts
+    /// off a torn tail, which can be what is left of one. Refuses when a head
+    /// in `state.bin` points at one, and otherwise keeps a copy of that tail.
+    fn missing_records(
+        log: &Path,
+        branches: &BranchManager,
+        state: &StateManager,
+        log_end: u64,
+        newest: &std::collections::HashMap<BranchId, Sequence>,
+    ) -> Result<Option<String>> {
+        let mut missing: Vec<_> = branches
+            .list_branches()
+            .into_iter()
+            .filter_map(|branch| {
+                let held = newest.get(&branch.id).copied().max(branch.branch_point).map_or(0, |held| held.0);
+                let lost = branch.head.0.checked_sub(held).filter(|lost| *lost > 0)?;
+                Some(format!("the last {lost} of branch '{}', after its sequence {held}", branch.name))
+            })
+            .collect();
+        let heads = state.validate_offsets(log_end);
+        let named = match &heads {
+            Ok(()) if missing.is_empty() => return Ok(None),
+            // `branches.bin` is older than they are, so nothing says how many.
+            Err(StoreError::Corruption(head)) if missing.is_empty() => head.clone(),
+            _ => {
+                missing.sort();
+                missing.join("; ")
+            }
+        };
+        let missing = format!("{} lacks records that a sync had saved: {named}", log.display());
+        if heads.is_err() {
+            return Err(StoreError::Corruption(format!(
+                "{missing}. This open cut nothing off the log. If this is a copy made while a program had the store open, copy it again as \"Copying a store\" in Chronicle's README says. Otherwise put the whole store back from a backup, or see \"Missing saved records\" there for opening it with what the log still holds"
+            )));
+        }
+        let left = match Self::keep_log_end(log, log_end) {
+            Ok(Some(kept)) => format!("what was left of them is in {}", kept.display()),
+            Ok(None) => "the log holds nothing more of them".to_string(),
+            Err(error) => format!("what was left of them couldn't be kept: {error}"),
+        };
+        tracing::warn!("{missing}; {left}");
+        Ok(Some(format!("{missing}; {left}")))
+    }
+
+    /// Copy the log from `log_end` on, if anything is there, to a new file
+    /// beside it.
+    fn keep_log_end(log: &Path, log_end: u64) -> std::io::Result<Option<PathBuf>> {
+        use std::io::{Seek, SeekFrom};
+        let mut from = File::open(log)?;
+        if from.seek(SeekFrom::End(0))? <= log_end {
+            return Ok(None);
+        }
+        from.seek(SeekFrom::Start(log_end))?;
+        let permissions = from.metadata()?.permissions();
+        let mut number = 1;
+        let (kept, mut to) = loop {
+            let kept = log.with_file_name(format!("records.log.cut-{log_end}-{number}"));
+            match OpenOptions::new().write(true).create_new(true).open(&kept) {
+                Ok(to) => break (kept, to),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                Err(error) => return Err(error),
+            }
+        };
+        let copied = to
+            .set_permissions(permissions)
+            .and_then(|()| std::io::copy(&mut from, &mut to))
+            .and_then(|_| to.sync_all());
+        if let Err(error) = copied {
+            // Half a copy would look like a whole one.
+            let _ = std::fs::remove_file(&kept);
+            return Err(error);
+        }
+        #[cfg(unix)]
+        crate::atomic_file::sync_directory_of(&kept)?;
+        Ok(Some(kept))
+    }
+
     fn refuse_an_emptied_log(path: &Path, log: &RecordLog, state: &StateManager) -> Result<()> {
         if log.size() > 0 || log.recovery().is_some() || state.checkpoint_offset().is_none() {
             return Ok(());
@@ -6545,7 +6632,7 @@ mod tests {
     }
 
     // What a checkpoint published past records the disk lost would meet: a
-    // log whose torn tail open truncates, behind a head in state.bin.
+    // log that ends in a torn record, behind a head in state.bin.
     #[test]
     fn a_checkpoint_past_the_logs_valid_end_refuses_open() {
         let dir = TempDir::new().unwrap();
@@ -6576,7 +6663,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, StoreError::Corruption(_)), "{error:?}");
-        assert!(error.to_string().contains("newer than the durable log"), "{error}");
+        assert!(error.to_string().contains("the last 1 of branch 'main', after its sequence 2. "), "{error}");
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), len - 5, "the torn record stays");
     }
 
     fn run_fsync_failure_child(config: &StoreConfig, writes: &str, failures: &str) {

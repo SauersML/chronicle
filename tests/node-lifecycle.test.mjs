@@ -212,6 +212,7 @@ test('A copy with a torn tail recovers at its own path while the resident stays 
   const copy = keep(JsStore.open({ path: copyPath }));
   const report = copy.recovery();
   assert.deepEqual([report?.droppedBytes > 0, report?.validRecords], [true, 1]);
+  assert.match(report.missing, /the last 1 of branch 'main', after its sequence 1; what was left of them is in /);
   assert.deepEqual([copy.getRecord(first.id)?.id, copy.getRecord(last.id)], [first.id, null]);
   assert.deepEqual(copy.getRecordIdsByType('journal'), [first.id]);
 

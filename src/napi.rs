@@ -302,6 +302,10 @@ pub struct JsRecoveryReport {
     /// checkpoint doesn't hold, which open didn't replay, since nothing can
     /// read that branch: an earlier release saved a branch only at sync.
     pub updates_on_missing_branches: i64,
+    /// One sentence on the records that a sync had saved and the log lacks:
+    /// how many on which branch, and where what was left of them is kept.
+    /// Absent when none are missing.
+    pub missing: Option<String>,
 }
 
 /// A state whose updates `open` replayed without a registration.
@@ -834,6 +838,7 @@ impl JsStore {
                 .collect(),
             undecodable_state_updates: r.undecodable_state_updates as i64,
             updates_on_missing_branches: r.updates_on_missing_branches as i64,
+            missing: r.missing,
         }))
     }
 
