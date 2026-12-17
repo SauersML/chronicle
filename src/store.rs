@@ -492,10 +492,19 @@ impl Store {
         Self::refuse_a_lost_log(&config.path)?;
 
         // Open components
-        let log = Arc::new(RecordLog::open(config.path.join("records.log"))?);
         let mut state = StateManager::load(config.path.join("state.bin"))?;
         let branches = BranchManager::load(config.path.join("branches.bin"))?;
+        let log_path = config.path.join("records.log");
+        let mut missing_saved = None;
+        let log = RecordLog::open_checked(&log_path, RecordLog::DEFAULT_SYNC_INTERVAL, |log_end, newest| {
+            missing_saved = Self::missing_records(&log_path, &branches, &state, log_end, newest)?;
+            Ok(())
+        })?;
+        let log = Arc::new(log);
         Self::refuse_an_emptied_log(&config.path, &log, &state)?;
+        if log.size() == 0 && missing_saved.is_none() {
+            missing_saved = Self::missing_records(&log_path, &branches, &state, 0, log.max_sequences())?;
+        }
         let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
         blobs.remove_staging_files();
 
@@ -529,10 +538,6 @@ impl Store {
         if let Some(id) = state.max_branch_id() {
             branches.reserve_id_after(id)?;
         }
-
-        // Fail loudly if state metadata points past the (possibly truncated)
-        // valid log — its offsets would otherwise dereference to garbage.
-        state.validate_offsets(log.size())?;
 
         // Surface any torn-tail recovery the log performed on open.
         if let Some(rec) = log.recovery() {
@@ -656,11 +661,13 @@ impl Store {
                 unregistered_states,
                 undecodable_state_updates: undecodable,
                 updates_on_missing_branches: on_missing_branches,
+                missing: missing_saved,
                 ..torn.clone()
             }),
             None if !unregistered_states.is_empty()
                 || undecodable > 0
-                || on_missing_branches > 0 =>
+                || on_missing_branches > 0
+                || missing_saved.is_some() =>
             {
                 Some(RecoveryReport {
                     truncated_at: log.size(),
@@ -669,6 +676,7 @@ impl Store {
                     unregistered_states,
                     undecodable_state_updates: undecodable,
                     updates_on_missing_branches: on_missing_branches,
+                    missing: missing_saved,
                 })
             }
             None => None,
@@ -3913,6 +3921,47 @@ impl Store {
         )))
     }
 
+    /// One sentence on the saved records that the log lacks, if any are
+    /// missing. `branches.bin` and `state.bin` are saved only once the log is
+    /// synced, so it held every record they name. The open asks before it cuts
+    /// off a torn tail, which can be what is left of one. Refuses when a head
+    /// in `state.bin` points at one.
+    fn missing_records(
+        log: &Path,
+        branches: &BranchManager,
+        state: &StateManager,
+        log_end: u64,
+        newest: &std::collections::HashMap<BranchId, Sequence>,
+    ) -> Result<Option<String>> {
+        let mut missing: Vec<_> = branches
+            .list_branches()
+            .into_iter()
+            .filter_map(|branch| {
+                let held = newest.get(&branch.id).copied().max(branch.branch_point).map_or(0, |held| held.0);
+                let lost = branch.head.0.checked_sub(held).filter(|lost| *lost > 0)?;
+                Some(format!("the last {lost} of branch '{}', after its sequence {held}", branch.name))
+            })
+            .collect();
+        let heads = state.validate_offsets(log_end);
+        let named = match &heads {
+            Ok(()) if missing.is_empty() => return Ok(None),
+            // `branches.bin` is older than they are, so nothing says how many.
+            Err(StoreError::Corruption(head)) if missing.is_empty() => head.clone(),
+            _ => {
+                missing.sort();
+                missing.join("; ")
+            }
+        };
+        let missing = format!("{} lacks records that a sync had saved: {named}", log.display());
+        if heads.is_err() {
+            return Err(StoreError::Corruption(format!(
+                "{missing}. This open cut nothing off the log. If this is a copy made while a program had the store open, copy it again as \"Copying a store\" in Chronicle's README says. Otherwise put the whole store back from a backup, or see \"Missing saved records\" there for opening it with what the log still holds"
+            )));
+        }
+        tracing::warn!("{missing}");
+        Ok(Some(missing))
+    }
+
     fn refuse_an_emptied_log(path: &Path, log: &RecordLog, state: &StateManager) -> Result<()> {
         if log.size() > 0 || log.recovery().is_some() || state.checkpoint_offset().is_none() {
             return Ok(());
@@ -4509,6 +4558,33 @@ mod tests {
 
         assert_eq!(record.sequence, Sequence(1));
         assert_eq!(record.record_type, "message");
+    }
+
+    /// A write that fails uses up a record ID but no sequence, and it is by
+    /// sequence that an open looks for missing records.
+    #[test]
+    fn a_failed_write_never_counts_as_a_missing_record() {
+        for one_more in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let store = Store::create(test_config(&dir)).unwrap();
+            let strategy = crate::types::StateStrategy::Snapshot;
+            store.register_state(StateRegistration { id: "mode".into(), strategy, initial_value: None }).unwrap();
+            let append = || store.append(RecordInput::raw("message", b"text".to_vec()));
+            let mut last = append().unwrap();
+            *store.log.write_failures.lock() = 2;
+            assert!(append().is_err());
+            assert!(store.update_state("mode", StateOperation::Set(b"1".to_vec())).is_err());
+            if one_more {
+                let next = append().unwrap();
+                assert_eq!((next.id.0, next.sequence), (last.id.0 + 3, last.sequence.next()));
+                last = next;
+            }
+            drop(store);
+
+            let store = Store::open(test_config(&dir)).unwrap();
+            assert_eq!(store.current_branch().head, last.sequence);
+            assert!(store.recovery().is_none(), "one more write: {one_more}");
+        }
     }
 
     #[test]
@@ -6545,7 +6621,7 @@ mod tests {
     }
 
     // What a checkpoint published past records the disk lost would meet: a
-    // log whose torn tail open truncates, behind a head in state.bin.
+    // log that ends in a torn record, behind a head in state.bin.
     #[test]
     fn a_checkpoint_past_the_logs_valid_end_refuses_open() {
         let dir = TempDir::new().unwrap();
@@ -6576,7 +6652,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, StoreError::Corruption(_)), "{error:?}");
-        assert!(error.to_string().contains("newer than the durable log"), "{error}");
+        assert!(error.to_string().contains("the last 1 of branch 'main', after its sequence 2. "), "{error}");
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), len - 5, "the torn record stays");
     }
 
     fn run_fsync_failure_child(config: &StoreConfig, writes: &str, failures: &str) {
