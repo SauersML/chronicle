@@ -376,7 +376,7 @@ def read_update(rec, enc, payload):
             and isinstance(timestamp, int) and not isinstance(timestamp, bool) and -1 << 63 <= timestamp < 1 << 63
             and kind in KINDS):
         return
-    rec.update, rec.form, rec.sid, rec.op, rec.prev = True, form, fields['state_id'], kind, prev
+    rec.update, rec.form, rec.sid, rec.op, rec.prev = True, form, sys.intern(fields['state_id']), sys.intern(kind), prev
     rec.whole = form == 'map' and once and kind in STARTS and isinstance(body, MpBin)
     if form == 'map':
         at = 1 if payload[0] <= 0x8F else (3 if payload[0] == 0xDE else 5)
