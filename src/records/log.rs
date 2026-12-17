@@ -5,7 +5,7 @@ use crate::types::{BranchId, PayloadEncoding, Record, RecordId, RecordInput, Seq
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Magic bytes for record log.
@@ -707,15 +707,30 @@ impl RecordLog {
         Self::read_record_inner(file, None)
     }
 
-    /// Like [`Self::read_record`] but rejects any framed length field that
-    /// exceeds `remaining` (bytes from the record start to EOF) *before*
-    /// allocating. Used on the recovery paths ([`Self::scan_log`],
-    /// [`Self::has_valid_record_after`]) where the length fields come from
-    /// possibly-torn or garbage bytes: a corrupt `payload_len` of `0xFFFFFFFF`
-    /// would otherwise request a 4 GiB allocation and OOM-kill the process
-    /// mid-recovery (fatal inside a memory-cgroup'd container).
-    fn read_record_bounded(file: &mut File, remaining: u64) -> Result<Record> {
-        Self::read_record_inner(file, Some(remaining))
+    /// Read the next record of a log that is `file_size` long. Used on the
+    /// recovery paths ([`Self::scan_log`], [`Self::has_valid_record_after`]),
+    /// where the length fields come from possibly-torn or garbage bytes: a
+    /// corrupt `payload_len` of `0xFFFFFFFF` would otherwise request a 4 GiB
+    /// allocation and OOM-kill the process mid-recovery (fatal inside a
+    /// memory-cgroup'd container).
+    ///
+    /// Rejects the front of a record that zeros follow. A power cut can
+    /// bring back what wasn't synced as zeros. Such a front reads as whole: its
+    /// payload's length is 0 then, and its checksum, which covers the payload
+    /// alone, fits. An empty raw record stays, since it can have been synced,
+    /// while an empty payload in JSON or MessagePack couldn't be read anyway. A
+    /// front stays where another record follows, as in a log an earlier release
+    /// has written on.
+    fn check_record<R: BufRead>(log: &mut Counted<R>, file_size: u64) -> Result<Record> {
+        let remaining = file_size - log.read;
+        let record = Self::read_record_inner(log, Some(remaining))?;
+        if record.encoding != PayloadEncoding::Raw
+            && record.payload.is_empty()
+            && matches!(log.inner.fill_buf()?.first(), None | Some(0))
+        {
+            return Err(StoreError::InvalidFormat("the front of a record that ends in zeros".into()));
+        }
+        Ok(record)
     }
 
     /// Shared record decoder. When `bound` is `Some(remaining)`, any length
@@ -881,8 +896,7 @@ impl RecordLog {
             read: 0,
         };
         while valid_len < file_size {
-            let remaining = file_size - valid_len;
-            match Self::read_record_inner(&mut reader, Some(remaining)) {
+            match Self::check_record(&mut reader, file_size) {
                 Ok(record) => {
                     max_id = max_id.max(record.id.0);
                     let entry = branch_max_seq
@@ -973,7 +987,8 @@ impl RecordLog {
                     if &buf[i..i + magic_len] == LOG_MAGIC {
                         let candidate = pos + i as u64;
                         file.seek(SeekFrom::Start(candidate))?;
-                        match Self::read_record_bounded(file, file_size - candidate) {
+                        let mut reader = Counted { inner: BufReader::new(&mut *file), read: candidate };
+                        match Self::check_record(&mut reader, file_size) {
                             Ok(rec) => {
                                 if rec.id.0 > max_id {
                                     return Ok(true);
