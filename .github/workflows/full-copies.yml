@@ -1,77 +1,32 @@
-name: numbers, and ended states on the common branch (throwaway)
+name: the common line, and the digits on 0.8.1 (throwaway)
 on: { push: { branches: ['bench/full-copies'] } }
 permissions: { contents: read }
 concurrency: { group: ts-changes, cancel-in-progress: false }
 jobs:
-  digits:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
-      - uses: actions/setup-node@v4
-        with: { node-version: '22.12.0' }
-      - if: '!cancelled()'
-        name: numbers in the released packages
-        working-directory: .
-        run: |
-          for v in 0.6.0 0.8.1 0.1.0 0.2.1 0.2.7 0.3.0 0.4.0 0.5.1 0.7.1; do mkdir -p rel/$v; cp patches/*.mjs rel/$v; (cd rel/$v; echo '{"private":true}' > package.json; npm install --no-audit --no-fund --loglevel=error @animalabs/chronicle@$v > log.txt 2>&1 || tail -3 log.txt; node since.mjs $v); done
-          for v in 0.6.0 0.8.1; do (cd rel/$v; node inlog.mjs $v || echo "inlog $v: exit $?"; node ways.mjs $v || echo "ways $v: exit $?"); done
-      - if: '!cancelled()'
-        name: numbers the released packages store themselves
-        working-directory: .
-        run: |
-          mkdir rel/real && cp patches/real-values.mjs patches/mock-membrane.ts rel/real && cd rel/real
-          echo '{"private":true,"type":"module"}' > package.json
-          npm install --no-audit --no-fund --loglevel=error @animalabs/agent-framework@0.37.2 @animalabs/context-manager@0.30.1 @animalabs/chronicle@0.8.1 @animalabs/membrane
-          timeout 600 node --experimental-transform-types --no-warnings real-values.mjs mock-membrane.ts
-      - if: '!cancelled()'
-        name: the repair of the digits, on 0.8.1
-        working-directory: ch
-        run: |
-          R=$PWD/../rel/0.8.1; W=$PWD
-          git apply ../patches/chronicle.patch && grep -n '^serde_json' Cargo.toml
-          npm ci > /dev/null && npx napi build --platform --release --features napi-bindings 2>&1 | tail -3
-          cd $R; node inlog.mjs repaired $W; node ways.mjs repaired $W
-          node old.mjs write released-0.8.1 $R/old; node old.mjs more repaired $R/old $W
-          for n in 1 2 3; do node floats.mjs released-0.8.1; node floats.mjs repaired $W; done
-      - if: '!cancelled()'
-        name: its suite, and its own test without the switch
-        working-directory: ch
-        run: |
-          cargo test --no-fail-fast > ../ch.log 2>&1 && echo "0.8.1 WITH THE REPAIR GREEN" || echo "0.8.1 WITH THE REPAIR RED"
-          grep -E '^test .*FAILED|^error|panicked' ../ch.log | cut -c1-300 | head -40 || true
-          grep -E '^test result' ../ch.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
-          sed -i 's/, "float_roundtrip"//' Cargo.toml && grep -n '^serde_json' Cargo.toml
-          cargo test --test number_digits 2>&1 | grep -E 'panicked|test result|^value|^list' || true
-  merge:
+  line:
     runs-on: ubuntu-latest
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: { repository: SauersML/chronicle, ref: f48f8b3f2f8491691ed6bf683f4bd2d2d1ff97b3, path: merge, persist-credentials: false }
+        with: { repository: SauersML/chronicle, ref: 0b97a236ebe295ba8fee28f4ea2302ef17d2e372, path: line, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22.12.0' }
-      - if: '!cancelled()'
-        name: the ended states on the common branch
-        working-directory: merge
-        run: |
-          cargo test --test ended_states 2>&1 | tee ../ended.log | grep -vE '^ +(Compiling|Downloaded|Downloading)' | cut -c1-400
-      - if: '!cancelled()'
-        name: the rest of its suite
-        working-directory: merge
+      - name: its Rust tests, one file at a time
+        working-directory: line
         run: |
           red=0
-          cargo test --lib > ../lib.log 2>&1 || red=1
-          for t in tests/*.rs; do cargo test --test $(basename $t .rs) >> ../lib.log 2>&1 || { red=1; echo "RED $t"; }; done
-          grep -E '^test .*FAILED|^error|panicked|^warning: unused' ../lib.log | cut -c1-300 | head -60 || true
-          grep -E '^test result' ../lib.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
+          cargo test --lib > ../rust.log 2>&1 || { red=1; echo "RED lib"; }
+          for t in tests/*.rs; do cargo test --test $(basename $t .rs) > ../one.log 2>&1 && echo "green $t: $(grep -E '^test result' ../one.log | cut -c1-60)" || { red=1; echo "RED $t"; }; cat ../one.log >> ../rust.log; done
+          grep -E '^test .*FAILED|^error|^warning: (unused|function|method)' ../rust.log | cut -c1-300 | head -60 || true
+          sed -n '/^failures:/,/^test result/p' ../rust.log | cut -c1-400 | head -200
+          grep -E '^test result' ../rust.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
           exit $red
       - if: '!cancelled()'
-        name: its Node tests
-        working-directory: merge
+        name: its Node tests, every group
+        working-directory: line
         run: |
           npm ci > /dev/null && npm run build:debug 2>&1 | tail -3
           node -p "require('./package.json').scripts.test.replaceAll(' && ', '\n')" > ../groups.txt
@@ -79,8 +34,16 @@ jobs:
           while read -r t; do sh -c "$t" < /dev/null > ../node.log 2>&1 && echo "green: $t" | cut -c1-160 || { red=1; echo "RED: $t" | cut -c1-160; grep -nE '^ *not ok|Error|^ +(error|expected|actual): ' ../node.log | cut -c1-260 | head -40; tail -4 ../node.log | cut -c1-300; }; done < ../groups.txt
           exit $red
       - if: '!cancelled()'
-        name: the repair of the digits, on the common branch
-        working-directory: merge
+        name: the digits on 0.8.1, with the switch and without
+        working-directory: ch
         run: |
-          git apply ../patches/chronicle.patch && grep -n '^serde_json' Cargo.toml
-          for t in number_digits materialize_equivalence patches list_places list_items_from_the_log ended_states convert field_index_registrations; do cargo test --test $t 2>&1 | grep -E '^test .*FAILED|^error|panicked|^test result' | sed "s/^/$t: /" | cut -c1-300; done
+          git apply ../patches/chronicle.patch && npm ci > /dev/null
+          both() { grep -n '^serde_json' Cargo.toml; cargo test --test number_digits 2>&1 | grep -E -A 2 'panicked|^error|^test result' | cut -c1-300; npm run build:debug > /dev/null 2>&1; node --test tests/number-digits.test.mjs 2>&1 | grep -E '^not ok|^ok|^# (pass|fail)|error:|at .*number-digits' | cut -c1-300; }
+          cargo test --no-fail-fast > ../ch.log 2>&1 && echo "0.8.1 WITH THE SWITCH, RUST GREEN" || echo "0.8.1 WITH THE SWITCH, RUST RED"
+          sed -n '/^failures:/,/^test result/p' ../ch.log | cut -c1-400 | head -80
+          grep -E '^test result' ../ch.log | awk '{p+=$4; f+=$6; i+=$8} END{print "suite: passed", p, "failed", f, "ignored", i}'
+          both
+          npm test > ../chnode.log 2>&1 && echo "0.8.1 WITH THE SWITCH, NODE GREEN" || echo "0.8.1 WITH THE SWITCH, NODE RED"
+          grep -E '^# (tests|pass|fail)' ../chnode.log || true
+          sed -i 's/, "float_roundtrip"//' Cargo.toml
+          both
