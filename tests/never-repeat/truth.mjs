@@ -32,18 +32,25 @@ export function counted(store) {
   const path = join(store, 'branches.bin');
   return existsSync(path) ? new Map(unpack(readFileSync(path).subarray(21))[0].map(([id, one]) => [id, { name: one[1], head: one[2], base: one[4] ?? 0 }])) : null;
 }
-/** The whole records from the front up to the first that isn't one, by the rule of the releases: the frame, and the checksum of the content. */
+/**
+ * The whole records from the front up to the first that isn't one: the frame, and the checksum. The releases take it over the content.
+ * Where byte 5 is 1 it covers everything before it, the header too (`sealed`). A record that only fits the older rule there is one with a
+ * damaged byte 5, as long as none of the newer kind came before.
+ */
 export function walk(log) {
   const all = [];
-  let from = 0;
+  let from = 0, newer = false;
   while (from + 40 <= log.length && log.toString('latin1', from, from + 5) === 'REC\0\x01') {
     const named = from + 40 + log.readUInt16LE(from + 38);
     if (named + 5 > log.length) break;
     const length = log.readUInt32LE(named + 1);
     let end = named + 5 + length;
     for (let list = 0; list < 2 && end !== null; list++) end = end + 2 <= log.length ? end + 2 + 8 * log.readUInt16LE(end) : null;
-    if (end === null || end + 4 > log.length || crc32(log.subarray(named + 5, named + 5 + length)) !== log.readUInt32LE(end)) break;
-    all.push({ at: from, named, end: end + 4, id: Number(log.readBigUInt64LE(from + 6)), sequence: Number(log.readBigUInt64LE(from + 14)), branch: Number(log.readBigUInt64LE(from + 22)), empty: !length, shell: !length && log[named] < 2 });
+    if (end === null || end + 4 > log.length) break;
+    const checksum = log.readUInt32LE(end), sealed = log[from + 5] === 1 && crc32(log.subarray(from, end)) === checksum;
+    if (!sealed && ((log[from + 5] === 1 && newer) || crc32(log.subarray(named + 5, named + 5 + length)) !== checksum)) break;
+    newer ||= sealed;
+    all.push({ at: from, named, end: end + 4, id: Number(log.readBigUInt64LE(from + 6)), sequence: Number(log.readBigUInt64LE(from + 14)), branch: Number(log.readBigUInt64LE(from + 22)), sealed, empty: !length, shell: !length && log[named] < 2 });
     from = end + 4;
   }
   return all;

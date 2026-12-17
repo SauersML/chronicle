@@ -1,23 +1,25 @@
 // Power cuts of a store that several processes had open, one after the other. What the first one left without a sync, the second one
 // promises: its sync() says that everything is on the disk, also what it only found there.
-//   node relay.mjs --build <package> --dir <folder>
+//   node relay.mjs --build <package> --dir <folder> [--old <package>]
+// With --old, the first process is that release, and the last one writes the store's first record whose checksum covers the header too.
 // Each process is recorded, and the disk is followed over all of them. Then the power goes after any call of the last one.
 // In between, one process may tear the end of the log, as a kill in the middle of a write does, and a sync may fail once.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CALLS, follow, parse, writeImage } from './images.mjs';
+import { walk } from './truth.mjs';
 
-const JOURNAL = 'made-up/journal', TORN = 'TORN-HALF', me = fileURLToPath(import.meta.url);
+const JOURNAL = 'made-up/journal', TORN = 'TORN-HALF', JOBS = ['job/7/result', 'job/7/notes'], me = fileURLToPath(import.meta.url);
 const load = where => createRequire(join(realpathSync(where), 'package.json'))(realpathSync(where)).JsStore;
 
 if (process.argv[2] === '--act') {
   // Every line in `acks` is written after the call returned, so whoever reads it may rely on that call.
   const [, , , where, path, acks, plan] = process.argv, log = openSync(acks, 'a'), say = line => writeSync(log, `${line}\n`);
-  let store, n = Number(readFileSync(acks, 'utf8').split('\n').filter(line => line.startsWith('b ')).length), named = readFileSync(acks, 'utf8').split('\n').length;
+  let store, value = 0, n = Number(readFileSync(acks, 'utf8').split('\n').filter(line => line.startsWith('b ')).length), named = readFileSync(acks, 'utf8').split('\n').length;
   for (const [what, many = 1] of JSON.parse(plan)) for (let i = 0; i < many; i++) {
     if (what === 'open') { store = load(where).openOrCreate({ path }); say('o'); }
     if (what === 'first') { store.registerState({ id: 'messages', strategy: 'append_log', deltaSnapshotEvery: 50, fullSnapshotEvery: 100 }); say('r messages'); }
@@ -26,6 +28,10 @@ if (process.argv[2] === '--act') {
       if (n % 2) store.appendJson(JOURNAL, { n, text: 'made up '.repeat(n * 7 % 60) }); else store.appendToStateJson('messages', { n, text: 'made up '.repeat(n * 11 % 90) });
       say(`a ${n++}`);
     }
+    if (what === 'patched') { store.registerState({ id: 'patched', strategy: 'patch' }); say('r patched'); }
+    if (what === 'jobs') for (const id of JOBS) { store.registerState({ id, strategy: 'snapshot' }); store.setStateJson(id, { v: 1, text: 'made up '.repeat(9) }); say(`v ${id} 1`); }
+    if (what === 'set') { store.setStateJson('patched', { text: 'made up '.repeat(30), v: ++value }); say(`v patched ${value}`); }
+    if (what === 'end') { store.endStates('job/7'); say('q'); }
     if (what === 'sync') for (let left = 4; left; left--) try { store.sync(); say('s'); break; } catch (error) { say(`x ${error.message.slice(0, 80).replaceAll('\n', ' ')}`); }
     if (what === 'save') {
       // A save with nothing new in the log.
@@ -55,7 +61,9 @@ if (process.argv[2] === '--look') {
     try { store = JsStore.open({ path }); } catch (error) { return { refuses: error.message.replaceAll(path, 'PATH').slice(0, 250) }; }
     try {
       const seen = { branches: store.listBranches().map(one => one.name), states: store.listStates().map(one => one.id), current: store.currentBranch().name };
+      seen.dropped = store.recovery?.()?.droppedBytes ?? 0;
       if (seen.current !== 'main') store.switchBranch('main');
+      seen.values = Object.fromEntries([...JOBS, 'patched'].map(id => { try { return [id, store.getStateJson(id)?.v ?? null]; } catch (error) { return [id, error.message.slice(0, 120)]; } }));
       seen.ns = [...(seen.states.includes('messages') ? store.getStateJson('messages') ?? [] : []), ...store.getRecordIdsByType(JOURNAL).map(id => store.getRecord(id).payload).filter(payload => payload.length).map(payload => JSON.parse(payload))].map(one => one.n).sort((a, b) => a - b);
       store.close();
       return seen;
@@ -65,7 +73,7 @@ if (process.argv[2] === '--look') {
   process.exit(0);
 }
 
-const { values: o } = parseArgs({ options: { build: { type: 'string' }, dir: { type: 'string' }, name: { type: 'string', default: 'this build' } } });
+const { values: o } = parseArgs({ options: { build: { type: 'string' }, old: { type: 'string' }, dir: { type: 'string' }, name: { type: 'string', default: 'this build' } } });
 mkdirSync(o.dir, { recursive: true });
 const DIR = join(realpathSync(o.dir), `relay-${process.pid}`), say = text => console.log(`${new Date().toISOString().slice(11, 19)} ${text}`);
 mkdirSync(DIR);
@@ -82,15 +90,31 @@ function record(processes, fail) {
   const parts = processes.map((plan, k) => {
     const out = join(room, `calls-${k}`), last = k === processes.length - 1;
     const child = spawnSync('strace', ['-f', '-y', '-xx', '-s', '8388608', '-o', out, '-e', `trace=${CALLS}`, ...(fail && last ? ['-e', `inject=${fail[0]}:error=EIO:when=${fail[1]}`] : []),
-      process.execPath, me, '--act', o.build, store, acks, JSON.stringify(plan)], { encoding: 'utf8' });
+      process.execPath, me, '--act', plan.build ?? o.build, store, acks, JSON.stringify(plan)], { encoding: 'utf8' });
     if (child.status !== 0 && child.signal !== 'SIGKILL' && child.status !== 137) throw new Error(`process ${k} ended with ${child.signal ?? child.status}: ${child.stderr.slice(-600)}`);
     return parse(readFileSync(out, 'latin1'));
   });
   return { room, store, acks, parts, lines: readFileSync(acks, 'utf8').split('\n').filter(Boolean) };
 }
 
-/** The power goes after each call of the last process. `less` takes calls out, for a control. */
-function cut({ room, store, acks, parts }, modes, less = () => true) {
+const looked = (build, room, paths) => {
+  const list = join(room, 'list'), out = join(room, 'out');
+  writeFileSync(list, paths.join('\n')); writeFileSync(out, '');
+  const child = spawnSync(process.execPath, [me, '--look', build, list, out], { encoding: 'utf8', maxBuffer: 1 << 28 });
+  if (child.status !== 0) throw new Error(`the looking process ended with ${child.signal ?? child.status}: ${child.stderr.slice(-600)}`);
+  return JSON.parse(readFileSync(out, 'utf8'));
+};
+const bytes = (path, name) => (existsSync(join(path, name)) ? readFileSync(join(path, name)) : Buffer.alloc(0));
+const SEALED = Buffer.from('REC\0\x01\x01', 'latin1');
+/** Before anybody opens it: does the MANIFEST name the newer kind of record, and what of the first one is there? */
+function kind(path) {
+  const manifest = bytes(path, 'MANIFEST'), log = bytes(path, 'records.log'), whole = walk(log), end = whole.at(-1)?.end ?? 0;
+  return { named: manifest.length >= 13 && manifest[4] === 2 && Boolean(manifest.readBigUInt64LE(5) & 32n), some: log.includes(SEALED), whole: whole.some(record => record.sealed),
+    torn: log.subarray(end, end + SEALED.length).equals(SEALED) ? log.length - end : 0 };
+}
+
+/** The power goes after each call of the last process. `less` takes calls out, for a control. `newer` checks the first record of the newer kind too. */
+function cut({ room, store, acks, parts }, modes, less = () => true, newer = false) {
   const before = parts.slice(0, -1).flat(), last = parts.at(-1).filter(less), images = [], lines = [];
   let torn = false, i = 0;
   // Only calls that touch the store count, so the earlier processes are followed once alone.
@@ -105,13 +129,15 @@ function cut({ room, store, acks, parts }, modes, less = () => true) {
     }
   } });
   if (!images.length) throw new Error('premise: the last process changed nothing on the disk');
-  const list = join(room, 'list'), out = join(room, 'out');
-  writeFileSync(list, images.map(one => one.to).join('\n')); writeFileSync(out, '');
-  const logs = images.map(({ to }) => (existsSync(join(to, 'records.log')) ? readFileSync(join(to, 'records.log')) : Buffer.alloc(0)));
-  const child = spawnSync(process.execPath, [me, '--look', o.build, list, out], { encoding: 'utf8', maxBuffer: 1 << 28 });
-  if (child.status !== 0) throw new Error(`the looking process ended with ${child.signal ?? child.status}: ${child.stderr.slice(-600)}`);
+  const logs = images.map(({ to }) => bytes(to, 'records.log')), kinds = newer ? images.map(({ to }) => kind(to)) : [];
+  // The old release comes first, and only to stores that it has to refuse and leave alone.
+  const barred = images.filter((_, k) => kinds[k]?.named), refused = barred.length ? looked(o.old, room, barred.map(one => one.to)) : [];
   const tally = {}, bad = [], count = what => { tally[what] = (tally[what] ?? 0) + 1; };
-  JSON.parse(readFileSync(out, 'utf8')).forEach((one, k) => {
+  barred.forEach(({ to, mode, call }, k) => {
+    const same = bytes(to, 'records.log').equals(logs[images.findIndex(one => one.to === to)]);
+    if (refused[k].refuses && same) count('the old release refuses it and leaves it alone'); else { count('BAD'); bad.push(`after call ${call}, unsynced part ${mode}: the old release ${refused[k].refuses ? 'changed the log' : 'opened it'}`); }
+  });
+  looked(o.build, room, images.map(one => one.to)).forEach((one, k) => {
     const { mode, lines: heard, torn: was, call } = images[k];
     count('images');
     const done = [], states = [], branches = ['main'];
@@ -119,14 +145,19 @@ function cut({ room, store, acks, parts }, modes, less = () => true) {
     heard.forEach((line, at) => { const [mark, name] = line.split(' '); if (mark === 'a') done.push(Number(name)); if (mark === 's') { promised = done.length; synced = at; } if (mark === 'r') states.push(name); if (mark === 'k') branches.push(name); });
     // Only a sync of the last process, after the tearing, promises that the torn end is gone for good.
     const cleaned = was && synced > heard.indexOf('t');
-    const wrong = [];
-    if (one.refuses) { if (mode === 'hole') { count('a hole: it refuses to open'); return; } wrong.push(`it refuses to open: ${one.refuses}`); }
+    const wrong = [], is = kinds[k];
+    if (is?.some && !is.named) wrong.push('a record of the newer kind, without the MANIFEST naming it');
+    if (is?.named) count(is.whole ? 'the first newer record is there' : is.torn ? 'only the front of the first newer record is there' : 'the MANIFEST names it, no newer record yet');
+    if (one.refuses) { if (mode === 'hole' && !wrong.length) { count('a hole: it refuses to open'); return; } wrong.push(`it refuses to open: ${one.refuses}`); }
     else if (one.fails) wrong.push(`it opens and can't be read: ${one.fails}`);
     else {
       const missing = done.slice(0, promised).filter(n => !one.ns.includes(n));
       if (missing.length) wrong.push(`promised and missing: ${missing.length}, the first ${missing[0]}`);
       if (one.ns.some((n, at) => n !== at)) wrong.push(`a gap or a double: ${one.ns.join(' ').slice(0, 120)}`);
       const lost = [...states.filter(name => !one.states.includes(name)), ...branches.filter(name => !one.branches.includes(name))];
+      const values = new Map(heard.slice(0, synced + 1).filter(line => line.startsWith('v ')).map(line => line.split(' ').slice(1)));
+      for (const [id, v] of values) if (!(one.values[id] >= Number(v))) wrong.push(`promised: ${id} has the value ${v}. It reads as ${one.values[id]}`);
+      if (is?.torn && mode !== 'hole' && one.dropped !== is.torn) wrong.push(`${is.torn} bytes of a torn newer record, and the open reports ${one.dropped}`);
       if (lost.length) wrong.push(`registered or created, and missing: ${lost.slice(0, 4).join(' ')}`);
     }
     if (cleaned && logs[k].includes(TORN)) wrong.push('the torn end is back after a sync');
@@ -135,6 +166,40 @@ function cut({ room, store, acks, parts }, modes, less = () => true) {
     if (wrong.length) { count('BAD'); bad.push(`after call ${call}, unsynced part ${mode}: ${wrong.join('; ')}`); } else count('right');
   });
   for (const { to } of images) gone(to);
+  return { tally, bad };
+}
+/** The first newer record stops at each of its bytes, alone or with zeros behind it. All before it was there already, and stays. */
+function torn({ room, store, acks, parts }) {
+  const log = join(store, 'records.log'), tally = {}, bad = [], cases = [], lines = [];
+  let live = null, heard = [], data = null;
+  follow(parts.flat(), { root: store, acks, line: line => lines.push(line), at: disk => { data = disk.live.get(log)?.data ?? data; if (!live && disk.live.get(log)?.data.includes(SEALED)) { live = new Map([...disk.live].map(([path, file]) => [path, file === 'dir' ? file : file.data])); heard = lines.slice(); } } });
+  if (!live) throw new Error('premise: a record of the newer kind was written');
+  const first = walk(data).find(record => record.sealed);
+  if (!first) throw new Error('premise: the first newer record is whole at some moment');
+  for (let n = 1; n < first.end - first.at; n++) for (const zeros of [false, true]) {
+    const to = join(room, `torn-${n}-${zeros}`), left = data.subarray(0, first.at + n);
+    for (const [path, file] of live) {
+      const target = path === store ? to : join(to, path.slice(store.length + 1));
+      if (file === 'dir') { mkdirSync(target, { recursive: true }); continue; }
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, path !== log ? file : zeros ? Buffer.concat([left, Buffer.alloc(first.end - first.at - n)]) : left);
+    }
+    cases.push({ to, n, zeros, behind: zeros ? first.end - first.at : n });
+  }
+  const done = heard.filter(line => line.startsWith('a ')).map(line => Number(line.slice(2))), count = what => { tally[what] = (tally[what] ?? 0) + 1; };
+  looked(o.build, room, cases.map(one => one.to)).forEach((one, k) => {
+    const { to, n, zeros, behind } = cases[k], wrong = [];
+    count('images'); count('with a promise');
+    if (one.refuses || one.fails) wrong.push(one.refuses ?? one.fails);
+    else {
+      if (done.some(m => !one.ns.includes(m))) wrong.push('something older is gone');
+      if (one.dropped !== behind) wrong.push(`${behind} bytes had to go, and the open reports ${one.dropped}`);
+      if (statSync(join(to, 'records.log')).size !== first.at) wrong.push(`the log ends at ${statSync(join(to, 'records.log')).size} and not at ${first.at}`);
+    }
+    count(wrong.length ? 'BAD' : 'right');
+    if (wrong.length) bad.push(`${n} of ${first.end - first.at} bytes${zeros ? ', then zeros' : ''}: ${wrong.join('; ')}`);
+    gone(to);
+  });
   return { tally, bad };
 }
 const report = (name, { tally, bad }) => { if (!tally['with a promise']) { say(`NO RESULT, ${name}: no image with a promise`); red++; } say(`${o.name}, ${name}: ${Object.entries(tally).map(([what, n]) => `${what} ${n}`).join(', ')}`); for (const one of bad.slice(0, 6)) say(`BAD ${name}: ${one}`); if (bad.length) red++; };
@@ -180,5 +245,17 @@ report('a sync that failed once', failed);
 // 4. Many saves with nothing new in the log, by a process that wrote and by one that only found the store.
 report('saves with nothing new', cut(record([A, [['open'], ['put', 6], ['sync'], ['save', 24], ['kill']]]), ALL));
 report('saves in a store it only found', cut(record([A, [['open'], ['save', 12], ['sync'], ['kill']]]), ALL));
+// 5. The first record whose checksum covers the header too, in a store that an old release began.
+if (o.old) {
+  const began = Object.assign([['open'], ['first'], ['put', 12], ['jobs'], ['sync'], ['put', 6], ['kill']], { build: o.old });
+  for (const [name, then] of [['the first patched state', [['open'], ['patched'], ['set', 4], ['sync'], ['set', 2], ['put', 3], ['kill']]], ['the first ending', [['open'], ['end'], ['put', 3], ['sync'], ['put', 2], ['kill']]]]) {
+    const run = record([began, then]), got = cut(run, ALL, undefined, true);
+    report(name, got);
+    for (const part of ['the first newer record is there', 'only the front of the first newer record is there', 'the MANIFEST names it, no newer record yet']) if (!got.tally[part]) { say(`NO RESULT, ${name}: in no image ${part}`); red++; }
+    control(`${name}, no sync of the folder`, cut(run, ['lost', 'cut'], call => !(call.name === 'fsync' && nameIn(call) === run.store), true), /without the MANIFEST naming it/);
+    report(`${name}, torn at every byte`, torn(run));
+  }
+}
+
 say(red ? `K: ${red} rounds or controls are red` : 'K: everything promised is there, whoever wrote it');
 process.exitCode = red ? 1 : 0;
