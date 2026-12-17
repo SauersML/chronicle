@@ -1,0 +1,99 @@
+name: Missing records and branches (throwaway)
+on:
+  push:
+    branches: [tmp/missing-ci]
+permissions:
+  contents: read
+concurrency:
+  group: missing-ci
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - id: build
+        run: |
+          bad=0
+          cargo build --lib --tests --keep-going 2>&1 | tail -250 || bad=1
+          cargo check --lib --features napi-bindings 2>&1 | tail -80 || bad=1
+          exit $bad
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          bad=0
+          cargo test --lib --tests --no-fail-fast > all.log 2>&1 || bad=1
+          grep -n -A14 "panicked at\|^error" all.log || true
+          grep -n "FAILED\|test result\|targets\? failed" all.log || true
+          exit $bad
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: npm ci && npx napi build --platform --features napi-bindings 2>&1 | tail -40
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: npm test 2>&1 | tee npm.log | tail -60
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 examples/mutants.py
+  note:
+    needs: tests
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build this and the version before
+        run: |
+          git worktree add -q ../base HEAD~3
+          mkdir -p ../base/examples && cp examples/held_cost.rs ../base/examples/
+          cargo build --release --example held_cost --example held_power 2>&1 | tail -20
+          cd ../base && git log -1 --format='%h %s' && cargo build --release --example held_cost 2>&1 | tail -5
+      - name: What a sync costs
+        run: |
+          cost() { "$1/target/release/examples/held_cost" "$(mktemp -d)/store" "$2" "$3"; }
+          df -T /tmp | tail -1
+          for round in 1 2 3; do
+            echo "round $round before: $(cost ../base 2000 never)"
+            echo "round $round after: $(cost . 2000 never)"
+          done
+      - name: How many calls
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y -q strace > /dev/null
+          for where in ../base .; do
+            for syncs in 1000 2000; do
+              echo "$where $syncs syncs"
+              strace -f -c -e trace=fsync,fdatasync,pwrite64,write,rename \
+                $where/target/release/examples/held_cost "$(mktemp -d)/store" $syncs never 2>&1 | tail -10
+            done
+          done
+      - name: What an idle minute writes
+        if: ${{ !cancelled() }}
+        run: |
+          strace -f -y -o idle.txt -e trace=fsync,fdatasync,write,writev,pwrite64,rename \
+            target/release/examples/held_power idle "$(mktemp -d)/store"
+          sed -n '/IDLE BEGINS/,/IDLE ENDS/p' idle.txt | grep -v IDLE > during.txt || true
+          echo "IDLE MINUTE 60 calls: $(grep -c 'sync(' during.txt || true) flushes, $(grep -c 'write' during.txt || true) writes"
+          head -20 during.txt
+      - name: How old the note is after a power cut
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/power"
+          sudo python3 examples/held_power.py "$PWD/target/release/examples/held_power" "$RUNNER_TEMP/power"
