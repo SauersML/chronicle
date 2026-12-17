@@ -20,7 +20,7 @@ import { acknowledged } from './drive.mjs';
 import { CALLS, MODES, follow, loneLogSyncs, parse, writeImage } from './images.mjs';
 import { settings } from './life.mjs';
 
-const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, first: { type: 'string', default: '0' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
+const { values: o, positionals: [what] } = parseArgs({ allowPositionals: true, options: { build: { type: 'string' }, ends: { type: 'boolean', default: false }, first: { type: 'string', default: '0' }, name: { type: 'string' }, age: { type: 'string', default: 'day' }, shape: { type: 'string', default: 'full' }, body: { type: 'string', default: 'whole' },
   dir: { type: 'string' }, looks: { type: 'string', default: '1000' }, 'look-seconds': { type: 'string', default: '600' }, set: { type: 'string', default: '{}' }, old: { type: 'string', multiple: true, default: [] }, from: { type: 'string' }, convert: { type: 'string' },
   kills: { type: 'string', default: '1000' }, hurts: { type: 'string', default: '60' }, rounds: { type: 'string', default: 'write,open,steps,power' }, broken: { type: 'string' }, beside: { type: 'string' }, lives: { type: 'string' }, times: { type: 'string', default: '8' }, keep: { type: 'string' }, reader: { type: 'string', default: 'close' }, wide: { type: 'boolean', default: false }, journal: { type: 'boolean', default: false }, workers: { type: 'string', default: '4' } } });
 if (!o.dir || !o.build || !['age', 'kills', 'damage'].includes(what)) throw new Error('say age, kills or damage, --build and --dir');
@@ -183,6 +183,8 @@ async function damage() {
 const tally = {}, bad = [], where = {};
 let silent = 0, missed = 0;
 const proven = { message: 0, entry: 0 };
+/** In how many images the log alone held a promise of each kind. What never rested on it can't go missing with it. */
+const rested = { message: 0, entry: 0 };
 const count = (round, outcome) => { (tally[round] ??= {})[outcome] = (tally[round][outcome] ?? 0) + 1; };
 const note = (round, result, detail) => {
   if (result.bad || result.failed) { const opened = !/^it does not open/.test(result.bad ?? 'it does not open'); count(round, 'BAD'); if (opened) silent++; bad.push(`${round} ${detail}: ${result.bad ?? result.failed}`); if (bad.length <= 12 || (opened && silent <= 6)) say(`BAD ${bad.at(-1)}`.slice(0, 900)); return false; }
@@ -251,7 +253,7 @@ function halfAtEnd(log) {
   }
   if (!last || log.subarray(last.named + 1, last.end).some(byte => byte)) return null;
   const type = log.toString('latin1', last.at + 40, last.named).replace(/\0+$/, '');
-  return log[last.named] < 2 || type === 'state_update' ? type || 'no type' : null;
+  return log[last.named] < 2 ? type || 'no type' : null;
 }
 /** Files that only describe the log. They are never synced, so anything may have happened to them, and it may cost time but no data. */
 const INDEX = ['records.rows', 'records.idx'];
@@ -410,7 +412,8 @@ async function kills() {
   if (lost) say(`of the ${lost} BAD, ${silent} opened, and something synced was missing or wrong; the others refuse to open`);
   // Leaving out the syncs of the log alone has one meaning: a promised write is missing in a store that opens. Any other red proves nothing here.
   if (o.broken === 'lonelog') {
-    const good = proven.message > 0 && (!o.journal || proven.entry > 0) && !missed;
+    const could = Object.keys(rested).filter(kind => rested[kind]), good = could.length > 0 && could.every(kind => proven[kind]) && !missed;
+    say(`the log alone held a promised message in ${rested.message} images and a promised journal entry in ${rested.entry}${could.length === 2 || !o.journal ? '' : ', so only one kind can go missing this way in this build'}`);
     say(good ? `CONTROL as it should be: in a store that opens, a promised message was missing ${proven.message} times and a promised journal entry ${proven.entry} times, and the check noticed every loss` : `CONTROL FAILED: noticed a missing message ${proven.message} times, a missing journal entry ${proven.entry} times, and missed ${missed} losses`);
     process.exitCode = good ? 0 : 1;
     return;
@@ -466,10 +469,11 @@ async function power(images, plain) {
       count('power', 'images');
       if (half) { count('power', 'the log ends in an unfinished record that passes for a whole one'); say(`ENDS UNFINISHED: life ${n}, call ${i}, unsynced part ${mode}, type ${half}`); }
       if (lone) count('power', 'cut after a promise that the log alone holds');
-      for (const what of alone) count('power', `the log alone holds a promised ${what}`);
+      for (const what of alone) { count('power', `the log alone holds a promised ${what}`); rested[what === 'message' ? 'message' : 'entry']++; }
       const asked = { config, acks: '', lines: heard, power: true }, detail = `life ${n}, call ${i}, unsynced part ${mode}`;
       if (BESIDE) copy(to, `${to}-beside`);
       if (o.keep) copy(to, `${to}-as-left`);
+      if (o.ends && mode === 'hole') copy(to, `${to}-ends`);
       const [result, other] = await Promise.all([step('check', { module: BUILD, store: to, ...asked }), BESIDE ? step('check', { module: BESIDE, store: `${to}-beside`, ...asked }) : null]);
       wipe(to);
       wipe(`${to}-beside`);
@@ -498,7 +502,22 @@ async function power(images, plain) {
       else if (gone && !/^it does not open/.test(result.bad ?? '')) count('power', 'promised bytes are gone, it opens and says nothing');
       if (other) { const [here, there] = [result, other].map(one => !/^it does not open/.test(one.bad ?? '')); if (here !== there) { count('power', here ? 'opens here, refused by the other package' : 'refused here, opens in the other package'); say(`ONE OPENS, ONE REFUSES: power ${detail}: ${(here ? other : result).bad.slice(0, 200)}`); } }
       if (!compare('power', result, other, detail)) return;
-      if (mode === 'hole' && result.bad?.startsWith('it does not open')) { count('power', 'a hole: it refuses to open'); return; }
+      if (mode === 'hole' && result.bad?.startsWith('it does not open')) {
+        count('power', 'a hole: it refuses to open');
+        // Why it refuses, and whether everything promised is there once a copy of the log ends where the hole begins.
+        const spot = /corrupt record at offset (\d+) with valid records after it/.exec(result.bad);
+        count('power', spot ? 'a hole: whole records follow it' : 'a hole: it refuses for ANOTHER reason');
+        if (!spot) say(`A HOLE, OTHER REASON: power ${detail}: ${result.bad.slice(0, 300)}`);
+        if (o.ends && spot) {
+          truncateSync(join(`${to}-ends`, 'records.log'), Number(spot[1]));
+          const ended = await step('check', { module: BUILD, store: `${to}-ends`, ...asked });
+          count('power', `a hole, the log ended there: ${ended.bad || ended.failed ? 'NOT right' : 'opens, and everything promised is there'}`);
+          if (ended.bad || ended.failed) { note('power', { bad: `ended at the hole: ${ended.bad ?? ended.failed}` }, detail); }
+        }
+        wipe(`${to}-ends`);
+        return;
+      }
+      wipe(`${to}-ends`);
       note('power', result, detail);
     }));
     wipe(record);

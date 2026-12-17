@@ -30,10 +30,10 @@ def records(log):
         at = spot + 4
 
 def unfinished(log, one):
-    """Empty, where no empty content can be: JSON and MessagePack (0 and 1) have none, nor has a change of a state. Any other empty
-    raw record (2) can be meant and promised, also where zeros follow, since those can be the record after it."""
-    _, named, end, kind, _, _, length, checksum = one
-    return not (length or checksum or any(log[named + 1:end])) and (log[named] in (0, 1) or kind == b'state_update')
+    """Empty, where no empty content can be: JSON and MessagePack (0 and 1) have none. An empty raw record (2) can be meant and
+    promised, also where zeros follow, since those can be the record after it."""
+    _, named, end, _, _, _, length, checksum = one
+    return not (length or checksum or any(log[named + 1:end])) and log[named] in (0, 1)
 
 def zeros(log, begin):
     return all(not any(log[at:at + (1 << 20)]) for at in range(begin, len(log), 1 << 20))
