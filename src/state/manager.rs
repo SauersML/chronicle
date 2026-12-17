@@ -2514,6 +2514,8 @@ impl StateManager {
         let before: [&[u8]; 5] =
             [&magic, &version, &len_bytes, &encoded, &section[..section.len() - rest.len()]];
         let base = Base::read(rest, &before, &self.path)?;
+        // More after the checks than this build knows: none of them is taken.
+        let checks = if base.is_none() && !rest.is_empty() { Vec::new() } else { checks };
         let (journal, lines) = Journal::load(self.journal_path(), base)?;
 
         let mut counts = HashMap::<BranchId, HashMap<String, CountCheck>>::new();

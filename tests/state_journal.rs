@@ -60,6 +60,11 @@ impl Dice {
     }
 }
 
+/// An ID so long that a few hundred changes fill the journal.
+fn long(n: usize) -> String {
+    format!("state-{n}-{}", "x".repeat(300))
+}
+
 /// Every branch, the one the store is on, and each branch's states.
 fn check(store: &Store, twin: &Store, what: &str) {
     let branches = |store: &Store| {
@@ -70,7 +75,7 @@ fn check(store: &Store, twin: &Store, what: &str) {
     assert_eq!(branches(store), branches(twin), "{what}");
     assert_eq!(store.current_branch().name, twin.current_branch().name, "{what}");
     for (branch, name) in branches(twin) {
-        for id in (0..12).map(|n| format!("state-{n}")).chain(["list".into()]) {
+        for id in (0..12).map(long).chain(["list".into()]) {
             let (got, expected) = (store.get_state_on(branch, &id).unwrap(), twin.get_state_on(branch, &id).unwrap());
             assert!(got == expected, "{what}: {id} on {name}");
         }
@@ -97,7 +102,7 @@ fn a_store_reads_as_its_twin_without_a_journal_after_every_kill() {
             let (a, b) = (dice.roll(12), dice.roll(branches.len()));
             for (i, store) in stores.iter().enumerate() {
                 match roll {
-                    0..=9 => set(store, &format!("state-{a}"), &step.to_string()),
+                    0..=9 => set(store, &long(a), &step.to_string()),
                     10..=16 => {
                         let item = format!("{{\"n\":{step}}}").into_bytes();
                         store.update_state("list", StateOperation::Append(item)).unwrap();
@@ -122,7 +127,7 @@ fn a_store_reads_as_its_twin_without_a_journal_after_every_kill() {
                         store.delete_branch(&branches[b]).unwrap();
                     }
                     24 if registered < 12 => {
-                        register(store, &format!("state-{registered}"), StateStrategy::Snapshot);
+                        register(store, &long(registered), StateStrategy::Snapshot);
                     }
                     25 => {
                         let strategy = StateStrategy::AppendLog { delta_snapshot_every: 5 + a as u64, full_snapshot_every: 3 };

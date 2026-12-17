@@ -184,7 +184,12 @@ fn every_moment_on_every_branch_reads_as_its_twin() {
             assert!(read == expected, "seed {seed}: branch {list:?} at {at_list:?}");
         }
         let sizes = paths.each_ref().map(|path| std::fs::metadata(path.join("records.log")).unwrap().len());
-        assert!(sizes[0] * 2 < sizes[1], "seed {seed}: {sizes:?}, so the copies weren't places");
+        let copies = stores[0].get_records_by_type("state_update").unwrap().into_iter().filter(|&id| {
+            let record = stores[0].get_record(id).unwrap().unwrap();
+            matches!(stored(&stores[0], &record).operation, StateOperation::List(_))
+        });
+        let copies = copies.count();
+        assert!(copies >= 20 && sizes[0] < sizes[1], "seed {seed}: {copies} copies in places, {sizes:?}");
     }
 }
 

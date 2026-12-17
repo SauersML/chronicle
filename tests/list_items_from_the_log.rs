@@ -134,7 +134,7 @@ fn an_item_damaged_after_the_list_was_read_is_an_error() {
     write(b"needle-17", b"N");
     write(b"needle-40", b"N");
 
-    let damaged = |result: Result<(), StoreError>| assert!(matches!(result, Err(StoreError::ChecksumMismatch { .. })), "{result:?}");
+    let damaged = |result: Result<(), StoreError>| assert!(matches!(result, Err(StoreError::DamagedItem { index: 17, .. })), "{result:?}");
     damaged(store.get_state_item("s", 17).map(drop));
     damaged(store.get_state_slice("s", 10, 20).map(drop));
     assert_eq!(store.get_state_item("s", 18).unwrap().unwrap(), b"\"needle-18\"");

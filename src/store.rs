@@ -6645,6 +6645,8 @@ mod tests {
         store.create_branch("side", None).unwrap();
         store.append(RecordInput::raw("event", b"one".to_vec())).unwrap();
         store.sync().unwrap();
+        // The next sync has a record to fsync.
+        store.append(RecordInput::raw("event", b"two".to_vec())).unwrap();
         (store, config)
     }
 
