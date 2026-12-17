@@ -268,13 +268,33 @@ impl RecordLog {
         fsync(&file, recovery.as_ref())?;
 
         let log = Self {
-            file: RwLock::new(file),
             next_id: RwLock::new(index.max_id() + 1),
-            file_size: RwLock::new(valid_len),
             longest: RwLock::new(index.longest()),
             checked_from,
-            writes_since_sync: RwLock::new(0),
             sync_interval: if sync_interval == 0 { 1 } else { sync_interval },
+            recovery,
+            ..Self::over(file, valid_len)
+        };
+        Ok((log, index))
+    }
+
+    /// The log at `path` for reads alone: nothing is checked, cut or synced,
+    /// so a process may go on writing it.
+    pub(crate) fn open_to_read(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self::over(file, len))
+    }
+
+    fn over(file: File, valid_len: u64) -> Self {
+        Self {
+            file: RwLock::new(file),
+            next_id: RwLock::new(1),
+            file_size: RwLock::new(valid_len),
+            longest: RwLock::new(valid_len),
+            checked_from: 0,
+            writes_since_sync: RwLock::new(0),
+            sync_interval: Self::DEFAULT_SYNC_INTERVAL,
             sync_bytes: Self::SYNC_BYTES,
             durability_failure: Mutex::new(None),
             unsynced: Mutex::new(Unsynced {
@@ -289,9 +309,8 @@ impl RecordLog {
             write_failures: Mutex::new(0),
             #[cfg(test)]
             read_failures: Mutex::new(0),
-            recovery,
-        };
-        Ok((log, index))
+            recovery: None,
+        }
     }
 
     /// Recovery report if a torn tail was truncated on open, else `None`.
@@ -344,16 +363,28 @@ impl RecordLog {
             linked_to: input.linked_to,
         };
 
+        let offset = self.write_record(&mut file, &record)?;
+        Ok((record, offset))
+    }
+
+    /// Append `record` as it is, with its own ID and time.
+    pub(crate) fn append_record(&self, record: &Record) -> Result<u64> {
+        let mut file = self.file.write();
+        self.refuse_while_lost()?;
+        self.write_record(&mut file, record)
+    }
+
+    fn write_record(&self, file: &mut File, record: &Record) -> Result<u64> {
         let offset = *self.file_size.read();
         let (new_size, kept) = {
             let mut unsynced = self.unsynced.lock();
             let start = unsynced.bytes.len();
-            let needed = start + Self::encoded_len(&record);
+            let needed = start + Self::encoded_len(record);
             if needed > unsynced.bytes.capacity() {
                 let doubled = (unsynced.bytes.capacity() * 2).min(self.sync_bytes);
                 unsynced.bytes.reserve_exact(needed.max(doubled) - start);
             }
-            Self::encode_record_into(&record, &mut unsynced.bytes);
+            Self::encode_record_into(record, &mut unsynced.bytes);
             let written = self.write_failure().and_then(|()| {
                 file.seek(SeekFrom::Start(offset))?;
                 file.write_all(&unsynced.bytes[start..])
@@ -373,7 +404,7 @@ impl RecordLog {
         let mut writes = self.writes_since_sync.write();
         *writes += 1;
         if *writes >= self.sync_interval || kept > self.sync_bytes {
-            match self.fsync(&file) {
+            match self.fsync(file) {
                 Ok(()) => {
                     *writes = 0;
                     self.synced_to(new_size);
@@ -382,7 +413,7 @@ impl RecordLog {
             }
         }
 
-        Ok((record, offset))
+        Ok(offset)
     }
 
     fn refuse_while_lost(&self) -> Result<()> {
@@ -619,6 +650,31 @@ impl RecordLog {
             error
         })?;
         Ok((record, file.stream_position()?))
+    }
+
+    /// The start of the record at `offset`, which holds its ID, sequence,
+    /// branch and time, and where the record ends. Its payload isn't read.
+    pub(crate) fn head_at(&self, offset: u64) -> Result<([u8; 38], u64)> {
+        let mut file = self.file.write();
+        file.seek(SeekFrom::Start(offset))?;
+        let mut head = [0u8; 38];
+        file.read_exact(&mut head)?;
+        let mut count = |skip: i64, bytes: usize| -> Result<i64> {
+            file.seek(SeekFrom::Current(skip))?;
+            let mut count = [0u8; 8];
+            file.read_exact(&mut count[..bytes])?;
+            Ok(i64::from_le_bytes(count))
+        };
+        let record_type = count(0, 2)?;
+        let payload = count(record_type + 1, 4)?;
+        let caused_by = count(payload, 2)?;
+        let linked_to = count(8 * caused_by, 2)?;
+        drop(count);
+        let end = file.stream_position()? + 8 * linked_to as u64 + 4;
+        if &head[..4] != LOG_MAGIC || end > *self.file_size.read() {
+            return Err(StoreError::InvalidFormat(format!("no whole record at offset {offset}")));
+        }
+        Ok((head, end))
     }
 
     /// Iterate all records from the beginning.

@@ -49,11 +49,12 @@ pub(crate) fn is_non_append_change(op: &StateOperation) -> bool {
         StateOperation::Redact { .. }
             | StateOperation::Edit { .. }
             | StateOperation::Set(_)
+            | StateOperation::Patch(_)
             | StateOperation::Delta { .. }
     )
 }
 
-fn replaced_item_count(data: &[u8]) -> Option<usize> {
+pub(super) fn replaced_item_count(data: &[u8]) -> Option<usize> {
     if data.is_empty() {
         Some(0)
     } else {
@@ -606,7 +607,11 @@ impl StateManager {
             .strategies
             .get(id)
             .ok_or_else(|| StoreError::StateNotRegistered(id.to_string()))?;
-        if std::mem::discriminant(existing) != std::mem::discriminant(&strategy) {
+        // A `Patch` state reads as a `Snapshot` one, record by record.
+        let whole = |s: &StateStrategy| matches!(s, StateStrategy::Snapshot | StateStrategy::Patch);
+        if std::mem::discriminant(existing) != std::mem::discriminant(&strategy)
+            && !(whole(existing) && whole(&strategy))
+        {
             return Err(StoreError::InvalidOperation(format!(
                 "update_state_strategy('{}'): cannot change strategy kind ({:?} -> {:?})",
                 id, existing, strategy
@@ -739,6 +744,13 @@ impl StateManager {
                     counted_from_value = true;
                 }
             }
+            StateOperation::Patch(patch) => {
+                head.ops_since_delta_snapshot += 1;
+                if let Some(count) = patch.item_count {
+                    head.item_count = count;
+                    counted_from_value = true;
+                }
+            }
             StateOperation::TreeSet { .. } => {
                 head.ops_since_delta_snapshot += 1;
                 // An estimate: overwrites count as inserts (newness is
@@ -844,6 +856,12 @@ impl StateManager {
         }
 
         Ok(())
+    }
+
+    /// Keep `value` as the state's, whose head was just written at `offset`.
+    pub(crate) fn keep_value(&self, branch_id: BranchId, state_id: &str, offset: u64, value: Vec<u8>) {
+        let value = Arc::new(StateBytes { data: value, canonical: false });
+        self.cache.write().put(format!("{}:{}", branch_id.0, state_id), offset, value);
     }
 
     /// Run the code a test set for `point`, once, if it set any.
@@ -1541,7 +1559,7 @@ impl StateManager {
         };
 
         match strategy {
-            StateStrategy::Snapshot => None, // Set strategy always stores full value
+            StateStrategy::Snapshot | StateStrategy::Patch => None, // each value is whole or a patch
             StateStrategy::Delta { snapshot_every } => {
                 if head.ops_since_delta_snapshot >= *snapshot_every {
                     Some(SnapshotNeeded::Full)
@@ -2127,6 +2145,36 @@ impl StateManager {
         }
 
         Ok(())
+    }
+
+    /// Write the `state.bin` at `from` to `to`, for a copy of the log that
+    /// holds the record at each offset at `moved` of it.
+    /// With `whole`, for a release that doesn't know the `Patch` strategy.
+    pub(crate) fn save_moved(from: &Path, to: &Path, moved: &HashMap<u64, u64>, whole: bool) -> Result<()> {
+        let mut manager = Self::load(from)?;
+        manager.path = to.to_path_buf();
+        manager.field_index_path = to.with_file_name("state-indexes.bin");
+        for head in manager.index.write().heads.by_branch.values_mut().flat_map(|heads| heads.values_mut()) {
+            let offsets = [
+                Some(&mut head.head_offset),
+                head.last_delta_snapshot_offset.as_mut(),
+                head.last_full_snapshot_offset.as_mut(),
+            ];
+            for offset in offsets.into_iter().flatten() {
+                *offset = *moved.get(&*offset).ok_or_else(|| {
+                    StoreError::Corruption(format!("state.bin names offset {offset}, where no record starts"))
+                })?;
+            }
+        }
+        for strategy in manager.index.write().strategies.values_mut() {
+            if whole && matches!(strategy, StateStrategy::Patch) {
+                *strategy = StateStrategy::Snapshot;
+            }
+        }
+        for checks in manager.counts.write().values_mut() {
+            checks.retain(|_, check| moved.get(&check.at).map(|&at| check.at = at).is_some());
+        }
+        manager.save()
     }
 
     /// Encode and publish `state.bin` from the guards `save` holds.

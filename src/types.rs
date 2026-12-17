@@ -236,6 +236,10 @@ pub enum StateStrategy {
     /// Store full value on each change.
     Snapshot,
 
+    /// Store each value as its difference from the one before, and now and
+    /// then whole. Reads and writes are those of `Snapshot`.
+    Patch,
+
     /// Store deltas with periodic snapshots.
     Delta { snapshot_every: u64 },
 
@@ -351,6 +355,34 @@ pub enum StateOperation {
         name: String,
         operation: Box<StateOperation>,
     },
+
+    /// A `Set` as its difference from the value at the record before it in
+    /// the chain, which is a whole value or a patch itself. Only the store
+    /// makes one.
+    Patch(Patch),
+}
+
+/// The steps that make a value from the one before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    pub steps: Vec<PatchStep>,
+    /// The length and the CRC-32 of the new value.
+    pub len: u64,
+    pub crc32: u32,
+    /// The bytes that the patches since the last whole value take in the log,
+    /// this one included, and how many they are.
+    pub patch_sum: u64,
+    pub patches: u32,
+    /// The items of the new value, if it is a JSON array.
+    pub item_count: Option<usize>,
+}
+
+/// The next bytes of a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PatchStep {
+    /// So many bytes from this one on of the value before.
+    Copy(u64, u64),
+    Insert(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
 impl StateOperation {
@@ -360,6 +392,15 @@ impl StateOperation {
         match self {
             StateOperation::AppendMany(_) => true,
             StateOperation::Field { operation, .. } => operation.contains_append_many(),
+            _ => false,
+        }
+    }
+
+    /// Whether this operation is, or carries inside a `Field`, a `Patch`.
+    pub(crate) fn contains_patch(&self) -> bool {
+        match self {
+            StateOperation::Patch(_) => true,
+            StateOperation::Field { operation, .. } => operation.contains_patch(),
             _ => false,
         }
     }

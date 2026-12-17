@@ -9,6 +9,9 @@ pub(crate) enum Reach {
     /// It holds every change since the snapshot before it, so the walk goes
     /// on to that snapshot.
     SinceSnapshot,
+    /// It makes a whole value from the one before it, so the walk goes on to
+    /// that one, whatever covers it.
+    Patch,
     /// It changes the value before it.
     Change,
 }
@@ -45,6 +48,7 @@ impl<'a> ChainWalk<'a> {
                 StateOperation::DeltaSnapshot(_) | StateOperation::TreeDeltaSnapshot(_) => {
                     Reach::SinceSnapshot
                 }
+                StateOperation::Patch(_) => Reach::Patch,
                 _ => Reach::Change,
             };
             Ok(Step { prev: update.prev_update_offset, reach, value: update.operation })
@@ -92,7 +96,7 @@ impl<T, F: FnMut(&Record, u64, bool) -> Result<Step<T>>> Iterator for ChainWalk<
                 Reach::Whole => self.next = None,
                 Reach::SinceSnapshot => self.covered = true,
                 Reach::Change if self.covered => continue,
-                Reach::Change => {}
+                Reach::Patch | Reach::Change => {}
             }
             return Some(Ok(step.value));
         }

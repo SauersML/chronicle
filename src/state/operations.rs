@@ -105,7 +105,7 @@ pub fn materialize_operations(ops: Vec<StateOperation>) -> Result<Vec<u8>> {
 pub(crate) fn materialize_operations_tagged(ops: Vec<StateOperation>) -> Result<(Vec<u8>, bool)> {
     let mut acc = Materialized::Raw(Vec::new());
 
-    for op in ops {
+    for op in super::patch::resolve(ops)? {
         match op {
             StateOperation::Set(value)
             | StateOperation::Snapshot(value)
@@ -262,6 +262,7 @@ pub(crate) fn array_len_from(base: usize, ops: &[StateOperation]) -> Option<usiz
             StateOperation::Set(value) | StateOperation::Snapshot(value) => {
                 len = json_array_len(value)?;
             }
+            StateOperation::Patch(patch) => len = patch.item_count?,
             StateOperation::Append(item) => {
                 if !is_json(item) {
                     return None;
@@ -303,6 +304,8 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
         StateOperation::Set(value) => Ok(value),
 
         StateOperation::Snapshot(value) => Ok(value),
+
+        StateOperation::Patch(patch) => super::patch::apply(&state, &[patch]),
 
         StateOperation::DeltaSnapshot(delta_items) => {
             // Delta snapshot contains items added since last delta/full snapshot.

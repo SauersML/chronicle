@@ -10,6 +10,7 @@ mod field_index;
 mod logged_items;
 mod manager;
 mod operations;
+pub(crate) mod patch;
 mod tracked;
 
 pub use cache::StateItems;

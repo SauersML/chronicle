@@ -35,6 +35,7 @@
 mod atomic_file;
 pub mod blobs;
 pub mod branches;
+pub mod convert;
 pub mod error;
 #[cfg(feature = "napi-bindings")]
 pub mod napi;

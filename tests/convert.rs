@@ -1,0 +1,162 @@
+//! A store copied to patches and back keeps every record and every earlier
+//! moment, and the store it was copied from isn't touched.
+
+use chronicle::convert::{check_converted, convert, copy_records, Form, Limits};
+use chronicle::{
+    BranchId, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig, TreeEntry,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+const PATCHES: Form = Form::Patches(Limits { times: 4, patches: 100 });
+
+fn open(path: &Path) -> chronicle::Result<Store> {
+    Store::open_or_create(StoreConfig { path: path.into(), blob_cache_size: 10, create_if_missing: true })
+}
+
+fn rows(count: usize, salt: usize) -> Vec<String> {
+    (0..count).map(|i| format!(r#"{{"id":"row-{i}","text":"{:032x}"}}"#, (i + salt) * 7919)).collect()
+}
+
+fn json(rows: &[String]) -> Vec<u8> {
+    format!("[{}]", rows.join(",")).into_bytes()
+}
+
+const LIST: StateStrategy = StateStrategy::AppendLog { delta_snapshot_every: 5, full_snapshot_every: 4 };
+const TREE: StateStrategy = StateStrategy::Tree { delta_snapshot_every: 5, full_snapshot_every: 4 };
+const STATES: [(&str, StateStrategy); 6] = [
+    ("table", StateStrategy::Snapshot),
+    ("patched", StateStrategy::Patch),
+    ("object", StateStrategy::Patch),
+    ("small", StateStrategy::Snapshot),
+    ("list", LIST),
+    ("tree", TREE),
+];
+
+/// Every kind of update, on branches that share their start.
+fn fill(store: &Store) {
+    for (id, strategy) in STATES {
+        store.register_state(StateRegistration { id: id.into(), strategy, initial_value: None }).unwrap();
+    }
+    let mut table = rows(600, 0);
+    store.update_state("list", StateOperation::Set(json(&rows(40, 0)))).unwrap();
+    let mut branch = store.current_branch().id;
+    for n in 0..240 {
+        let set = |id: &str, value: Vec<u8>| store.update_state_on(branch, id, StateOperation::Set(value)).unwrap();
+        store.append(RecordInput::raw("message", format!("message {n}").into_bytes())).unwrap();
+        let at = n * 7919 % table.len();
+        table[at] = format!(r#"{{"id":"changed-{n}"}}"#);
+        set("table", json(&table));
+        set("patched", json(&table));
+        set("object", format!(r#"{{"n":{n},"table":[{}]}}"#, table[..99].join(", ")).into_bytes());
+        set("small", n.to_string().into_bytes());
+        let entry = TreeEntry { blob_hash: format!("{n:064x}"), size: n as u64, mode: 0o644 };
+        store.update_state_on(branch, "tree", StateOperation::TreeSet { path: format!("f{}", n % 30), entry }).unwrap();
+        let operation = match n % 60 {
+            20 => StateOperation::Edit { index: n % 30, new_value: format!(r#"{{"edited":{n}}}"#).into_bytes() },
+            40 => StateOperation::Redact { start: 3, end: 4 },
+            50 => StateOperation::AppendMany(rows(3, n).into_iter().map(String::into_bytes).collect()),
+            _ => StateOperation::Append(format!(r#"{{"appended":{n}}}"#).into_bytes()),
+        };
+        store.update_state_on(branch, "list", operation).unwrap();
+        if n % 70 == 69 {
+            store.compact_state_on(branch, "patched").unwrap();
+        }
+        let main = store.current_branch();
+        if n == 80 {
+            branch = store.create_branch("fork", None).unwrap().id;
+        }
+        if n == 160 {
+            branch = store.create_branch_at("earlier", &main.name, Sequence(main.head.0 / 2)).unwrap().id;
+        }
+    }
+    store.store_blob(b"a blob", "text/plain").unwrap();
+    store.append(RecordInput::raw("state_update", b"not an update".to_vec())).unwrap();
+    store.sync().unwrap();
+}
+
+/// Every state of every branch at every sequence, and how many items it has.
+fn every_moment(path: &Path) -> Vec<(BranchId, &'static str, u64, Option<Vec<u8>>, Option<usize>)> {
+    let store = open(path).unwrap();
+    let mut branches = store.list_branches();
+    branches.sort_by_key(|branch| branch.id.0);
+    let mut moments = Vec::new();
+    for branch in branches {
+        for (id, _) in STATES {
+            let len = store.get_state_len_on(branch.id, id).unwrap();
+            for at in 0..=branch.head.0 {
+                moments.push((branch.id, id, at, store.get_state_at_on(branch.id, id, Sequence(at)).unwrap(), len));
+            }
+        }
+    }
+    moments
+}
+
+fn bytes(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_store_goes_to_patches_and_back_with_every_moment_and_byte() {
+    let dir = TempDir::new().unwrap();
+    let [first, whole, patches, back] = ["first", "whole", "patches", "back"].map(|name| dir.path().join(name));
+    fill(&open(&first).unwrap());
+    // As a release before patches wrote it.
+    convert(&first, &whole, Form::Whole).unwrap();
+    assert_eq!(fs::read(whole.join("MANIFEST")).unwrap()[4..6], [2, 1], "only the feature for AppendMany");
+    let moments = every_moment(&whole);
+    assert!(moments == every_moment(&first));
+
+    let before = bytes(&whole);
+    let done = convert(&whole, &patches, PATCHES).unwrap();
+    assert!(before == bytes(&whole), "the store is only read");
+    assert!(done.changed > 600 && done.log_after * 5 < done.log_before, "{done:?}");
+    assert_eq!(check_converted(&whole, &patches).unwrap(), done.records);
+    assert!(moments == every_moment(&patches));
+    assert!(open(&patches).unwrap().recovery().is_none());
+
+    convert(&patches, &back, Form::Whole).unwrap();
+    assert!(fs::read(back.join("records.log")).unwrap() == fs::read(whole.join("records.log")).unwrap());
+    assert!(moments == every_moment(&back));
+
+    // The copy goes on like the store.
+    for path in [&whole, &patches] {
+        let store = open(path).unwrap();
+        store.update_state_strategy("table", StateStrategy::Patch).unwrap();
+        store.update_state("table", StateOperation::Set(json(&rows(601, 0)))).unwrap();
+        store.update_state("list", StateOperation::Append(b"1".to_vec())).unwrap();
+        assert!(store.store_blob(b"a blob", "text/plain").is_ok());
+        drop(store);
+    }
+    assert!(every_moment(&whole) == every_moment(&patches));
+}
+
+#[test]
+fn a_copy_is_made_beside_a_writer_goes_on_after_a_stop_and_is_no_store_until_it_is_whole() {
+    let dir = TempDir::new().unwrap();
+    let [first, whole, patches] = ["first", "whole", "patches"].map(|name| dir.path().join(name));
+    fill(&open(&first).unwrap());
+    convert(&first, &whole, Form::Whole).unwrap();
+    let store = open(&whole).unwrap();
+    let copied = copy_records(&whole, &patches, PATCHES).unwrap();
+    assert!(convert(&whole, &patches, PATCHES).is_err(), "the store is open");
+    assert!(open(&patches).is_err(), "a copy without a MANIFEST isn't a store");
+    store.update_state("table", StateOperation::Set(json(&rows(602, 0)))).unwrap();
+    drop(store);
+    // The copy stopped inside a record.
+    let log = fs::OpenOptions::new().write(true).open(patches.join("records.log")).unwrap();
+    log.set_len(copied.log_after - 10).unwrap();
+    let done = convert(&whole, &patches, PATCHES).unwrap();
+    assert_eq!((done.found, done.records), (copied.records - 1, 2));
+    assert_eq!(check_converted(&whole, &patches).unwrap(), copied.records + 1);
+    assert!(every_moment(&whole) == every_moment(&patches));
+    assert!(convert(&whole, &patches, PATCHES).is_err(), "never over a store");
+}

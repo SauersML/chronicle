@@ -108,8 +108,13 @@ const STORE_VERSION_FEATURES: u8 = 2;
 /// in the MANIFEST before the first one is written.
 const FEATURE_APPEND_MANY: u64 = 1 << 0;
 
+/// Format feature: a state update may name bytes held elsewhere in the log
+/// (`StateOperation::Patch`). Set in the MANIFEST before the first one is
+/// written, and before `state.bin` first holds the `Patch` strategy.
+const FEATURE_PLACES: u64 = 1 << 1;
+
 /// Every format feature this build reads.
-const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY;
+const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY | FEATURE_PLACES;
 
 /// The length of a MANIFEST's header, the magic and the version byte, which
 /// every MANIFEST holds.
@@ -1092,7 +1097,8 @@ impl Store {
         let id = registration.id.clone();
         self.state.register_state(registration)?;
         write.checkpoint_required = true;
-        self.sync_locked(&mut write)
+        self.name_strategy(&mut write, &id)
+            .and_then(|()| self.sync_locked(&mut write))
             .inspect_err(|_| self.state.restore_strategy(&id, None))
     }
 
@@ -1112,8 +1118,17 @@ impl Store {
         let previous = self.state.get_strategy(state_id);
         self.state.update_state_strategy(state_id, strategy)?;
         write.checkpoint_required = true;
-        self.sync_locked(&mut write)
+        self.name_strategy(&mut write, state_id)
+            .and_then(|()| self.sync_locked(&mut write))
             .inspect_err(|_| self.state.restore_strategy(state_id, previous))
+    }
+
+    /// Name in the MANIFEST what a build needs to know the state's strategy.
+    fn name_strategy(&self, write: &mut WriteState, state_id: &str) -> Result<()> {
+        match self.state.get_strategy(state_id) {
+            Some(crate::types::StateStrategy::Patch) => self.require_features(write, FEATURE_PLACES),
+            _ => Ok(()),
+        }
     }
 
     /// Update a state and record it.
@@ -1531,6 +1546,12 @@ impl Store {
             ));
         }
 
+        if operation.contains_patch() {
+            return Err(StoreError::InvalidOperation(
+                "only the store makes a Patch: Set the value of a state with the patch strategy".into(),
+            ));
+        }
+
         // Validate operation WITHOUT loading full state (critical for 50M+ operations)
         // - Append, AppendMany: Always succeed, no validation needed (beyond
         //   the batch holding an item, above)
@@ -1594,11 +1615,16 @@ impl Store {
             _ => {}
         }
 
+        let stored = match self.patch_of(branch.id, state_id, prev_update_offset, &operation) {
+            Some(patch) => StateOperation::Patch(patch),
+            None => operation.clone(),
+        };
+
         // A record a build without one of the format features can't read
         // goes into the log only once the MANIFEST names that feature, so
         // such a build refuses the store at open instead of part way
         // through it. If the MANIFEST can't be rewritten, nothing is written.
-        self.require_features(&mut write, Self::features_of(&operation))?;
+        self.require_features(&mut write, Self::features_of(&stored))?;
 
         // Create the state update record payload
         let update = StateUpdateRecord {
@@ -1606,7 +1632,7 @@ impl Store {
             global_sequence: next_seq,
             state_id: state_id.to_string(),
             prev_update_offset,
-            operation: operation.clone(),
+            operation: stored,
             timestamp: Timestamp::now(),
         };
 
@@ -1638,6 +1664,12 @@ impl Store {
             &operation,
             content_preserving,
         )?;
+        if let (StateOperation::Set(value), Some(crate::types::StateStrategy::Patch)) =
+            (&operation, self.state.get_strategy(state_id))
+        {
+            // The next one is made from it.
+            self.state.keep_value(branch.id, state_id, offset, value.clone());
+        }
         write.unsaved_updates = write.unsaved_updates.saturating_add(1);
 
         // Update branch head
@@ -1809,7 +1841,7 @@ impl Store {
         let strategy = self.state.get_strategy(state_id);
         let schedules_snapshots = !matches!(
             strategy,
-            None | Some(crate::types::StateStrategy::Snapshot)
+            None | Some(crate::types::StateStrategy::Snapshot | crate::types::StateStrategy::Patch)
         );
 
         // Walk chain to find the last update at or before target sequence
@@ -1902,6 +1934,11 @@ impl Store {
                     StateOperation::DeltaSnapshot(_) | StateOperation::TreeDeltaSnapshot(_) => {
                         operations.push(update.operation.clone());
                         hit_snapshot = true;
+                    }
+                    // It counts its own items, so nothing older is read.
+                    StateOperation::Patch(patch) if patch.item_count.is_some() => {
+                        known_base_len = patch.item_count;
+                        value_complete = true;
                     }
                     _ => {
                         if !hit_snapshot {
@@ -3568,11 +3605,47 @@ impl Store {
 
     /// The format features a store must name to hold `operation`.
     fn features_of(operation: &StateOperation) -> u64 {
+        let mut features = 0;
         if operation.contains_append_many() {
-            FEATURE_APPEND_MANY
-        } else {
-            0
+            features |= FEATURE_APPEND_MANY;
         }
+        if operation.contains_patch() {
+            features |= FEATURE_PLACES;
+        }
+        features
+    }
+
+    /// The feature that a store in patches names.
+    pub(crate) const PATCHES: u64 = FEATURE_PLACES;
+
+    /// A `Set` of a `Patch` state as a patch from the value at `head`. `None`
+    /// has it stored as it is: a first value, one unlike the last, one due to
+    /// be whole again, or one whose last value can't be read or isn't the one
+    /// its record names.
+    fn patch_of(
+        &self,
+        branch_id: BranchId,
+        state_id: &str,
+        head: Option<u64>,
+        operation: &StateOperation,
+    ) -> Option<crate::types::Patch> {
+        let StateOperation::Set(value) = operation else { return None };
+        if !matches!(self.state.get_strategy(state_id), Some(crate::types::StateStrategy::Patch)) {
+            return None;
+        }
+        let newest = StateUpdateRecord::decode(&self.log.read_at(head?).ok()?).ok()?;
+        let (old, before) = match newest.operation {
+            StateOperation::Set(old) | StateOperation::Snapshot(old) => (old, None),
+            StateOperation::Patch(before) => {
+                let old = self.state.get_state(branch_id, state_id).ok()??;
+                if old.len() as u64 != before.len || crc32fast::hash(&old) != before.crc32 {
+                    return None;
+                }
+                (old, Some(before))
+            }
+            _ => return None,
+        };
+        crate::types::Patch::between(&old, value, before.as_ref(), Default::default())
     }
 
     /// Finish a failed metadata checkpoint, or retry a failed fsync of the
@@ -3993,7 +4066,7 @@ impl Store {
     // mid-write can't leave a MANIFEST that create refuses and open can't read.
     // Only create calls it, under the lock and once it has found no MANIFEST,
     // so a version 2 MANIFEST is never written back to version 1.
-    fn write_manifest(path: &Path) -> Result<()> {
+    pub(crate) fn write_manifest(path: &Path) -> Result<()> {
         crate::atomic_file::Checkpoint::default().save(&path.join("MANIFEST"), &[STORE_MAGIC, &[STORE_VERSION]])
     }
 
@@ -4006,7 +4079,7 @@ impl Store {
     /// directories, or Windows, where nothing here syncs one), a power loss
     /// can undo the rename, as it can undo a checkpoint save. A version 1
     /// store is never written back: features are only ever added.
-    fn write_manifest_features(path: &Path, features: u64) -> Result<()> {
+    pub(crate) fn write_manifest_features(path: &Path, features: u64) -> Result<()> {
         crate::atomic_file::Checkpoint::default().save(
             &path.join("MANIFEST"),
             &[STORE_MAGIC, &[STORE_VERSION_FEATURES], &features.to_le_bytes()],
@@ -4015,7 +4088,7 @@ impl Store {
 
     /// Check the MANIFEST and return the format features it names (none
     /// for version 1).
-    fn verify_manifest(path: &Path) -> Result<u64> {
+    pub(crate) fn verify_manifest(path: &Path) -> Result<u64> {
         use std::io::Read;
 
         let manifest_path = path.join("MANIFEST");
