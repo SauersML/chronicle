@@ -1,6 +1,6 @@
-//! convert patches TIMES COUNT FROM TO | whole FROM TO | check FROM TO | share DIR
+//! convert patches TIMES COUNT FROM TO | whole FROM TO | share DIR
 
-use chronicle::convert::{check_converted, convert, Form, Limits};
+use chronicle::convert::{convert, Form, Limits};
 use chronicle::{BranchId, RecordLog, StateOperation, StateUpdateRecord};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -64,8 +64,7 @@ fn main() {
         }
         ["whole", from, to] => format!("{:?}", convert(from.as_ref(), to.as_ref(), Form::Whole).unwrap()),
         ["share", dir] => share(dir.as_ref()),
-        ["check", from, to] => format!("{} records are the same", check_converted(from.as_ref(), to.as_ref()).unwrap()),
-        _ => panic!("convert patches TIMES COUNT FROM TO | whole FROM TO | check FROM TO | share DIR"),
+        _ => panic!("convert patches TIMES COUNT FROM TO | whole FROM TO | share DIR"),
     };
     let memory = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let peak = memory.lines().find(|line| line.starts_with("VmHWM")).unwrap_or("").to_string();

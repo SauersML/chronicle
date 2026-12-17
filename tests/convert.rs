@@ -1,7 +1,7 @@
 //! A store copied to patches and back keeps every record and every earlier
 //! moment, and the store it was copied from isn't touched.
 
-use chronicle::convert::{check_converted, convert, copy_records, Form, Limits};
+use chronicle::convert::{convert, copy_records, Form, Limits};
 use chronicle::{
     BranchId, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig, TreeEntry,
 };
@@ -123,7 +123,6 @@ fn a_store_goes_to_patches_and_back_with_every_moment_and_byte() {
     let done = convert(&whole, &patches, PATCHES).unwrap();
     assert!(before == bytes(&whole), "the store is only read");
     assert!(done.changed > 300 && done.log_after * 5 < done.log_before, "{done:?}");
-    assert_eq!(check_converted(&whole, &patches).unwrap(), done.records);
     assert!(moments == every_moment(&patches));
     assert!(open(&patches).unwrap().recovery().is_none());
 
@@ -150,6 +149,27 @@ fn a_store_goes_to_patches_and_back_with_every_moment_and_byte() {
 }
 
 #[test]
+fn a_copy_that_differs_never_becomes_a_store() {
+    let dir = TempDir::new().unwrap();
+    let [first, whole, patches] = ["first", "whole", "patches"].map(|name| dir.path().join(name));
+    fill(&open(&first).unwrap());
+    convert(&first, &whole, Form::Whole).unwrap();
+    copy_records(&whole, &patches, PATCHES).unwrap();
+    // The payload of the first message, with a checksum that fits again.
+    let path = patches.join("records.log");
+    let mut log = fs::read(&path).unwrap();
+    let at = log.windows(9).position(|bytes| bytes == b"message 0").unwrap();
+    log[at + 8] = b'1';
+    let end = at + 9 + 4;
+    let crc = crc32fast::hash(&log[at..at + 9]).to_le_bytes();
+    log[end..end + 4].copy_from_slice(&crc);
+    fs::write(&path, log).unwrap();
+    let error = convert(&whole, &patches, PATCHES).unwrap_err().to_string();
+    assert!(error.contains("isn't the same record"), "{error}");
+    assert!(open(&patches).is_err());
+}
+
+#[test]
 fn a_copy_is_made_beside_a_writer_goes_on_after_a_stop_and_is_no_store_until_it_is_whole() {
     let dir = TempDir::new().unwrap();
     let [first, whole, patches] = ["first", "whole", "patches"].map(|name| dir.path().join(name));
@@ -166,7 +186,6 @@ fn a_copy_is_made_beside_a_writer_goes_on_after_a_stop_and_is_no_store_until_it_
     log.set_len(copied.log_after - 10).unwrap();
     let done = convert(&whole, &patches, PATCHES).unwrap();
     assert_eq!((done.found, done.records), (copied.records - 1, 2));
-    assert_eq!(check_converted(&whole, &patches).unwrap(), copied.records + 1);
     assert!(every_moment(&whole) == every_moment(&patches));
     assert!(convert(&whole, &patches, PATCHES).is_err(), "never over a store");
 }

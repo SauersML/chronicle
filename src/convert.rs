@@ -7,6 +7,7 @@
 //! change: each update's link to the one before it, and the heads in
 //! `state.bin`. The store that is copied is only read.
 
+use crate::atomic_file::sync_directory_at;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
@@ -55,23 +56,26 @@ type Moved = HashMap<u64, u64>;
 /// `from`, and `convert` then copies only what it wrote since.
 pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     refuse_a_store(to)?;
+    let _to = lock(to)?;
     copy_log(from, to, form).map(|(done, _)| done)
 }
 
 /// Make `to` a store with everything that `from` holds, which no process may
 /// have open. Files under `blobs/` are linked where they can be. `to` has no
-/// MANIFEST until it is complete, so nothing opens it before. A run that
-/// stopped goes on where it was.
+/// MANIFEST until it is complete and every record in it was compared with the
+/// one it was made from, so nothing opens it before. A run that stopped goes
+/// on where it was.
 pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
-    // A copy that nothing opened yet has no such file.
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(from.join("LOCK"))?;
-    lock.try_lock_exclusive().map_err(|_| StoreError::Locked)?;
+    let _from = lock(from)?;
     let features = Store::verify_manifest(from)?;
     refuse_a_store(to)?;
+    let _to = lock(to)?;
     let (done, moved) = copy_log(from, to, form)?;
+    compare(from, to)?;
     StateManager::save_moved(&from.join("state.bin"), &to.join("state.bin"), &moved, matches!(form, Form::Whole))?;
     copy_synced(&from.join("branches.bin"), &to.join("branches.bin"))?;
     link_all(&from.join("blobs"), &to.join("blobs"))?;
+    sync_directory_at(to)?;
     let features = match form {
         Form::Patches(_) => features | Store::CONVERTED,
         Form::Whole => features & !Store::CONVERTED,
@@ -82,6 +86,14 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
         Store::write_manifest_features(to, features)?;
     }
     Ok(done)
+}
+
+/// Lock a store as `Store::open` does. A copy that nothing opened yet has no
+/// such file.
+fn lock(store: &Path) -> Result<File> {
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(store.join("LOCK"))?;
+    file.try_lock_exclusive().map_err(|_| StoreError::Locked)?;
+    Ok(file)
 }
 
 fn refuse_a_store(to: &Path) -> Result<()> {
@@ -126,7 +138,8 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
         let (offset, mut record) = read?;
         done.records += 1;
         if let Some(mut update) = update_of(&record) {
-            // A caller can append a record of this type that names any offset.
+            // Releases before 0.5 let a caller append a record of this type
+            // that names any offset.
             let prev = update.prev_update_offset;
             if prev.is_none_or(|prev| moved.contains_key(&prev)) {
                 let was_list = matches!(update.operation, StateOperation::List(_));
@@ -169,30 +182,19 @@ fn copy_log(from: &Path, to: &Path, form: Form) -> Result<(Converted, Moved)> {
 }
 
 /// Fail unless `to` holds exactly the records of `from`, in order, each byte
-/// for byte once a patch is the `Set` it was made from and its link names
-/// `from`'s place for it. Returns how many.
-pub fn check_converted(from: &Path, to: &Path) -> Result<u64> {
-    let source = RecordLog::open_to_read(&from.join("records.log"))?;
+/// for byte once both are written whole and the copy's link names `from`'s
+/// place for it. A record that is whole in `from` is compared as it is there.
+fn compare(from: &Path, to: &Path) -> Result<()> {
+    let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
     let copy = Arc::new(RecordLog::open_to_read(&to.join("records.log"))?);
     let mut copies = copy.iter();
-    let mut values = Values::new(&copy);
+    let (mut old, mut new) = (Values::new(&source), Values::new(&copy));
     let mut back = Moved::new();
-    let mut records = 0;
     for read in source.iter() {
-        let (offset, record) = read?;
+        let (offset, mut record) = read?;
         let (at, mut copied) = copies.next().ok_or_else(|| differs(offset))??;
-        if let Some(mut update) = update_of(&copied) {
-            let prev = update.prev_update_offset;
-            if prev.is_none_or(|prev| back.contains_key(&prev)) {
-                let was_list = matches!(update.operation, StateOperation::List(_));
-                update.operation = with_text(&copy, &copied, at, update.operation)?;
-                let changed = values.whole(&mut update, at)?;
-                update.prev_update_offset = prev.map(|prev| back[&prev]);
-                if changed || was_list || prev.is_some() {
-                    copied.payload = encoded(&update, copied.encoding)?;
-                }
-            }
-        }
+        old.restate(&mut record, offset, Some)?;
+        new.restate(&mut copied, at, |prev| back.get(&prev).copied())?;
         let same = record.id == copied.id
             && record.sequence == copied.sequence
             && record.branch == copied.branch
@@ -206,10 +208,9 @@ pub fn check_converted(from: &Path, to: &Path) -> Result<u64> {
             return Err(differs(offset));
         }
         back.insert(at, offset);
-        records += 1;
     }
     match copies.next() {
-        None => Ok(records),
+        None => Ok(()),
         Some(_) => Err(StoreError::Corruption("the copy holds more records than the store".into())),
     }
 }
@@ -251,6 +252,25 @@ impl<'a> Values<'a> {
             update.operation = StateOperation::Patch(patch);
         }
         Ok(changed)
+    }
+
+    /// Write the update that `record` at `offset` holds whole, with the link
+    /// that `link` gives for its own. One whose link names no update stays.
+    fn restate(&mut self, record: &mut Record, offset: u64, link: impl Fn(u64) -> Option<u64>) -> Result<()> {
+        let Some(mut update) = update_of(record) else { return Ok(()) };
+        let prev = update.prev_update_offset;
+        let moved = prev.and_then(link);
+        if moved.is_some() != prev.is_some() {
+            return Ok(());
+        }
+        let was_list = matches!(update.operation, StateOperation::List(_));
+        update.operation = with_text(self.log, record, offset, update.operation)?;
+        let changed = self.whole(&mut update, offset)?;
+        update.prev_update_offset = moved;
+        if changed || was_list || moved != prev {
+            record.payload = encoded(&update, record.encoding)?;
+        }
+        Ok(())
     }
 
     /// Make a patch the `Set` it was made from. `offset` is where `log` holds
@@ -309,16 +329,22 @@ fn copy_synced(from: &Path, to: &Path) -> Result<()> {
 
 fn link_all(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
+    if !from.exists() {
+        return Ok(());
+    }
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.path().is_dir() {
             link_all(&entry.path(), &target)?;
         } else if !target.exists() && fs::hard_link(entry.path(), &target).is_err() {
-            copy_synced(&entry.path(), &target)?;
+            // Half a file, as a kill leaves it, must not pass for the blob.
+            let part = target.with_extension("part");
+            copy_synced(&entry.path(), &part)?;
+            fs::rename(part, target)?;
         }
     }
-    Ok(())
+    Ok(sync_directory_at(to)?)
 }
 
 #[cfg(test)]
@@ -370,7 +396,6 @@ mod tests {
 
         let done = convert(&old, &patches, Form::Patches(Limits::default())).unwrap();
         assert!(done.changed > 30 && done.lists_in_json > 5 && done.lists_in_json_bytes > 0, "{done:?}");
-        check_converted(&old, &patches).unwrap();
         convert(&patches, &back, Form::Whole).unwrap();
         assert!(fs::read(old.join("records.log")).unwrap() == fs::read(back.join("records.log")).unwrap());
         let [new, patches] = [&new, &patches].map(|path| open(path));

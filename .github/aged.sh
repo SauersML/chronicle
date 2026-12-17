@@ -18,7 +18,7 @@ sha256sum $OLD $NEW
 size() { du -sb --apparent-size $1 | cut -f1; }
 echo "== proof: a small store of 0.8.1, every moment of every state on every branch"
 $OLD write s 400 whole; $OLD values s 0 > s.txt; cat s.txt
-$CONV patches 2 256 s sp; $CONV check s sp; $NEW values sp 0 > sp.txt; cat sp.txt
+$CONV patches 2 256 s sp; $NEW values sp 0 > sp.txt; cat sp.txt
 $NEW more sp 20 once; $CONV share sp; $NEW values sp 0 > more.txt
 $CONV whole sp sb; $OLD values sb 0 > sb.txt; cat sb.txt
 same() { [ "$(head -1 $1)" = "$(head -1 $2)" ] && echo "SAME $1 $2" || echo "DIFFERENT $1 $2"; }
@@ -34,7 +34,6 @@ done
 echo "== source unchanged"; sha256sum -c before.txt
 python3 cold.py o; echo "0.8.1 cold"; $OLD open o; echo warm; $OLD open o
 P=p-2-256
-echo "== record check"; $CONV check o $P
 echo "== values"; $OLD values o $N; $NEW values $P $N
 echo "== back"; $CONV whole $P b; cmp o/records.log b/records.log && echo "same bytes"; $OLD values b $N
 echo "== 0.8.1 on patches"; $OLD open $P 2>&1 | head -5 || true
