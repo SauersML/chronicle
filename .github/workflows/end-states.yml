@@ -1,7 +1,7 @@
 name: end states (throwaway)
 on: { push: { branches: ['feat/end-states'] } }
 permissions: { contents: read }
-concurrency: { group: end-states, cancel-in-progress: true }
+concurrency: { group: ts-changes, cancel-in-progress: false }
 jobs:
   one:
     runs-on: ubuntu-latest
