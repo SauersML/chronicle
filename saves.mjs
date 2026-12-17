@@ -5,6 +5,13 @@
 //   "holds"      = on all three machines the build with #99 has no climb in 65 minutes and ends less than 1 GB above its value before the first
 //                  sync. It saves right after the open; it has to save again in that time, or the hour doesn't count.
 //   "sensitive"  = 0.6.0 has at least one climb in its 20 minutes, on two of three machines. If not, the test says little about climbs.
+// Mode 'copy': the same work for four minutes, on a store whose message list is about to be written out in full once more (its 1000th
+// append), or has just been. In the hour on macOS 26 the one climb of 2.0 GB came at tick 2727: 90 appends of the build + 910 = 1000.
+// Rule, set before any numbers:
+//   "it is the copy" = on all three machines the new build rises by 1 GB or more within 80 s of the copy, and never by 1 GB in 80 s on
+//                      the store that has the copy behind it.
+//   "not new"        = 0.6.0 writes the same copy at the same tick (log growth within 1%). Its own climbs hide what the copy adds.
+//   This doesn't turn the hour's result into a pass. MallocLargeCache=0 is only reported.
 import { JsStore } from '@animalabs/chronicle'
 import { dlopen } from 'bun:ffi'
 import { statSync } from 'node:fs'
@@ -14,6 +21,7 @@ if (mode === 'build') {
   const st = JsStore.create({ path }); st.registerState({ id: ID, strategy: 'append_log' })
   const item = (i) => { const o = { id: 'm' + i, timestamp: 1.79e12 + i }; for (let f = 0; f < F; f++) o['f' + f] = `c-${f}-${(i * 2654435761 % 4294967296).toString(16)}-abcdefghijkl`; return o }
   for (let i = 0; i < N; i += 3000) st.appendManyToStateJson(ID, Array.from({ length: 3000 }, (_, k) => item(i + k)))
+  for (let i = 0; i < Number(process.env.PRE ?? 0); i++) st.appendToStateJson(ID, item(N + i))
   for (let f = 0; f < F && size('state-indexes.bin') < 125; f++) { st.registerStateFieldIndex(ID, '/f' + f, 'string'); st.sync(); console.log('fields', f + 1, 'state-indexes.bin', size('state-indexes.bin').toFixed(1), 'MB, state.bin', size('state.bin').toFixed(1), 'MB') }
   if (size('state-indexes.bin') < 100) throw new Error('index file too small for this test')
   st.close(); process.exit(0)
@@ -22,19 +30,19 @@ const mac = process.platform === 'darwin', SECS = Number(process.env.SECS ?? 120
 const sys = mac && dlopen('/usr/lib/libSystem.B.dylib', { proc_pid_rusage: { args: ['i32', 'i32', 'ptr'], returns: 'i32' } }).symbols
 const buf = new BigUint64Array(64), GB = 2 ** 30
 const now = () => { if (!mac) { const c = process.cpuUsage(); return { foot: process.memoryUsage().rss, wrote: 0, cpu: (c.user + c.system) / 1e6 } } if (sys.proc_pid_rusage(process.pid, 4, buf)) throw new Error('rusage'); const c = process.cpuUsage(); return { foot: Number(buf[9]), wrote: Number(buf[19]), cpu: (c.user + c.system) / 1e6 } }
-const st = JsStore.open({ path }); if (mode === 'steady') st.registerState({ id: 'small', strategy: 'snapshot' })
+const st = JsStore.open({ path }); if (mode === 'steady' || mode === 'copy') st.registerState({ id: 'small', strategy: 'snapshot' })
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-await sleep(5000); const a = now(), series = []; let n = 0, ms = 0, peak = a.foot, saved = statSync(path + '/state-indexes.bin').ino, saves = 0
+await sleep(5000); const a = now(), series = []; const logs = []; let n = 0, ms = 0, peak = a.foot, saved = statSync(path + '/state-indexes.bin').ino, saves = 0
 const timer = setInterval(() => {
   if (mode === 'one-append') st.appendToStateJson(ID, { id: 'x' + n, timestamp: 1.8e12 + n, f0: 'c' + n })
-  if (mode === 'steady') {
+  if (mode === 'steady' || mode === 'copy') {
     for (let k = 0; k < 3; k++) st.setStateJson('small', { n, k, text: 'x'.repeat(200) })
     if (n % 3 === 0) st.appendToStateJson(ID, { id: 'x' + n, timestamp: 1.8e12 + n, f0: 'c' + n, text: 'y'.repeat(2000) })
     else st.setStateJson('small', { n, k: 3 })
     const m = statSync(path + '/state-indexes.bin'); if (m.ino !== saved) { saved = m.ino; saves++ }
   }
   if (mode !== 'no-sync') { const t = performance.now(); st.sync(); ms += performance.now() - t }
-  n++; const x = now(); peak = Math.max(peak, x.foot); series.push((x.foot / GB).toFixed(2))
+  n++; const x = now(); peak = Math.max(peak, x.foot); series.push((x.foot / GB).toFixed(2)); logs.push(size('records.log'))
 }, 1000)
 await sleep(SECS * 1000); clearInterval(timer); const b = now()
 console.log(`RESULT ${process.env.BUILD} ${mode} | before ${(a.foot / GB).toFixed(2)} peak ${(peak / GB).toFixed(2)} end ${(b.foot / GB).toFixed(2)} GB | ${n} ticks, ${(ms / Math.max(n, 1)).toFixed(0)} ms per sync, CPU ${((b.cpu - a.cpu) / n).toFixed(3)} s per tick | wrote ${((b.wrote - a.wrote) / 1e6).toFixed(0)} MB`)
@@ -44,6 +52,13 @@ if (mode === 'steady') { // the climbs, counted once each: the next one starts a
   const g = series.map(Number), climbs = []; let from = 0
   for (let i = 1; i < g.length; i++) { const w = g.slice(Math.max(from, i - 80), i); const low = Math.min(...w); if (w.length && g[i] - low >= 1.5) { climbs.push(`${(g[i] - low).toFixed(1)} GB at ${i} s`); from = i } }
   console.log(`VERDICT ${process.env.BUILD} | climbs of 1.5 GB within 80 s: ${climbs.length} [${climbs.slice(0, 12).join(', ')}] | end minus start ${((b.foot - a.foot) / GB).toFixed(2)} GB | state-indexes.bin saved anew ${saves} times | ${(series.length / 60).toFixed(0)} minutes of ticks`)
+}
+if (mode === 'copy') {
+  const g = series.map(Number), at = logs.findIndex((x, i) => i && x - logs[i - 1] > 50), rise = (i) => Math.max(...g.slice(i, i + 80)) - g[i]
+  const best = (from) => { let r = 0, w = -1; for (let i = from; i < g.length; i++) if (rise(i) > r) { r = rise(i); w = i } return `${r.toFixed(2)} GB from tick ${w}` }
+  console.log(`COPY ${process.env.BUILD} | ${at < 0 ? 'no full copy' : `full copy at tick ${at}, log +${(logs[at] - logs[at - 1]).toFixed(1)} MB, memory ${g[at - 1]} before, highest in the next 80 s ${Math.max(...g.slice(at, at + 80))}`} | largest rise within 80 s, first minute left out: ${best(60)}`)
+  console.log('  every 5th second, GB:', series.filter((_, i) => i % 5 === 0).join(' '))
+  if ((process.env.WANT === 'yes') !== (at >= 0)) { console.log('FAILED the copy did not come where the test expects it'); process.exitCode = 1 }
 }
 if (mode === 'unchanged') console.log(Bun.spawnSync(['sudo', 'footprint', String(process.pid)]).stdout.toString().split('\n').slice(4, 14).join('\n'))
 st.close()

@@ -1,4 +1,4 @@
-name: an hour of saves
+name: memory at a full copy of the list
 on: { push: { branches: ['tmp/save-hour-2'] } }
 permissions: { contents: read, actions: read }
 jobs:
@@ -14,15 +14,18 @@ jobs:
       - run: |
           bun add @animalabs/chronicle@0.6.0
           P=node_modules/@animalabs/chronicle/chronicle.linux-x64-gnu.node; cp $P plain.node; NEW=$(find with99 -name '*linux-x64*.node' | head -1)
-          export SECS=40; bun saves.mjs build $RUNNER_TEMP/a
+          export SECS=40; PRE=905 bun saves.mjs build $RUNNER_TEMP/due; PRE=920 bun saves.mjs build $RUNNER_TEMP/done
           for b in with99 plain; do
             if [ $b = plain ]; then cp plain.node $P; else cp "$NEW" $P; fi
-            cp -R $RUNNER_TEMP/a $RUNNER_TEMP/$b; BUILD="linux $b" bun saves.mjs steady $RUNNER_TEMP/$b
+            for s in due done; do
+              W=no; if [ $s = due ]; then W=yes; fi
+              cp -R $RUNNER_TEMP/$s $RUNNER_TEMP/$b-$s; WANT=$W BUILD="linux $b $s" bun saves.mjs copy $RUNNER_TEMP/$b-$s
+            done
           done
-  hour:
+  copy:
     needs: check
-    strategy: { fail-fast: false, matrix: { machine: [macos-26, macos-15] } }
-    runs-on: ${{ matrix.machine }}
+    strategy: { fail-fast: false, matrix: { machine: [1, 2, 3] } }
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +38,12 @@ jobs:
           bun add @animalabs/chronicle@0.6.0
           P=node_modules/@animalabs/chronicle/chronicle.darwin-arm64.node; cp $P plain.node; NEW=$(find with99 -name '*darwin-arm64*.node' | head -1); shasum -a 256 plain.node "$NEW"
           export BUN_JSC_forceRAMSize=68719476736
-          bun saves.mjs build $RUNNER_TEMP/a; ls -l $RUNNER_TEMP/a
-          cp -c -R $RUNNER_TEMP/a $RUNNER_TEMP/new; cp -c -R $RUNNER_TEMP/a $RUNNER_TEMP/old
-          cp "$NEW" $P; SECS=3900 BUILD=with99 bun saves.mjs steady $RUNNER_TEMP/new || echo "FAILED with99"
-          cp plain.node $P; SECS=1200 BUILD=plain bun saves.mjs steady $RUNNER_TEMP/old || echo "FAILED plain"
+          PRE=860 bun saves.mjs build $RUNNER_TEMP/due; PRE=920 bun saves.mjs build $RUNNER_TEMP/done; ls -l $RUNNER_TEMP/due $RUNNER_TEMP/done
+          one() { # build, store, 'as is' or 'cache0'
+            if [ $1 = plain ]; then cp plain.node $P; else cp "$NEW" $P; fi
+            W=no; if [ $2 = due ]; then W=yes; fi
+            cp -c -R $RUNNER_TEMP/$2 $RUNNER_TEMP/$1-$2-$3
+            if [ $3 = cache0 ]; then export MallocLargeCache=0; else unset MallocLargeCache; fi
+            SECS=240 WANT=$W BUILD="$1 $2 $3" bun saves.mjs copy $RUNNER_TEMP/$1-$2-$3 || echo "FAILED $1 $2 $3"
+          }
+          for c in asis cache0; do for s in due done; do for b in with99 plain; do one $b $s $c; done; done; done
