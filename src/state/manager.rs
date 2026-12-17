@@ -4,15 +4,16 @@
 //! eliminating the need to keep all updates in memory. An LRU cache
 //! stores recently reconstructed states for fast repeated access.
 
-use super::cache::{reserialized, Item, SharedCache, StateBytes, StateItems};
+use super::cache::{reserialized, Item, SharedCache, StateBytes, StateItems, CHUNK};
+use super::places::Table;
 use super::tracked::Tracked;
 use super::field_index::{self, ChunkValues, FieldIndexKind, FieldIndexes};
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::types::{
-    BranchId, StateOperation, StateRegistration, StateStrategy, StateUpdateRecord, TreeOp,
-    TreeState,
+    BranchId, Copied, ListCopy, StateOperation, StateRegistration, StateStrategy, StateUpdateRecord,
+    TreeOp, TreeState,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -50,8 +51,13 @@ pub(crate) fn is_non_append_change(op: &StateOperation) -> bool {
             | StateOperation::Edit { .. }
             | StateOperation::Set(_)
             | StateOperation::Delta { .. }
+            | StateOperation::List(ListCopy { copied: Copied::Set, .. })
     )
 }
+
+/// The changes since a list's last full copy at which a `List` state takes the
+/// next one, whatever that costs. A cold read visits each of them in the log.
+const MAX_LIST_CHANGES: u64 = 4096;
 
 fn replaced_item_count(data: &[u8]) -> Option<usize> {
     if data.is_empty() {
@@ -606,7 +612,10 @@ impl StateManager {
             .strategies
             .get(id)
             .ok_or_else(|| StoreError::StateNotRegistered(id.to_string()))?;
-        if std::mem::discriminant(existing) != std::mem::discriminant(&strategy) {
+        // Both kinds of list read every operation the other one writes.
+        let same_kind = std::mem::discriminant(existing) == std::mem::discriminant(&strategy)
+            || existing.is_list() && strategy.is_list();
+        if !same_kind {
             return Err(StoreError::InvalidOperation(format!(
                 "update_state_strategy('{}'): cannot change strategy kind ({:?} -> {:?})",
                 id, existing, strategy
@@ -650,6 +659,7 @@ impl StateManager {
     ) -> Result<()> {
         let mut index = self.index.write();
 
+        let in_places = matches!(index.strategies.get(state_id), Some(StateStrategy::List));
         let branch_heads = index.heads.by_branch.entry(branch_id).or_default();
         // Where the chain stood before this record (`None`: first record).
         let prev_offset = branch_heads.get(state_id).map(|h| h.head_offset);
@@ -678,7 +688,8 @@ impl StateManager {
         // array, or no bytes at all for a Set or Delta.
         let mut counted_from_value = false;
         match operation {
-            StateOperation::Snapshot(data) => {
+            StateOperation::Snapshot(_)
+            | StateOperation::List(ListCopy { copied: Copied::Snapshot, .. }) => {
                 // Full snapshot resets everything
                 head.ops_since_delta_snapshot = 0;
                 head.delta_snapshots_since_full = 0;
@@ -687,17 +698,25 @@ impl StateManager {
                 head.has_non_append_since_snapshot = false; // Reset the flag
                 // Update item count from snapshot: array-shaped (AppendLog) states
                 // count elements, map-shaped (Tree) states count entries.
-                head.item_count = match serde_json::from_slice::<serde_json::Value>(data) {
-                    Ok(serde_json::Value::Array(arr)) => {
+                head.item_count = match operation {
+                    StateOperation::List(copy) => {
                         counted_from_value = true;
-                        arr.len()
+                        copy.count
                     }
-                    Ok(serde_json::Value::Object(map)) => map.len(),
+                    StateOperation::Snapshot(data) => match serde_json::from_slice(data) {
+                        Ok(serde_json::Value::Array(arr)) => {
+                            counted_from_value = true;
+                            arr.len()
+                        }
+                        Ok(serde_json::Value::Object(map)) => map.len(),
+                        _ => 0,
+                    },
                     _ => 0,
                 };
                 head.item_count_at_last_full = head.item_count;
             }
-            StateOperation::DeltaSnapshot(_) => {
+            StateOperation::DeltaSnapshot(_)
+            | StateOperation::List(ListCopy { copied: Copied::DeltaSnapshot, .. }) => {
                 // Delta snapshot resets op counter, increments delta counter
                 head.ops_since_delta_snapshot = 0;
                 head.delta_snapshots_since_full += 1;
@@ -739,6 +758,11 @@ impl StateManager {
                     counted_from_value = true;
                 }
             }
+            StateOperation::List(copy) => {
+                head.ops_since_delta_snapshot += 1;
+                head.item_count = copy.count;
+                counted_from_value = true;
+            }
             StateOperation::TreeSet { .. } => {
                 head.ops_since_delta_snapshot += 1;
                 // An estimate: overwrites count as inserts (newness is
@@ -778,6 +802,17 @@ impl StateManager {
             StateOperation::Field { .. } => {
                 head.ops_since_delta_snapshot += 1;
             }
+        }
+
+        // A read of the list ends at a `Set`, so no change before it counts
+        // toward the next full copy.
+        let is_set = matches!(
+            operation,
+            StateOperation::Set(_) | StateOperation::List(ListCopy { copied: Copied::Set, .. })
+        );
+        if in_places && is_set {
+            head.ops_since_delta_snapshot = 0;
+            head.delta_snapshots_since_full = 0;
         }
 
         // Carry what the store knows of the count to the new head: one
@@ -1024,7 +1059,7 @@ impl StateManager {
             .as_ref()
             .ok_or_else(|| StoreError::NotInitialized)?;
         let mut items = self.items_cache.read().peek(&cache_key, head.head_offset);
-        if items.is_none() && matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. })) {
+        if items.is_none() && self.get_strategy(state_id).is_some_and(|strategy| strategy.is_list()) {
             items = self.read_logged_items(log, &cache_key, head.head_offset)?;
         }
         if let Some(items) = items.filter(|items| items.joins_exactly) {
@@ -1065,7 +1100,7 @@ impl StateManager {
         let reserialize = |item: &[u8]| Some(Item::Held(Arc::from(reserialized(item)?)));
 
         match operation {
-            StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_)
+            StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_) | StateOperation::List(_)
                 if content_preserving =>
             {
                 Some(items)
@@ -1161,13 +1196,27 @@ impl StateManager {
         cache_key: &str,
         head_offset: u64,
     ) -> Result<Option<Arc<StateItems>>> {
-        let Some(items) = super::logged_items::read(log, head_offset)? else {
+        let Some(items) = super::logged_items::read(log, head_offset, true)? else {
             return Ok(None);
         };
         self.reconstructions.fetch_add(1, Ordering::Relaxed);
         let items = Arc::new(items);
         self.items_cache.write().put(cache_key.to_string(), head_offset, Arc::clone(&items));
         Ok(Some(items))
+    }
+
+    /// Note where the list copy at `head_offset` put its tables, so that the
+    /// next copy names those of the blocks that don't change until then.
+    pub(crate) fn note_list_tables(
+        &self,
+        branch_id: BranchId,
+        state_id: &str,
+        head_offset: u64,
+        tables: Vec<Table>,
+    ) {
+        if let Some(items) = self.items_cache.read().peek(&format!("{}:{state_id}", branch_id.0), head_offset) {
+            items.note_tables(tables);
+        }
     }
 
     /// The cached items at a head. The cache is unlocked when this returns:
@@ -1312,7 +1361,7 @@ impl StateManager {
             return Ok(None);
         };
         let mut fast_path = true;
-        if check.is_none() && matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. })) {
+        if check.is_none() && self.get_strategy(state_id).is_some_and(|strategy| strategy.is_list()) {
             match self.checked_item_count(branch_id, state_id)? {
                 ItemCount::NoHead => return Ok(None),
                 ItemCount::Counted(_) => {
@@ -1503,7 +1552,7 @@ impl StateManager {
     }
 
     /// Reconstruct state by traversing chain from disk.
-    fn reconstruct_from_disk(&self, log: &RecordLog, head_offset: u64) -> Result<(Vec<u8>, bool)> {
+    fn reconstruct_from_disk(&self, log: &Arc<RecordLog>, head_offset: u64) -> Result<(Vec<u8>, bool)> {
         self.reconstructions.fetch_add(1, Ordering::Relaxed);
         let mut operations = super::ChainWalk::new(log, head_offset, None).collect::<Result<Vec<_>>>()?;
 
@@ -1603,6 +1652,27 @@ impl StateManager {
                 } else {
                     None
                 }
+            }
+            StateStrategy::List => {
+                // A copy writes about 8 KiB for each block that changed and 16
+                // bytes for every other one. It is due once that is at most a
+                // quarter of what the changes since the last one took, at 256
+                // bytes or more each.
+                let changes = head.ops_since_delta_snapshot;
+                if head.delta_snapshots_since_full > 0 {
+                    return Some(SnapshotNeeded::Full);
+                }
+                if changes < 64 {
+                    return None;
+                }
+                let blocks = head.item_count.div_ceil(CHUNK) as u64;
+                let cached = self.items_cache.read().peek(&format!("{}:{state_id}", branch_id.0), head.head_offset);
+                let changed = match cached {
+                    Some(items) => items.blocks().filter(|(_, table)| table.is_none()).count() as u64,
+                    None => blocks.min(changes + 1),
+                };
+                let due = changes >= MAX_LIST_CHANGES || blocks * 16 + changed * 8192 <= changes * 64;
+                due.then_some(SnapshotNeeded::Full)
             }
             StateStrategy::Struct { .. } => {
                 // For struct, snapshot when ops exceed threshold
@@ -2063,7 +2133,10 @@ impl StateManager {
                 bytes_before_snapshot += record_size;
             }
 
-            if matches!(update.operation, StateOperation::Snapshot(_)) {
+            if matches!(
+                update.operation,
+                StateOperation::Snapshot(_) | StateOperation::List(ListCopy { copied: Copied::Snapshot, .. })
+            ) {
                 found_full_snapshot = true;
             }
 

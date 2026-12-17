@@ -570,6 +570,10 @@ impl RecordLog {
     /// Fill `bytes` from the log at `offset`. No checksum covers a part of a
     /// record, so the caller checks what it reads.
     pub(crate) fn read_range(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        // Reads at a given place share the file. Elsewhere they move its cursor.
+        #[cfg(unix)]
+        let file = self.file.read();
+        #[cfg(not(unix))]
         let mut file = self.file.write();
         // As in `read_one`, what isn't synced comes from memory.
         let unsynced = self.unsynced.lock();
@@ -584,8 +588,13 @@ impl RecordLog {
         }
         drop(unsynced);
         if !from_file.is_empty() {
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(from_file)?;
+            #[cfg(unix)]
+            std::os::unix::fs::FileExt::read_exact_at(&*file, from_file, offset)?;
+            #[cfg(not(unix))]
+            {
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(from_file)?;
+            }
         }
         Ok(())
     }

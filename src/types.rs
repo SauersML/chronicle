@@ -268,6 +268,19 @@ pub enum StateStrategy {
     Struct {
         fields: HashMap<String, Box<StateStrategy>>,
     },
+
+    /// A list, with the operations of `AppendLog`, that is written once: its
+    /// full copies, and a `Set` of the whole list, name the items the log
+    /// already holds instead of repeating them (`StateOperation::List`). It
+    /// has no delta snapshots.
+    List,
+}
+
+impl StateStrategy {
+    /// Whether the state is a list kept with `Append`, `Edit` and `Redact`.
+    pub(crate) fn is_list(&self) -> bool {
+        matches!(self, StateStrategy::AppendLog { .. } | StateStrategy::List)
+    }
 }
 
 impl Default for StateStrategy {
@@ -351,6 +364,38 @@ pub enum StateOperation {
         name: String,
         operation: Box<StateOperation>,
     },
+
+    /// A `Set`, `Snapshot` or `DeltaSnapshot` of a list, by where the log
+    /// already holds its items. Only the store writes one: a caller gives a
+    /// list as its text. A stored-format addition, as `AppendMany` is.
+    List(ListCopy),
+}
+
+/// What a [`StateOperation::List`] stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Copied {
+    Set,
+    Snapshot,
+    DeltaSnapshot,
+}
+
+/// A list by where the log holds its items. `state/places.rs` writes and
+/// reads it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListCopy {
+    pub copied: Copied,
+    /// How many items the list has.
+    pub count: usize,
+    /// The items that the log didn't hold, with commas between them.
+    #[serde(with = "serde_bytes")]
+    pub new: Vec<u8>,
+    /// For each block of items that changed since the last copy, each item's
+    /// place, length and CRC-32.
+    #[serde(with = "serde_bytes")]
+    pub tables: Vec<u8>,
+    /// Each block's table: the next one in `tables`, or where the log holds it.
+    #[serde(with = "serde_bytes")]
+    pub blocks: Vec<u8>,
 }
 
 impl StateOperation {

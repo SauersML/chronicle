@@ -588,6 +588,7 @@ fn js_registration_strategy(registration: &JsStateRegistration) -> Result<StateS
             delta_snapshot_every: registration.delta_snapshot_every.unwrap_or(50) as u64,
             full_snapshot_every: registration.full_snapshot_every.unwrap_or(10) as u64,
         },
+        "list" => StateStrategy::List,
         _ => return Err(coded(ErrorCode::InvalidOperation, "Invalid strategy")),
     })
 }
@@ -950,15 +951,9 @@ impl JsStore {
         let id: u64 = id
             .parse()
             .map_err(|_| coded(ErrorCode::InvalidOperation, "Invalid record ID"))?;
-        let record = match store.get_record(RecordId(id)).map_err(to_napi_error)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-        if record.record_type != "state_update" {
+        let Some(update) = store.get_state_update(RecordId(id)).map_err(to_napi_error)? else {
             return Ok(None);
-        }
-        let update =
-            crate::types::StateUpdateRecord::decode(&record).map_err(to_napi_error)?;
+        };
         let json = serde_json::to_string(&update)
             .map_err(|e| coded(ErrorCode::Serialization, e.to_string()))?;
         Ok(Some(json))
@@ -1983,6 +1978,7 @@ impl JsStore {
                         StateStrategy::Delta { .. } => "delta".to_string(),
                         StateStrategy::Tree { .. } => "tree".to_string(),
                         StateStrategy::Struct { .. } => "struct".to_string(),
+                        StateStrategy::List => "list".to_string(),
                     })
                     .unwrap_or_else(|| "unknown".to_string());
 

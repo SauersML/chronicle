@@ -1,6 +1,7 @@
 use crate::error::Result;
 use crate::records::RecordLog;
 use crate::types::{Record, Sequence, StateOperation, StateUpdateRecord};
+use std::sync::Arc;
 
 /// How a record bears on the ones before it in its chain.
 pub(crate) enum Reach {
@@ -21,13 +22,11 @@ pub(crate) struct Step<T> {
     pub(crate) value: T,
 }
 
-type DecodeOperation = fn(&Record, u64, bool) -> Result<Step<StateOperation>>;
-
 /// What it takes to rebuild a state at `head_offset`, newest first.
 ///
 /// `decode` reads each record, given its offset and whether a newer snapshot
 /// covers it, in which case a `Change` is left out.
-pub(crate) struct ChainWalk<'a, F = DecodeOperation> {
+pub(crate) struct ChainWalk<'a, F = ()> {
     log: &'a RecordLog,
     next: Option<u64>,
     at: Option<Sequence>,
@@ -37,17 +36,28 @@ pub(crate) struct ChainWalk<'a, F = DecodeOperation> {
 }
 
 impl<'a> ChainWalk<'a> {
-    pub(crate) fn new(log: &'a RecordLog, head_offset: u64, at: Option<Sequence>) -> Self {
-        Self::decoding(log, head_offset, at, |record, _, _| {
+    /// A walk that gives each operation, a `List` as the one it stands for.
+    pub(crate) fn new(
+        log: &'a Arc<RecordLog>,
+        head_offset: u64,
+        at: Option<Sequence>,
+    ) -> ChainWalk<'a, impl FnMut(&Record, u64, bool) -> Result<Step<StateOperation>> + 'a> {
+        ChainWalk::decoding(log, head_offset, at, move |record, offset, _| {
             let update = StateUpdateRecord::decode(record)?;
-            let reach = match &update.operation {
+            // One newer than the walk is for isn't wanted, only what is before it.
+            let operation = if at.is_some_and(|at| record.sequence > at) {
+                update.operation
+            } else {
+                super::with_text(log, record, offset, update.operation)?
+            };
+            let reach = match &operation {
                 StateOperation::Snapshot(_) | StateOperation::Set(_) => Reach::Whole,
                 StateOperation::DeltaSnapshot(_) | StateOperation::TreeDeltaSnapshot(_) => {
                     Reach::SinceSnapshot
                 }
                 _ => Reach::Change,
             };
-            Ok(Step { prev: update.prev_update_offset, reach, value: update.operation })
+            Ok(Step { prev: update.prev_update_offset, reach, value: operation })
         })
     }
 }
