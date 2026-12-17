@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: { repository: SauersML/chronicle, ref: e43529d13b583807301080a6f8323100f579523f, path: merge, persist-credentials: false }
+        with: { repository: SauersML/chronicle, ref: f48f8b3f2f8491691ed6bf683f4bd2d2d1ff97b3, path: merge, persist-credentials: false }
       - uses: actions/checkout@v4
         with: { repository: anima-research/chronicle, ref: 4e572fc5b07b37c4f1b3a219bd61c33c581caa7b, path: ch, persist-credentials: false }
       - uses: actions/setup-node@v4
@@ -47,11 +47,11 @@ jobs:
         name: its Node tests
         working-directory: merge
         run: |
-          git fetch -q --depth 1 origin proto/patches && git checkout -q FETCH_HEAD -- tools && git log -1 --format='tools from %h %s' FETCH_HEAD
           npm ci > /dev/null && npm run build:debug 2>&1 | tail -3
-          npm test > ../node.log 2>&1 && echo "NODE GREEN" || echo "NODE RED"
-          grep -nE '^ *not ok|^# (tests|pass|fail)|^ok: |Error|^ +(error|expected|actual): ' ../node.log | cut -c1-260 | tail -60
-          tail -5 ../node.log | cut -c1-300
+          node -p "require('./package.json').scripts.test.replaceAll(' && ', '\n')" > ../groups.txt
+          red=0
+          while read -r t; do sh -c "$t" < /dev/null > ../node.log 2>&1 && echo "green: $t" | cut -c1-160 || { red=1; echo "RED: $t" | cut -c1-160; grep -nE '^ *not ok|Error|^ +(error|expected|actual): ' ../node.log | cut -c1-260 | head -40; tail -4 ../node.log | cut -c1-300; }; done < ../groups.txt
+          exit $red
       - if: '!cancelled()'
         name: the repair of the digits, on 0.8.1
         working-directory: ch
