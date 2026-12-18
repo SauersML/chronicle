@@ -202,7 +202,7 @@ fn damage_to_a_message_reaches_the_bodies_that_have_it_and_on_to_the_next_that_c
 /// Three messages share 10 kB: the second comes while the first is in view, and
 /// the third takes the first one's place. And each body ends with a note that
 /// is the same but for its number, in the place of the one before. Each is
-/// named by its own record, so damage to the first of them ends as well.
+/// named by its own record, so damage to the first of them ends where it leaves.
 #[test]
 fn damage_ends_also_where_later_messages_have_the_same_text() {
     let dir = TempDir::new().unwrap();
@@ -230,14 +230,44 @@ fn damage_ends_also_where_later_messages_have_the_same_text() {
         messages.extend(newest.chain([note(n)]));
         bodies.push(store_body(&store, &path, body(&messages)));
     }
-    let alone = alone(&bodies);
-    assert!(alone.iter().all(|n| bodies[*n].took < 14_000), "none has the 10 kB again");
-    let end = *alone.iter().find(|n| **n >= 150).unwrap();
+    assert!(alone(&bodies).iter().all(|n| bodies[*n].took < 14_000), "none has the 10 kB again");
 
     store.sync().unwrap();
     damage(&path, &share("the first"));
     damage(&path, &note(101));
-    check_reach(&store, &bodies, 100..end);
+    check_reach(&store, &bodies, 100..150);
+}
+
+/// Bodies 100 to 129 have a text of the log between two others. Each begins and
+/// ends unlike the others, so none of it stays. A branch can be made at each
+/// body, also where that can't be read, and goes on from there.
+#[test]
+fn damage_to_a_text_that_has_left_reaches_no_later_body_and_no_branch() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = store_of_bodies(&path);
+    let text = |sign: char, n: usize| format!("{sign}{}{sign}", &message(n)[80..1_000]);
+    let mut bodies = Vec::new();
+    for n in 0..200 {
+        if n == 100 {
+            store.append(RecordInput::raw("message", text('b', 0).into_bytes())).unwrap();
+        }
+        let middle = if (100..130).contains(&n) { text('b', 0) } else { String::new() };
+        let value = [text('a', 1 + n / 50), middle, text('c', 11 + n / 50)].concat();
+        bodies.push(store_body(&store, &path, value.into_bytes()));
+    }
+    store.sync().unwrap();
+    damage(&path, &text('b', 0));
+    check_reach(&store, &bodies, 100..130);
+
+    let main = store.current_branch();
+    for n in [50, 110, 150] {
+        let at = store.get_record(bodies[n].id).unwrap().unwrap().sequence;
+        let branch = store.create_branch_at(&format!("at {n}"), &main.name, at).unwrap();
+        assert_eq!(store.get_state_on(branch.id, "body").is_ok(), n != 110);
+        store.update_state_on(branch.id, "body", StateOperation::Set(bodies[199].value.clone())).unwrap();
+        assert!(store.get_state_on(branch.id, "body").unwrap().as_ref() == Some(&bodies[199].value));
+    }
 }
 
 /// One record brings two messages, and the bodies after the next have only one

@@ -420,8 +420,7 @@ impl<'a> Values<'a> {
             StateOperation::Patch(patch) => Some(patch),
             _ => return Ok(None),
         };
-        let mut operations = ChainWalk::new(self.log, offset, None).collect::<Result<Vec<_>>>()?;
-        operations.reverse();
+        let operations = ChainWalk::new(self.log, offset, None).operations()?;
         Ok(Some(Value { offset, bytes: materialize_operations(operations)?, patch }))
     }
 }

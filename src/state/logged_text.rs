@@ -6,7 +6,7 @@
 //! (`PatchStep::From`) instead of storing it again.
 
 use super::chain_walk::{ChainWalk, Reach, Step};
-use super::patch::{alone, apply, brought, check, with_entries, with_text, Blocks, Limits, Steps};
+use super::patch::{alone, apply, brought, check, copies, with_entries, with_text, Blocks, Limits, Steps};
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::types::{Patch, PatchStep, RecordId, StateOperation, StateUpdateRecord};
@@ -56,14 +56,13 @@ impl Patch {
                 StateOperation::Patch(patch) => check(&patch, record.id).map(|()| patch.steps)?,
                 _ => return Err(StoreError::InvalidOperation("only a whole value can be patched".into())),
             };
-            let copies = steps.iter().any(|step| matches!(step, PatchStep::Copy(..)));
-            let reach = if copies { Reach::Patch } else { Reach::Whole };
+            let reach = if copies(&steps) { Reach::Patch } else { Reach::Whole };
             Ok(Step { prev: update.prev_update_offset, reach, value: steps })
         }) {
             parts.push(steps.ok()?);
         }
         parts.reverse();
-        let alone = Patch { steps: alone(parts).ok()?, patch_sum: 0, patches: 0, ..self };
+        let alone = Patch { steps: alone(&parts).ok()?, patch_sum: 0, patches: 0, ..self };
         let (read, lens) = with_entries(log, own, alone.clone()).ok()?;
         let mostly = mostly(&alone.steps, &lens);
         let mut out = Steps::default();

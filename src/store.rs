@@ -1941,14 +1941,12 @@ impl Store {
         };
 
         let mut walk = crate::state::ChainWalk::new(&self.log, head.head_offset, Some(at_sequence));
-        let mut operations = (&mut walk).collect::<Result<Vec<_>>>()?;
+        let operations = walk.operations()?;
         if walk.first_offset().is_none() {
             // State didn't exist at that sequence
             return Ok(None);
         }
 
-        // Apply operations in forward order (single materialization pass)
-        operations.reverse();
         let state = crate::state::materialize_operations(operations)?;
 
         Ok(Some(state))
@@ -2001,10 +1999,7 @@ impl Store {
             return Err(StoreError::InvalidOperation(format!("branch '{}' doesn't see record {id}", branch.name)));
         }
 
-        let mut operations = crate::state::ChainWalk::new(&self.log, offset, None)
-            .collect::<Result<Vec<_>>>()
-            .map_err(unreadable)?;
-        operations.reverse();
+        let operations = crate::state::ChainWalk::new(&self.log, offset, None).operations().map_err(unreadable)?;
         crate::state::materialize_operations(operations).map_err(unreadable)
     }
 
@@ -2144,7 +2139,16 @@ impl Store {
                 current_offset = update.prev_update_offset;
                 continue;
             }
-            update.operation = crate::state::with_text(&self.log, &record, offset, update.operation)?;
+            // A patch says how many items its value has, and one of a value
+            // that is no list has none. So neither is put together here.
+            let counted = match &update.operation {
+                StateOperation::Patch(patch) if operations.is_empty() => Some(patch.item_count.unwrap_or(0)),
+                StateOperation::Patch(patch) => patch.item_count,
+                _ => None,
+            };
+            if counted.is_none() {
+                update.operation = crate::state::with_text(&self.log, &record, offset, update.operation)?;
+            }
 
             // This is the first record at or before target - it becomes our head
             if found_offset.is_none() {
@@ -2190,9 +2194,8 @@ impl Store {
                         operations.push(update.operation.clone());
                         hit_snapshot = true;
                     }
-                    // It counts its own items, so nothing older is read.
-                    StateOperation::Patch(patch) if patch.item_count.is_some() => {
-                        known_base_len = patch.item_count;
+                    StateOperation::Patch(_) if counted.is_some() => {
+                        known_base_len = counted;
                         value_complete = true;
                     }
                     _ => {
@@ -4827,13 +4830,7 @@ impl StateItemIterator {
             return Ok(());
         }
 
-        // Two-pass approach: collect operations, reverse, apply
-        let mut ops = crate::state::ChainWalk::new(&self.log, self.head_offset, None)
-            .collect::<Result<Vec<_>>>()?;
-
-        // Pass 2: Apply operations in forward order
-        ops.reverse();
-        for op in ops {
+        for op in crate::state::ChainWalk::new(&self.log, self.head_offset, None).operations()? {
             match op {
                 StateOperation::Append(item) => {
                     let value: serde_json::Value = serde_json::from_slice(&item)

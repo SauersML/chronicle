@@ -1,6 +1,7 @@
+use super::patch::{self, Texts};
 use crate::error::Result;
 use crate::records::RecordLog;
-use crate::types::{Record, Sequence, StateOperation, StateUpdateRecord};
+use crate::types::{Record, RecordId, Sequence, StateOperation, StateUpdateRecord};
 use std::sync::Arc;
 
 /// How a record bears on the ones before it in its chain.
@@ -33,13 +34,14 @@ pub(crate) struct ChainWalk<'a, F = ()> {
     log: &'a RecordLog,
     next: Option<u64>,
     at: Option<Sequence>,
-    first: Option<u64>,
+    first: Option<(u64, RecordId)>,
     covered: bool,
     decode: F,
 }
 
 impl<'a> ChainWalk<'a> {
-    /// A walk that gives each operation, a `List` as the one it stands for.
+    /// A walk that gives each operation, a `List` as the one it stands for. A
+    /// `Patch` still names what it names: `operations` reads that.
     pub(crate) fn new(
         log: &'a Arc<RecordLog>,
         head_offset: u64,
@@ -48,17 +50,21 @@ impl<'a> ChainWalk<'a> {
         ChainWalk::decoding(log, head_offset, at, move |record, offset, _| {
             let update = StateUpdateRecord::decode(record)?;
             // One newer than the walk is for isn't wanted, only what is before it.
-            let operation = if at.is_some_and(|at| record.sequence > at) {
-                update.operation
-            } else {
-                super::with_text(log, record, offset, update.operation)?
+            let operation = match update.operation {
+                newer if at.is_some_and(|at| record.sequence > at) => newer,
+                StateOperation::Patch(patch) => {
+                    patch::check(&patch, record.id)?;
+                    StateOperation::Patch(patch)
+                }
+                operation => super::with_text(log, record, offset, operation)?,
             };
             let reach = match &operation {
                 StateOperation::Snapshot(_) | StateOperation::Set(_) => Reach::Whole,
                 StateOperation::DeltaSnapshot(_) | StateOperation::TreeDeltaSnapshot(_) => {
                     Reach::SinceSnapshot
                 }
-                StateOperation::Patch(_) => Reach::Patch,
+                StateOperation::Patch(patch) if patch::copies(&patch.steps) => Reach::Patch,
+                StateOperation::Patch(_) => Reach::Whole,
                 _ => Reach::Change,
             };
             Ok(Step { prev: update.prev_update_offset, reach, value: operation })
@@ -80,7 +86,19 @@ impl<'a, F> ChainWalk<'a, F> {
     }
 
     pub(crate) fn first_offset(&self) -> Option<u64> {
-        self.first
+        self.first.map(|(offset, _)| offset)
+    }
+}
+
+impl<F: FnMut(&Record, u64, bool) -> Result<Step<StateOperation>>> ChainWalk<'_, F> {
+    /// All of them, oldest first, with a whole value and the patches after it
+    /// as one `Set` of the value they give.
+    pub(crate) fn operations(&mut self) -> Result<Vec<StateOperation>> {
+        let mut operations = self.by_ref().collect::<Result<Vec<_>>>()?;
+        operations.reverse();
+        let Some((_, own)) = self.first else { return Ok(operations) };
+        let mut texts = Texts::new(self.log, own);
+        patch::resolve(operations, |step| texts.read(step))
     }
 }
 
@@ -92,8 +110,8 @@ impl<T, F: FnMut(&Record, u64, bool) -> Result<Step<T>>> Iterator for ChainWalk<
             let read = self
                 .log
                 .read_at(offset)
-                .and_then(|record| Ok((record.sequence, (self.decode)(&record, offset, self.covered)?)));
-            let (sequence, step) = match read {
+                .and_then(|record| Ok((record.sequence, record.id, (self.decode)(&record, offset, self.covered)?)));
+            let (sequence, id, step) = match read {
                 Ok(read) => read,
                 Err(e) => return Some(Err(e)),
             };
@@ -101,7 +119,7 @@ impl<T, F: FnMut(&Record, u64, bool) -> Result<Step<T>>> Iterator for ChainWalk<
             if self.at.is_some_and(|at| sequence > at) {
                 continue;
             }
-            self.first.get_or_insert(offset);
+            self.first.get_or_insert((offset, id));
             match step.reach {
                 Reach::Whole => self.next = None,
                 Reach::SinceSnapshot => self.covered = true,

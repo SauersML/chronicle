@@ -6,10 +6,11 @@
 //! the value is copied once however many there are.
 //!
 //! A step can also name bytes that an earlier record brought; `logged_text`
-//! writes such steps. The walk along the chain puts the bytes into the patch
-//! (`with_text`), so nothing here meets one. It checks the steps' numbers there
-//! too, so the sums here can't overflow. A patch that copies nothing is a whole
-//! value, and the walk ends with it.
+//! writes such steps. They're read once the patches are together, and only
+//! those that the value still takes bytes from: what has left it may be lost.
+//! The walk along the chain checks the steps' numbers, so the sums here can't
+//! overflow. A patch that copies nothing is a whole value, and the walk ends
+//! with it.
 
 use super::logged_text::Entries;
 use crate::error::{Result, StoreError};
@@ -59,6 +60,52 @@ struct Run {
 
 const INSERTED: u64 = 1 << 63;
 
+/// The steps of some patches that bring bytes, one behind the other. A `Run`
+/// with `INSERTED` set takes some of these bytes.
+#[derive(Default)]
+struct Brought<'a> {
+    /// Each with where it starts.
+    steps: Vec<(u64, &'a PatchStep)>,
+    end: u64,
+}
+
+impl<'a> Brought<'a> {
+    /// Those of `parts`, and the runs that give in one go what these, oldest
+    /// first, make one after the other.
+    fn by(parts: impl Iterator<Item = &'a [PatchStep]>) -> Result<(Self, Vec<Run>)> {
+        let mut brought = Brought::default();
+        let runs = parts.map(|steps| steps.iter().map(|step| brought.run(step)).collect::<Result<Vec<_>>>());
+        let runs = together(runs.collect::<Result<_>>()?)?;
+        Ok((brought, runs))
+    }
+
+    fn run(&mut self, step: &'a PatchStep) -> Result<Run> {
+        let len = gives(step);
+        if let PatchStep::Copy(from, _) = *step {
+            return Ok(Run { from, len });
+        }
+        let from = self.end;
+        self.end = from.checked_add(len).filter(|end| *end < INSERTED).ok_or_else(malformed)?;
+        self.steps.push((from, step));
+        Ok(Run { from: INSERTED | from, len })
+    }
+
+    /// The steps that `run` takes bytes from, and which of theirs.
+    fn within(&self, run: Run) -> impl Iterator<Item = (&'a PatchStep, Range<usize>)> + '_ {
+        let from = run.from & !INSERTED;
+        let to = from + run.len;
+        let first = self.steps.partition_point(|(start, _)| *start <= from).saturating_sub(1);
+        self.steps[first..]
+            .iter()
+            .take_while(move |(start, _)| *start < to)
+            .map(move |&(start, step)| {
+                let end = to.min(start + gives(step));
+                (step, (from.max(start) - start) as usize..(end - start) as usize)
+            })
+            .filter(|(_, within)| !within.is_empty())
+    }
+}
+
 impl Patch {
     /// The patch from `old` to `new`, after `before` if the record of `old` is
     /// a patch itself. `None` where `new` is better stored whole.
@@ -95,19 +142,38 @@ impl Patch {
     }
 }
 
-/// The value that `patches`, oldest first, make of `whole`.
+/// The value that `patches`, oldest first, make of `whole`. They name nothing.
 pub(crate) fn apply(whole: &[u8], patches: &[Patch]) -> Result<Vec<u8>> {
+    put_together(whole, patches, no_names)
+}
+
+/// The bytes of a step that names some, where none does.
+pub(super) fn no_names(_: &PatchStep) -> Result<Vec<u8>> {
+    Err(malformed())
+}
+
+/// `apply`, where `read` gives the bytes that a step names. It's asked for those
+/// that the value has, and for no others.
+fn put_together(
+    whole: &[u8],
+    patches: &[Patch],
+    mut read: impl FnMut(&PatchStep) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let Some(newest) = patches.last() else { return Ok(whole.to_vec()) };
-    let mut inserted = Vec::new();
-    let parts = patches.iter().map(|patch| runs(patch, &mut inserted)).collect::<Result<Vec<_>>>()?;
+    let (brought, runs) = Brought::by(patches.iter().map(|patch| &patch.steps[..]))?;
     let mut value = Vec::new();
-    for run in together(parts)? {
-        let (bytes, from) = match run.from & INSERTED {
-            0 => (whole, run.from),
-            _ => (&inserted[..], run.from & !INSERTED),
-        };
-        let end = from.checked_add(run.len).ok_or_else(malformed)?;
-        value.extend_from_slice(bytes.get(from as usize..end as usize).ok_or_else(malformed)?);
+    for run in runs {
+        if run.from & INSERTED == 0 {
+            let end = run.from.checked_add(run.len).ok_or_else(malformed)?;
+            value.extend_from_slice(whole.get(run.from as usize..end as usize).ok_or_else(malformed)?);
+            continue;
+        }
+        for (step, within) in brought.within(run) {
+            match step {
+                PatchStep::Insert(bytes) => value.extend_from_slice(&bytes[within]),
+                step => value.extend(read(&cut(step, within))?),
+            }
+        }
     }
     if value.len() as u64 != newest.len || crc32fast::hash(&value) != newest.crc32 {
         return Err(StoreError::Corruption(
@@ -118,25 +184,26 @@ pub(crate) fn apply(whole: &[u8], patches: &[Patch]) -> Result<Vec<u8>> {
 }
 
 /// `operations`, oldest first, with a whole value and the patches after it as
-/// one `Set` of the value they give.
-pub(crate) fn resolve(operations: Vec<StateOperation>) -> Result<Vec<StateOperation>> {
+/// one `Set` of the value they give. `read` gives the bytes that a step names.
+pub(super) fn resolve(
+    operations: Vec<StateOperation>,
+    read: impl FnMut(&PatchStep) -> Result<Vec<u8>>,
+) -> Result<Vec<StateOperation>> {
     let Some(last) = operations.iter().rposition(|op| matches!(op, StateOperation::Patch(_))) else {
         return Ok(operations);
     };
     let mut operations = operations.into_iter();
-    let whole = match operations.next() {
-        Some(StateOperation::Set(value) | StateOperation::Snapshot(value)) => value,
-        _ => return Err(malformed()),
-    };
-    let patches = operations
-        .by_ref()
-        .take(last)
-        .map(|op| match op {
-            StateOperation::Patch(patch) => Ok(patch),
-            _ => Err(malformed()),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(std::iter::once(StateOperation::Set(apply(&whole, &patches)?)).chain(operations).collect())
+    // The first may be a patch as well, if it copies nothing.
+    let (mut whole, mut patches) = (Vec::new(), Vec::new());
+    for (n, operation) in operations.by_ref().take(last + 1).enumerate() {
+        match operation {
+            StateOperation::Set(value) | StateOperation::Snapshot(value) if n == 0 => whole = value,
+            StateOperation::Patch(patch) => patches.push(patch),
+            _ => return Err(malformed()),
+        }
+    }
+    let value = put_together(&whole, &patches, read)?;
+    Ok(std::iter::once(StateOperation::Set(value)).chain(operations).collect())
 }
 
 /// Fail unless the lengths of the steps of `patch`, which the record `own`
@@ -144,13 +211,35 @@ pub(crate) fn resolve(operations: Vec<StateOperation>) -> Result<Vec<StateOperat
 pub(super) fn check(patch: &Patch, own: RecordId) -> Result<()> {
     let len = |step: &PatchStep| match step {
         PatchStep::Copy(from, len) => from.checked_add(*len).filter(|end| *end < INSERTED).map(|_| *len),
-        PatchStep::Insert(bytes) => Some(bytes.len() as u64),
-        PatchStep::From { len, .. } => Some(*len),
+        step => Some(gives(step)),
     };
     if patch.steps.iter().try_fold(0u64, |sum, step| sum.checked_add(len(step)?)) != Some(patch.len) {
         return Err(StoreError::Corruption(format!("the steps of the patch in record {} can't give its value", own.0)));
     }
     Ok(())
+}
+
+/// How many bytes of the value `step` gives.
+pub(super) fn gives(step: &PatchStep) -> u64 {
+    match step {
+        PatchStep::Insert(bytes) => bytes.len() as u64,
+        PatchStep::Copy(_, len) | PatchStep::From { len, .. } => *len,
+    }
+}
+
+/// The step that gives the bytes `within` of those that `step` gives.
+pub(super) fn cut(step: &PatchStep, within: Range<usize>) -> PatchStep {
+    let (start, len) = (within.start as u64, within.len() as u64);
+    match *step {
+        PatchStep::Copy(from, _) => PatchStep::Copy(from + start, len),
+        PatchStep::Insert(ref bytes) => PatchStep::Insert(bytes[within].to_vec()),
+        PatchStep::From { record, item, at, .. } => PatchStep::From { record, item, at: at.saturating_add(start), len },
+    }
+}
+
+/// Whether one of `steps` takes bytes from the value before.
+pub(super) fn copies(steps: &[PatchStep]) -> bool {
+    steps.iter().any(|step| matches!(step, PatchStep::Copy(..)))
 }
 
 /// `patch`, which the record `own` holds, with the bytes in it that its steps
@@ -162,19 +251,39 @@ pub(crate) fn with_text(log: &RecordLog, own: RecordId, patch: Patch) -> Result<
 /// `with_text`, and how long the entries are that each named record brought.
 pub(super) fn with_entries(log: &RecordLog, own: RecordId, mut patch: Patch) -> Result<(Patch, HashMap<RecordId, Vec<u64>>)> {
     check(&patch, own)?;
-    let mut lens = HashMap::new();
-    // Steps in a row often name one record.
-    let mut last: Option<(RecordId, Vec<Vec<u8>>)> = None;
-    for step in &mut patch.steps {
-        let PatchStep::From { record: id, item, at, len } = *step else { continue };
-        let lost = |why: &str| {
-            StoreError::Corruption(format!("the patch in record {} takes bytes from record {}, {why}", own.0, id.0))
-        };
-        if last.as_ref().is_none_or(|(last, _)| *last != id) {
-            if id.0 >= own.0 {
+    let mut texts = Texts::new(log, own);
+    for step in patch.steps.iter_mut().filter(|step| matches!(step, PatchStep::From { .. })) {
+        *step = PatchStep::Insert(texts.read(step)?);
+    }
+    Ok((patch, texts.lens))
+}
+
+/// Reads what the steps of the value at the record `own` name.
+pub(super) struct Texts<'a> {
+    log: &'a RecordLog,
+    own: RecordId,
+    /// Steps in a row often name one record.
+    last: Option<(RecordId, Vec<Vec<u8>>)>,
+    /// How long the entries are that each record read so far brought.
+    lens: HashMap<RecordId, Vec<u64>>,
+}
+
+impl<'a> Texts<'a> {
+    pub(super) fn new(log: &'a RecordLog, own: RecordId) -> Self {
+        Texts { log, own, last: None, lens: HashMap::new() }
+    }
+
+    /// The bytes that `step` names.
+    pub(super) fn read(&mut self, step: &PatchStep) -> Result<Vec<u8>> {
+        let PatchStep::From { record: id, item, at, len } = *step else { return Err(malformed()) };
+        let own = self.own.0;
+        let lost =
+            |why: &str| StoreError::Corruption(format!("the value at record {own} takes bytes from record {}, {why}", id.0));
+        if self.last.as_ref().is_none_or(|(last, _)| *last != id) {
+            if id.0 >= own {
                 return Err(lost("which isn't an earlier one"));
             }
-            let record = log.read_by_id(id).map_err(|error| {
+            let record = self.log.read_by_id(id).map_err(|error| {
                 let lost = lost(&format!("which can't be read: {error}"));
                 match error {
                     // The disk failed, which doesn't mean damage.
@@ -186,14 +295,13 @@ pub(super) fn with_entries(log: &RecordLog, own: RecordId, mut patch: Patch) -> 
             })?;
             let record = record.ok_or_else(|| lost("which the log doesn't hold"))?;
             let items = brought(&record).ok_or_else(|| lost("which brought none that a patch can name"))?;
-            lens.insert(id, items.iter().map(|item| item.len() as u64).collect());
-            last = Some((id, items));
+            self.lens.insert(id, items.iter().map(|item| item.len() as u64).collect());
+            self.last = Some((id, items));
         }
-        let entry = last.as_ref().and_then(|(_, items)| items.get(item as usize));
+        let entry = self.last.as_ref().and_then(|(_, items)| items.get(item as usize));
         let bytes = entry.and_then(|entry| entry.get(at as usize..at.checked_add(len)? as usize));
-        *step = PatchStep::Insert(bytes.ok_or_else(|| lost("which brought fewer"))?.to_vec());
+        Ok(bytes.ok_or_else(|| lost("which brought fewer"))?.to_vec())
     }
-    Ok((patch, lens))
 }
 
 /// What `record` brought to the log, by item, as a `From` step counts it.
@@ -220,22 +328,6 @@ pub(super) fn size(step: &PatchStep) -> u64 {
     }
 }
 
-fn runs(patch: &Patch, inserted: &mut Vec<u8>) -> Result<Vec<Run>> {
-    patch
-        .steps
-        .iter()
-        .map(|step| match step {
-            PatchStep::Copy(from, len) => Ok(Run { from: *from, len: *len }),
-            PatchStep::Insert(bytes) => {
-                let from = INSERTED | inserted.len() as u64;
-                inserted.extend_from_slice(bytes);
-                Ok(Run { from, len: bytes.len() as u64 })
-            }
-            PatchStep::From { .. } => Err(malformed()),
-        })
-        .collect()
-}
-
 /// The runs that give in one go what `parts`, oldest first, make one after the
 /// other.
 fn together(mut parts: Vec<Vec<Run>>) -> Result<Vec<Run>> {
@@ -254,41 +346,14 @@ fn together(mut parts: Vec<Vec<Run>>) -> Result<Vec<Run>> {
 /// The steps that give in one go what `parts`, oldest first, make one after the
 /// other. The first copies nothing, so these don't either: each names or
 /// inserts what a step of one of the parts did.
-pub(super) fn alone(parts: Vec<Vec<PatchStep>>) -> Result<Vec<PatchStep>> {
-    // The steps that bring bytes, and where each starts with all of them one
-    // behind the other.
-    let mut brought: Vec<(u64, PatchStep)> = Vec::new();
-    let mut end = 0;
-    let mut run = |step: PatchStep| {
-        let len = match &step {
-            PatchStep::Copy(from, len) => return Run { from: *from, len: *len },
-            PatchStep::Insert(bytes) => bytes.len() as u64,
-            PatchStep::From { len, .. } => *len,
-        };
-        brought.push((end, step));
-        end += len;
-        Run { from: INSERTED | (end - len), len }
-    };
-    let parts = parts.into_iter().map(|steps| steps.into_iter().map(&mut run).collect()).collect();
-
+pub(super) fn alone(parts: &[Vec<PatchStep>]) -> Result<Vec<PatchStep>> {
+    let (brought, runs) = Brought::by(parts.iter().map(|steps| &steps[..]))?;
     let mut out = Steps::default();
-    for Run { from, len } in together(parts)? {
-        let mut at = from.checked_sub(INSERTED).ok_or_else(malformed)?;
-        let run_end = at + len;
-        let mut i = brought.partition_point(|(start, _)| *start <= at);
-        while at < run_end {
-            let (start, step) = i.checked_sub(1).map(|i| &brought[i]).ok_or_else(malformed)?;
-            let next = brought.get(i).map_or(run_end, |(next, _)| run_end.min(*next));
-            let within = (at - start) as usize..(next - start) as usize;
-            out.add(match step {
-                PatchStep::From { record, item, at, .. } => {
-                    PatchStep::From { record: *record, item: *item, at: at + within.start as u64, len: within.len() as u64 }
-                }
-                PatchStep::Insert(bytes) => PatchStep::Insert(bytes.get(within).ok_or_else(malformed)?.to_vec()),
-                PatchStep::Copy(..) => return Err(malformed()),
-            });
-            (at, i) = (next, i + 1);
+    for run in runs {
+        if run.from & INSERTED == 0 {
+            return Err(malformed());
         }
+        brought.within(run).for_each(|(step, within)| out.add(cut(step, within)));
     }
     Ok(out.steps)
 }
@@ -657,7 +722,7 @@ mod tests {
         assert!(matches!(apply(&damaged, std::slice::from_ref(&patch)), Err(StoreError::Corruption(_))));
         assert!(matches!(apply(&old[..50], &[patch.clone()]), Err(StoreError::Corruption(_))));
         assert!(matches!(apply(&old[..50], &[patch.clone(), patch.clone()]), Err(StoreError::Corruption(_))));
-        assert!(resolve(vec![StateOperation::Patch(patch)]).is_err(), "no whole value before it");
+        assert!(resolve(vec![StateOperation::Patch(patch)], no_names).is_err(), "no whole value before it");
     }
 
     proptest! {

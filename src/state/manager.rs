@@ -1731,13 +1731,9 @@ impl StateManager {
     /// Reconstruct state by traversing chain from disk.
     fn reconstruct_from_disk(&self, log: &Arc<RecordLog>, head_offset: u64) -> Result<(Vec<u8>, bool)> {
         self.reconstructions.fetch_add(1, Ordering::Relaxed);
-        let mut operations = super::ChainWalk::new(log, head_offset, None).collect::<Result<Vec<_>>>()?;
-
-        // Apply operations in forward order (reverse of collection order),
-        // decoding once and encoding once — per-op application made cold
+        // Decoding once and encoding once — per-op application made cold
         // reconstruction O(tail × N).
-        operations.reverse();
-        crate::state::materialize_operations_tagged(operations)
+        crate::state::materialize_operations_tagged(super::ChainWalk::new(log, head_offset, None).operations()?)
     }
 
     /// The head the index holds for a state on a branch. `None` for an ended

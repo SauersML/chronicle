@@ -98,6 +98,10 @@ fn every_value_reads_on_every_branch_live_and_after_a_reopen() {
                 store.get_state_len_on(branch, "patch").unwrap(),
                 store.get_state_len_on(branch, "snapshot").unwrap()
             );
+            let [patch, snapshot] = ["patch", "snapshot"].map(|id| {
+                store.iter_state_items_on(branch, id).unwrap().unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+            });
+            assert!(patch == snapshot, "the items one by one");
             let head = store.list_branches().into_iter().find(|b| b.id == branch).unwrap().head.0;
             for at in (0..=head / 2).step_by(every).map(|at| Sequence(2 * at)) {
                 let [patch, snapshot] = ["patch", "snapshot"].map(|id| store.get_state_at_on(branch, id, at).unwrap());
