@@ -392,39 +392,64 @@ fn a_last_record_that_lost_its_payload_is_not_copied() {
     convert(&first, &from, Form::Whole).unwrap();
     let moments = every_moment(&from);
     open(&from).unwrap().append(RecordInput::json("note", &[1, 2]).unwrap()).unwrap();
-    // A power cut brought it back as zeros, from its payload's length on.
+    // A power cut brought it back as zeros, from one of these places on.
     let path = from.join("records.log");
-    let mut log = fs::read(&path).unwrap();
+    let log = fs::read(&path).unwrap();
     let at = log.windows(4).rposition(|bytes| bytes == b"REC\0").unwrap();
-    log.truncate(at + 38 + 2 + "note".len() + 1);
-    log.extend([0; 4 + 2 + 2 + 4]);
+    let encoding = at + 38 + 2 + "note".len();
+    let front = |end: usize| [&log[..end], &vec![0; encoding + 1 + 4 + 2 + 2 + 4 - end][..]].concat();
     // A raw one can be empty, but not where its flags say that it was to be
     // sealed.
-    let mut raw = log.clone();
+    let mut raw = front(encoding + 1);
     raw[at + 5] = 1;
-    raw[at + 38 + 2 + "note".len()] = 2;
+    raw[encoding] = 2;
+    let ends = [("version", at + 5), ("number", at + 20), ("type", encoding - 2), ("json", encoding + 1)];
 
-    for (kind, log) in [("json", &log), ("raw", &raw)] {
+    for (kind, log) in ends.map(|(kind, end)| (kind, front(end))).into_iter().chain([("raw", raw)]) {
+        let mut copies = vec![(dir.path().join(kind), PATCHES)];
         for zeros in [30, 0] {
             fs::write(&path, [&log[..], &[0; 30][..zeros]].concat()).unwrap();
             let before = bytes(&from);
             for (name, form) in [("patches", PATCHES), ("whole", Form::Whole)] {
                 let to = dir.path().join(format!("{kind} {zeros} {name}"));
                 let error = convert(&from, &to, form).unwrap_err().to_string();
-                assert!(zeros > 0 || error.contains("open the store, which cuts it off"), "{error}");
+                assert!(error.contains("open the store, which cuts it off"), "{kind}, {zeros}: {error}");
                 assert!(open(&to).is_err(), "a copy that stopped isn't a store");
+                copies.push((to, form));
             }
             assert!(before == bytes(&from), "the store is only read");
         }
 
         assert!(open(&from).unwrap().recovery().is_some());
-        let copy = dir.path().join(kind);
-        convert(&from, &copy, PATCHES).unwrap();
-        assert!(open(&copy).unwrap().recovery().is_none());
-        for path in [&from, &copy] {
-            assert!(moments == every_moment(path));
+        assert!(moments == every_moment(&from));
+        // Those that stopped go on.
+        for (copy, form) in &copies {
+            convert(&from, copy, *form).unwrap();
+            assert!(open(copy).unwrap().recovery().is_none());
+            assert!(moments == every_moment(copy), "{}", copy.display());
         }
     }
+}
+
+/// A power cut can take the last records of a store that was copied while a
+/// program wrote it.
+#[test]
+fn a_copy_that_is_ahead_of_its_store_says_so() {
+    let dir = TempDir::new().unwrap();
+    let [from, to] = ["from", "to"].map(|name| dir.path().join(name));
+    let store = open(&from).unwrap();
+    fill(&store);
+    store.checkpoint().unwrap();
+    let path = from.join("records.log");
+    let kept = fs::metadata(&path).unwrap().len();
+    store.append(RecordInput::raw("message", vec![1])).unwrap();
+    store.sync().unwrap();
+    copy_records(&from, &to, PATCHES).unwrap();
+    drop(store);
+    fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(kept).unwrap();
+    let error = convert(&from, &to, PATCHES).unwrap_err().to_string();
+    assert!(error.contains("copy to an empty directory"), "{error}");
+    assert!(open(&to).is_err(), "a copy that stopped isn't a store");
 }
 
 /// What a sync left in the log alone stands behind the end of `branches.bin`,

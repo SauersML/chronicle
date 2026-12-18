@@ -193,6 +193,13 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
     let mut new = Values::new(&copy);
     let (mut next, mut at) = (0, 0);
     while at < copy.size() {
+        if next == source.size() {
+            return Err(StoreError::InvalidOperation(format!(
+                "{} holds more records than {}, which lost its last ones since: copy to an empty directory",
+                to.display(),
+                from.display()
+            )));
+        }
         let (head, end) = source.head_at(next)?;
         let (copied, copy_end) = copy.head_at(at)?;
         // All but the flags, which say what the checksum covers.
@@ -220,8 +227,9 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
     let mut reads = source.iter_from(next).peekable();
     while let Some(read) = reads.next() {
         let (offset, mut record) = read?;
-        // The copy would give it a checksum that fits.
-        if record.payload.is_empty() && reads.peek().is_none() && source.is_front(offset)? {
+        // The copy would give it a checksum that fits. Zeros behind it read as
+        // a damaged record.
+        if record.payload.is_empty() && !matches!(reads.peek(), Some(Ok(_))) && source.is_front(offset)? {
             return Err(StoreError::InvalidFormat(format!(
                 "the last record of {} is the front of one, as a power cut leaves it: open the store, which cuts it \
                  off, and copy it then",
