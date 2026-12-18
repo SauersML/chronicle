@@ -6,65 +6,37 @@ permissions:
   contents: read
   actions: read
 jobs:
-  yard:
-    name: ${{ matrix.target.name }}
-    runs-on: ubuntu-latest
+  mac:
+    name: the version for the upgrade on a Mac, kills and a power cut in a save
+    runs-on: macos-15
     timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        target: [{"name": "several processes on one store, then the power goes", "builds": "joined SauersML/chronicle 7f0b99f9649fc383be4b560d82213202b668afb6", "tests": "step node tests/never-repeat/relay.mjs --build \"$(at joined)\" --name joined --dir \"$RUNNER_TEMP/yard\" --old \"$(at 0.8.1)\"\nstep yard kills --build \"$(at joined)\" --name joined --kills 120 --rounds power --wide --journal --broken lonelog\nstep yard kills --build \"$(at joined)\" --name joined --kills 480 --rounds power --wide --journal --repairs this --keep \"$RUNNER_TEMP/kept\"\nstep yard kills --build \"$(at joined)\" --name joined --kills 120 --rounds power --wide --journal --body state --set '{\"strategies\":{\"messages\":\"list\",\"summaries\":\"list\",\"receipts\":\"patch\",\"thinking\":\"patch\",\"framework\":\"patch_from_log\",\"resolutions\":\"patch_from_log\"}}' --broken lonelog\nstep yard kills --build \"$(at joined)\" --name joined --kills 480 --rounds power --wide --journal --body state --set '{\"strategies\":{\"messages\":\"list\",\"summaries\":\"list\",\"receipts\":\"patch\",\"thinking\":\"patch\",\"framework\":\"patch_from_log\",\"resolutions\":\"patch_from_log\"}}' --repairs this --keep \"$RUNNER_TEMP/kept\""}]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { persist-credentials: false }
+        with: { path: harness, persist-credentials: false }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '24' }
-      - name: Fetch published versions
+      - uses: actions/download-artifact@v4
+        with: { name: bindings-aarch64-apple-darwin, path: bindings, run-id: '50180232086', github-token: '${{ github.token }}' }
+      - name: Fetch published versions, and put that file into one
         run: |
-          for v in 0.6.0 0.8.1; do
+          for v in 0.4.0 0.6.0 0.8.1; do
             mkdir -p "$RUNNER_TEMP/npm/$v" && cd "$RUNNER_TEMP/npm/$v" && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund "@animalabs/chronicle@$v" >/dev/null
           done
-          which strace || sudo apt-get install -y strace
-          cc -shared -fPIC -o "$RUNNER_TEMP/nosync.so" "$GITHUB_WORKSPACE/tests/never-repeat/nosync.c"
-          df -h / | tail -1; nproc; free -g | head -2
-      - uses: actions/download-artifact@v4
-        if: matrix.target.binary
-        with: { name: bindings-x86_64-unknown-linux-gnu, path: binary, run-id: '${{ matrix.target.binary }}', github-token: '${{ github.token }}' }
-      - uses: actions/download-artifact@v4
-        if: matrix.target.kept
-        with: { name: 'kept 0', path: earlier, run-id: '${{ matrix.target.kept }}', github-token: '${{ github.token }}' }
-      - name: The published 0.6.0 with that run's binary
-        if: matrix.target.binary
+          cp -R "$RUNNER_TEMP/npm/0.8.1" "$RUNNER_TEMP/npm/joined"
+          file=$(find "$GITHUB_WORKSPACE/bindings" -name 'chronicle.darwin-arm64.node')
+          test "$(shasum -a 256 "$file" | cut -d' ' -f1)" = a24d65e8e97e4feb6a6719675cb070dc05bd421e95ac1b65d5b9f5a0e3ae607c
+          cp "$file" "$RUNNER_TEMP/npm/joined/node_modules/@animalabs/chronicle/"
+          for v in 0.6.0 joined; do
+            node -e 'require(process.argv[1]); const used = process.report.getReport().sharedObjects.filter(one => one.endsWith(".node")); console.log(process.argv[2], used); if (used.length !== 1 || !used[0].includes(`/npm/${process.argv[2]}/`)) process.exit(1)' "$RUNNER_TEMP/npm/$v/node_modules/@animalabs/chronicle" "$v"
+          done
+          mkdir -p "$RUNNER_TEMP/stores"; sw_vers; uname -m; sysctl -n hw.memsize hw.ncpu; df -h "$RUNNER_TEMP" | tail -1
+      - name: Break it
         run: |
-          cp -R "$RUNNER_TEMP/npm/0.6.0" "$RUNNER_TEMP/npm/fewer"
-          cp $(find binary -name '*linux-x64*.node') "$RUNNER_TEMP/npm/fewer/node_modules/@animalabs/chronicle/"
-          find "$RUNNER_TEMP/npm/0.6.0" "$RUNNER_TEMP/npm/fewer" -name '*linux-x64-gnu*.node' -exec sha256sum {} +
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-        if: matrix.target.builds
-        with: { toolchain: stable }
-      - name: Build branches
-        if: matrix.target.builds
-        run: |
-          # each line: name owner/repo commit
-          while read -r name repo sha; do
-            [ -n "$name" ] || continue
-            to="$RUNNER_TEMP/npm/$name/node_modules/@animalabs/chronicle"
-            git init -q "$to" && cd "$to" && git fetch -q --depth 1 "https://github.com/$repo" "$sha" && git checkout -q FETCH_HEAD && git log -1 --format='%H %s'
-            npm ci --no-audit --no-fund >/dev/null && npm run build 2>&1 | tail -3 && ls *.node
-          done <<'LIST'
-          ${{ matrix.target.builds }}
-          LIST
-      - name: Measure
-        run: |
-          export NOSYNC="$RUNNER_TEMP/nosync.so"
           at() { echo "$RUNNER_TEMP/npm/$1/node_modules/@animalabs/chronicle"; }
-          yard() { node --max-old-space-size=4000 tests/never-repeat/yard.mjs "$@" --dir "$RUNNER_TEMP/yard"; }
-          disk() { sudo python3 tests/never-repeat/disk.py --node "$(which node)" --dir "$RUNNER_TEMP/yard" "$@"; }
-          kernel() { sudo apt-get update -q >/dev/null; sudo apt-get install -y "linux-modules-extra-$(uname -r)" dmsetup | tail -2; sudo modprobe dm-log-writes; }
-          step() { "$@" || { echo "=== that step ended red"; red=1; }; }
-          ${{ matrix.target.tests }}
+          step() { echo "=== $1, $(date -u +%H:%M:%S)"; shift; "$@" || { echo "=== that step failed"; red=1; }; }
+          large() { node harness/tests/crash/large.mjs --build "$(at joined)" --plain "$(at 0.6.0)" --made "$(at 0.6.0)" --forgets "$(at 0.4.0)" --dir "$RUNNER_TEMP/stores" --gib 1 --sets 5 --batches "$@"; }
+          step "each version works on what each opened" large --rounds gap,index,after,early,ops,begun,written,closed --times 2 --chain
+          step "kills at random calls" large --rounds early,ops --times 10
+          step "power cut in a save" node harness/tests/crash/save.mjs --build "$(at joined)" --plain "$(at 0.6.0)" --forgets "$(at 0.4.0)" --dir "$RUNNER_TEMP/stores" --sets --batches --seed 1
+          step "small stores, killed at random" node harness/tests/crash/run.mjs --new "$(at joined)" --old "$(at 0.6.0)" --old "$(at 0.8.1)" --only kill,versions --seeds 1-4 --ops 200 --bulk
           exit ${red:-0}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: 'kept ${{ strategy.job-index }}', path: '${{ runner.temp }}/kept', if-no-files-found: ignore, retention-days: 3 }
