@@ -1,6 +1,6 @@
-//! convert patches TIMES COUNT FROM TO | whole FROM TO | share DIR
+//! convert patches TIMES COUNT FROM TO | whole FROM TO | share DIR | blobs DIR
 
-use chronicle::convert::{convert, Form, Limits};
+use chronicle::convert::{convert, named_blobs, Form, Limits};
 use chronicle::{BranchId, RecordLog, StateOperation, StateUpdateRecord};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -64,7 +64,12 @@ fn main() {
         }
         ["whole", from, to] => format!("{:?}", convert(from.as_ref(), to.as_ref(), Form::Whole).unwrap()),
         ["share", dir] => share(dir.as_ref()),
-        _ => panic!("convert patches TIMES COUNT FROM TO | whole FROM TO | share DIR"),
+        ["blobs", dir] => {
+            let (named, lost) = named_blobs(dir.as_ref()).unwrap();
+            let lost: Vec<String> = lost.iter().map(|hash| format!("\n  {}", hash.to_hex())).collect();
+            format!("{named} named by values, {} can't be read{}", lost.len(), lost.concat())
+        }
+        _ => panic!("convert patches TIMES COUNT FROM TO | whole FROM TO | share DIR | blobs DIR"),
     };
     let memory = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let peak = memory.lines().find(|line| line.starts_with("VmHWM")).unwrap_or("").to_string();

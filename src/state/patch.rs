@@ -5,18 +5,21 @@
 //! whole value and puts the patches above it together into one, in pairs, so
 //! the value is copied once however many there are.
 //!
-//! A step can also name bytes that an earlier record brought; `logged_text`
-//! writes such steps. They're read once the patches are together, and only
-//! those that the value still takes bytes from: what has left it may be lost.
-//! The walk along the chain checks the steps' numbers, so the sums here can't
-//! overflow. A patch that copies nothing is a whole value, and the walk ends
-//! with it.
+//! A step can also name bytes that an earlier record brought or a blob holds;
+//! `logged_text` and `blob_text` write such steps. They're read once the
+//! patches are together, and only those that the value still takes bytes from:
+//! what has left it may be lost. The walk along the chain checks the steps'
+//! numbers, so the sums here can't overflow. A patch that copies nothing is a
+//! whole value, and the walk ends with it.
 
 use super::logged_text::Entries;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
-use crate::types::{Patch, PatchStep, Record, RecordId, StateOperation, StateUpdateRecord};
+use crate::types::{Hash, Patch, PatchStep, Record, RecordId, StateOperation, StateUpdateRecord};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use std::collections::HashMap;
+use std::fmt;
 use std::io::ErrorKind;
 use std::ops::Range;
 
@@ -113,8 +116,8 @@ impl Patch {
         Patch::made(old, new, before, limits, &Entries::default(), Some)
     }
 
-    /// `between`, with the texts named that `entries` hold. `read` puts them
-    /// back into the patch.
+    /// `between`, with the texts named that `entries` hold, and the blobs that
+    /// their log reads. `read` puts them back into the patch.
     pub(super) fn made(
         old: &[u8],
         new: &[u8],
@@ -129,6 +132,7 @@ impl Patch {
             return None;
         }
         let steps = steps(old, new, entries, most.min(new.len() as u64).checked_sub(RECORD)?)?;
+        let steps = entries.name_blobs(old, new, steps);
         let patch = Patch {
             len: new.len() as u64,
             crc32: crc32fast::hash(new),
@@ -223,7 +227,7 @@ pub(super) fn check(patch: &Patch, own: RecordId) -> Result<()> {
 pub(super) fn gives(step: &PatchStep) -> u64 {
     match step {
         PatchStep::Insert(bytes) => bytes.len() as u64,
-        PatchStep::Copy(_, len) | PatchStep::From { len, .. } => *len,
+        PatchStep::Copy(_, len) | PatchStep::From { len, .. } | PatchStep::Blob { len, .. } => *len,
     }
 }
 
@@ -234,6 +238,7 @@ pub(super) fn cut(step: &PatchStep, within: Range<usize>) -> PatchStep {
         PatchStep::Copy(from, _) => PatchStep::Copy(from + start, len),
         PatchStep::Insert(ref bytes) => PatchStep::Insert(bytes[within].to_vec()),
         PatchStep::From { record, item, at, .. } => PatchStep::From { record, item, at: at.saturating_add(start), len },
+        PatchStep::Blob { hash, at, .. } => PatchStep::Blob { hash, at: at.saturating_add(start), len },
     }
 }
 
@@ -242,17 +247,43 @@ pub(super) fn copies(steps: &[PatchStep]) -> bool {
     steps.iter().any(|step| matches!(step, PatchStep::Copy(..)))
 }
 
-/// `patch`, which the record `own` holds, with the bytes in it that its steps
-/// name in earlier records.
-pub(crate) fn with_text(log: &RecordLog, own: RecordId, patch: Patch) -> Result<Patch> {
-    with_entries(log, own, patch).map(|(patch, _)| patch)
+/// Where the bytes are that a step names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Source {
+    Record(RecordId),
+    Blob(Hash),
 }
 
-/// `with_text`, and how long the entries are that each named record brought.
-pub(super) fn with_entries(log: &RecordLog, own: RecordId, mut patch: Patch) -> Result<(Patch, HashMap<RecordId, Vec<u64>>)> {
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::Record(id) => write!(f, "record {}", id.0),
+            Source::Blob(hash) => write!(f, "blob {hash}"),
+        }
+    }
+}
+
+/// What `step` names: which text of which source, and the start and the length
+/// of the part that it takes.
+pub(super) fn named(step: &PatchStep) -> Option<(Source, u32, u64, u64)> {
+    match *step {
+        PatchStep::From { record, item, at, len } => Some((Source::Record(record), item, at, len)),
+        PatchStep::Blob { hash, at, len } => Some((Source::Blob(hash), 0, at, len)),
+        PatchStep::Copy(..) | PatchStep::Insert(_) => None,
+    }
+}
+
+/// `patch`, which the record `own` holds, with the bytes in it that its steps
+/// name in earlier records and in blobs.
+pub(crate) fn with_text(log: &RecordLog, own: RecordId, patch: Patch) -> Result<Patch> {
+    with_sources(log, own, patch).map(|(patch, _)| patch)
+}
+
+/// `with_text`, and how long the texts are that each named source has.
+pub(super) fn with_sources(log: &RecordLog, own: RecordId, mut patch: Patch) -> Result<(Patch, HashMap<Source, Vec<u64>>)> {
     check(&patch, own)?;
     let mut texts = Texts::new(log, own);
-    for step in patch.steps.iter_mut().filter(|step| matches!(step, PatchStep::From { .. })) {
+    for step in patch.steps.iter_mut().filter(|step| named(step).is_some()) {
         *step = PatchStep::Insert(texts.read(step)?);
     }
     Ok((patch, texts.lens))
@@ -262,10 +293,10 @@ pub(super) fn with_entries(log: &RecordLog, own: RecordId, mut patch: Patch) -> 
 pub(super) struct Texts<'a> {
     log: &'a RecordLog,
     own: RecordId,
-    /// Steps in a row often name one record.
-    last: Option<(RecordId, Vec<Vec<u8>>)>,
-    /// How long the entries are that each record read so far brought.
-    lens: HashMap<RecordId, Vec<u64>>,
+    /// Steps in a row often name one source.
+    last: Option<(Source, Vec<Vec<u8>>)>,
+    /// How long the texts are that each source read so far has.
+    lens: HashMap<Source, Vec<u64>>,
 }
 
 impl<'a> Texts<'a> {
@@ -275,31 +306,37 @@ impl<'a> Texts<'a> {
 
     /// The bytes that `step` names.
     pub(super) fn read(&mut self, step: &PatchStep) -> Result<Vec<u8>> {
-        let PatchStep::From { record: id, item, at, len } = *step else { return Err(malformed()) };
+        let (source, item, at, len) = named(step).ok_or_else(malformed)?;
         let own = self.own.0;
-        let lost =
-            |why: &str| StoreError::Corruption(format!("the value at record {own} takes bytes from record {}, {why}", id.0));
-        if self.last.as_ref().is_none_or(|(last, _)| *last != id) {
-            if id.0 >= own {
-                return Err(lost("which isn't an earlier one"));
-            }
-            let record = self.log.read_by_id(id).map_err(|error| {
-                let lost = lost(&format!("which can't be read: {error}"));
-                match error {
-                    // The disk failed, which doesn't mean damage.
-                    StoreError::Io(io) if io.kind() != ErrorKind::UnexpectedEof => {
-                        std::io::Error::new(io.kind(), lost.to_string()).into()
-                    }
-                    _ => lost,
+        let lost = |why: &str| StoreError::Corruption(format!("the value at record {own} takes bytes from {source}, {why}"));
+        let unread = |error: StoreError| {
+            let lost = lost(&format!("which can't be read: {error}"));
+            match error {
+                // The disk failed, which doesn't mean damage.
+                StoreError::Io(io) if io.kind() != ErrorKind::UnexpectedEof => {
+                    std::io::Error::new(io.kind(), lost.to_string()).into()
                 }
-            })?;
-            let record = record.ok_or_else(|| lost("which the log doesn't hold"))?;
-            let items = brought(&record).ok_or_else(|| lost("which brought none that a patch can name"))?;
-            self.lens.insert(id, items.iter().map(|item| item.len() as u64).collect());
-            self.last = Some((id, items));
+                _ => lost,
+            }
+        };
+        if self.last.as_ref().is_none_or(|(last, _)| *last != source) {
+            let texts = match source {
+                Source::Record(id) if id.0 >= own => return Err(lost("which isn't an earlier one")),
+                Source::Record(id) => {
+                    let record = self.log.read_by_id(id).map_err(unread)?;
+                    let record = record.ok_or_else(|| lost("which the log doesn't hold"))?;
+                    brought(&record).ok_or_else(|| lost("which brought none that a patch can name"))?
+                }
+                Source::Blob(hash) => {
+                    let content = self.log.read_blob(&hash).map_err(unread)?;
+                    vec![STANDARD.encode(content.ok_or_else(|| lost("which isn't stored"))?).into_bytes()]
+                }
+            };
+            self.lens.insert(source, texts.iter().map(|text| text.len() as u64).collect());
+            self.last = Some((source, texts));
         }
-        let entry = self.last.as_ref().and_then(|(_, items)| items.get(item as usize));
-        let bytes = entry.and_then(|entry| entry.get(at as usize..at.checked_add(len)? as usize));
+        let text = self.last.as_ref().and_then(|(_, texts)| texts.get(item as usize));
+        let bytes = text.and_then(|text| text.get(at as usize..at.checked_add(len)? as usize));
         Ok(bytes.ok_or_else(|| lost("which brought fewer"))?.to_vec())
     }
 }
@@ -325,6 +362,7 @@ pub(super) fn size(step: &PatchStep) -> u64 {
         PatchStep::Copy(..) => 17,
         PatchStep::Insert(bytes) => 12 + bytes.len() as u64,
         PatchStep::From { .. } => 40,
+        PatchStep::Blob { .. } => 80,
     }
 }
 

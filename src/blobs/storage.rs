@@ -79,6 +79,15 @@ struct ShardDurability {
     renames_synced: AtomicU64,
 }
 
+impl ShardDurability {
+    /// Whether a sync is missing after something was made here, as after one
+    /// that failed.
+    fn owes(&self) -> bool {
+        self.creations_synced.load(Ordering::SeqCst) < self.creations_begun.load(Ordering::SeqCst)
+            || self.renames_synced.load(Ordering::SeqCst) < self.renames_begun.load(Ordering::SeqCst)
+    }
+}
+
 struct Unsynced {
     directory: PathBuf,
     error: io::Error,
@@ -521,14 +530,23 @@ impl BlobStorage {
         self.shards
             .iter()
             .enumerate()
-            .filter(|(_, durability)| {
-                durability.creations_synced.load(Ordering::SeqCst)
-                    < durability.creations_begun.load(Ordering::SeqCst)
-                    || durability.renames_synced.load(Ordering::SeqCst)
-                        < durability.renames_begun.load(Ordering::SeqCst)
-            })
+            .filter(|(_, durability)| durability.owes())
             .try_for_each(|(shard, _)| self.sync_name(shard))
             .map_err(unsynced_error)
+    }
+
+    /// `sync_owed` for the blob `hash` alone.
+    pub(crate) fn sync_owed_for(&self, hash: &Hash) -> io::Result<()> {
+        if !self.shard(hash).owes() {
+            return Ok(());
+        }
+        self.sync_name(shard_of(hash)).map_err(unsynced_error)
+    }
+
+    /// Have the next sync of a blob's directory fail, once.
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync(&self) {
+        *self.fails_at.lock() = Some(WriteStep::ShardSync);
     }
 
     pub(crate) fn sync_directories(&self, devices: &mut Devices) -> io::Result<()> {
@@ -589,7 +607,18 @@ impl BlobStorage {
     /// fails on the blob's file or a chunk's makes this `BlobStorage` read
     /// that file again before taking it as stored (see [`store`](Self::store)).
     pub fn get(&self, hash: &Hash) -> Result<Option<Blob>> {
-        let read = self.read_blob(hash);
+        self.read_as(hash, true)
+    }
+
+    /// `get` past the cache, for a blob that the log names. The cache would hide
+    /// that its file is lost, and the next record would name it again; and it
+    /// would keep each such blob, which nobody asked for.
+    pub(crate) fn get_from_disk(&self, hash: &Hash) -> Result<Option<Blob>> {
+        self.read_as(hash, false)
+    }
+
+    fn read_as(&self, hash: &Hash, cached: bool) -> Result<Option<Blob>> {
+        let read = self.read_blob(hash, cached);
         if read.is_err() {
             self.known.lock().remove(hash);
         }
@@ -611,12 +640,12 @@ impl BlobStorage {
         Ok(opened?.map(|(_, header)| header.content_len))
     }
 
-    fn read_blob(&self, hash: &Hash) -> Result<Option<Blob>> {
-        if let Some(cached) = self.cache.lock().get(hash).cloned() {
+    fn read_blob(&self, hash: &Hash, cached: bool) -> Result<Option<Blob>> {
+        if let Some(hit) = cached.then(|| self.cache.lock().get(hash).cloned()).flatten() {
             return Ok(Some(Blob {
                 hash: *hash,
-                content: cached.content,
-                content_type: cached.content_type,
+                content: hit.content,
+                content_type: hit.content_type,
             }));
         }
 
@@ -625,11 +654,13 @@ impl BlobStorage {
             None => return Ok(None),
             Some(StoredFile::Content(stored)) => {
                 check_hash(hash, &stored.content)?;
-                self.cache.lock().put(*hash, stored.clone());
+                if cached {
+                    self.cache.lock().put(*hash, stored.clone());
+                }
                 stored
             }
             Some(StoredFile::Chunks(list)) => {
-                let content = self.read_chunks(&list, &blob_path, true)?;
+                let content = self.read_chunks(&list, &blob_path, cached)?;
                 check_hash(hash, &content)?;
                 CachedBlob {
                     content,
@@ -884,7 +915,8 @@ impl BlobStorage {
 
     /// Delete a blob (for garbage collection). A chunk that a chunked blob
     /// names is a blob of its own: deleting it leaves that blob unreadable
-    /// until the same content is stored again.
+    /// until the same content is stored again. So does deleting one that a
+    /// patch in the log names (`PatchStep::Blob`), for each value made with it.
     pub fn delete(&self, hash: &Hash) -> Result<bool> {
         self.cache.lock().pop(hash);
         self.known.lock().remove(hash);

@@ -7,19 +7,26 @@
 //! goes with the form, and places in the log change: each update's link to the one before it, and the heads in
 //! `state.bin`, which holds those of ended states again for the releases that
 //! read whole values. The store that is copied is only read.
+//!
+//! A value can name a blob instead of holding its base64. While one of those
+//! can't be read, no copy in either form is made, so there is no way back to
+//! whole values either. `named_blobs` lists them. A blob's file from a backup,
+//! or the same bytes stored again, is all it takes.
 
 use crate::atomic_file::sync_directory_at;
+use crate::blobs::BlobStorage;
 use crate::branches::BranchManager;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::state::{list_copy, materialize_operations, patch, with_text, ChainWalk, StateManager};
 use crate::store::{Lock, Store};
 use crate::types::{
-    Copied, Patch, PayloadEncoding, Record, RecordId, StateOperation, StateStrategy, StateUpdateRecord,
+    Copied, Hash, Patch, PatchStep, PayloadEncoding, Record, RecordId, StateOperation, StateStrategy, StateUpdateRecord,
 };
 use parking_lot::Mutex;
+use same_file::is_same_file;
 use serde::de::IgnoredAny;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -91,7 +98,7 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     kept.refuse_mixed_files(branches.needed())?;
     let states = every_state(from)?;
     let _to = claim(to)?;
-    let (done, moved, newest) = copy_log(from, to, form, &states)?;
+    let (done, moved, newest) = copy_log(from, to, form, &states).map_err(|error| with_lost_blobs(from, error))?;
     if let Some(held) = branches.held().filter(|held| held.newest > newest) {
         return Err(StoreError::Corruption(format!(
             "{} ends with record {newest}, but a sync had saved it as far as record {}: open the store, which says \
@@ -100,14 +107,15 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
             held.newest
         )));
     }
-    compare(from, to)?;
+    // Before the comparison, which reads the copy with its own.
+    link_all(&from.join("blobs"), &to.join("blobs"))?;
+    compare(from, to).map_err(|error| with_lost_blobs(from, error))?;
     let states = match form {
         Form::Patches(_) => kept,
         Form::Whole => states,
     };
     states.save_moved(&to.join("state.bin"), &moved, matches!(form, Form::Whole))?;
     branches.save_at(to.join("branches.bin"))?;
-    link_all(&from.join("blobs"), &to.join("blobs"))?;
     sync_directory_at(to)?;
     let features = match form {
         Form::Patches(_) => features | Store::CONVERTED,
@@ -177,6 +185,9 @@ fn claim(to: &Path) -> Result<Lock> {
 fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result<(Converted, Moved, u64)> {
     let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
     let copy = Arc::new(RecordLog::open_with_sync_interval(to.join("records.log"), u64::MAX)?);
+    // The copy gets its own once its log is there.
+    read_blobs(from, &source)?;
+    read_blobs(from, &copy)?;
     let sealed = matches!(form, Form::Patches(_));
     if copy.size() > 0 && copy.is_sealed(copy.size()) != sealed {
         return Err(StoreError::InvalidOperation(format!(
@@ -295,12 +306,60 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
     Ok((done, moved, newest))
 }
 
+/// Have `log` read the blobs of `store`.
+fn read_blobs(store: &Path, log: &RecordLog) -> Result<()> {
+    let path = store.join("blobs");
+    // Made here, it would be made in the store that is only read.
+    if path.exists() {
+        log.read_blobs_from(Arc::new(BlobStorage::new(path, 1)?));
+    }
+    Ok(())
+}
+
+/// How many blobs the values in the log of `store` name, and the hashes of those
+/// that can't be read. Only values name them here: what a message says of its
+/// blobs is its caller's. Nothing is written and no lock is taken, so `store`
+/// may be a backup, or in use.
+pub fn named_blobs(store: &Path) -> Result<(usize, Vec<Hash>)> {
+    let log = RecordLog::open_to_read(&store.join("records.log"))?;
+    read_blobs(store, &log)?;
+    let mut named = HashSet::new();
+    for read in log.iter() {
+        let Some(StateOperation::Patch(patch)) = update_of(&read?.1).map(|update| update.operation) else { continue };
+        named.extend(patch.steps.iter().filter_map(|step| match step {
+            PatchStep::Blob { hash, .. } => Some(*hash),
+            _ => None,
+        }));
+    }
+    let mut lost: Vec<Hash> = named.iter().filter(|hash| !matches!(log.read_blob(hash), Ok(Some(_)))).copied().collect();
+    lost.sort_by_key(Hash::to_hex);
+    Ok((named.len(), lost))
+}
+
+/// `error`, which stopped a copy at the first blob that can't be read, with all
+/// of them.
+fn with_lost_blobs(from: &Path, error: StoreError) -> StoreError {
+    let StoreError::Corruption(why) = error else { return error };
+    match named_blobs(from) {
+        Ok((_, lost)) if !lost.is_empty() => StoreError::Corruption(format!(
+            "{why}. {} can't be read of the blobs that values in {} name: {}. Put their files back, or store the same \
+             bytes again, and the copy goes on",
+            lost.len(),
+            from.display(),
+            lost.iter().map(Hash::to_hex).collect::<Vec<_>>().join(", ")
+        )),
+        _ => StoreError::Corruption(why),
+    }
+}
+
 /// Fail unless `to` holds exactly the records of `from`, in order, each byte
 /// for byte once both are written whole and the copy's link names `from`'s
 /// place for it. A record that is whole in `from` is compared as it is there.
 fn compare(from: &Path, to: &Path) -> Result<()> {
     let source = Arc::new(RecordLog::open_to_read(&from.join("records.log"))?);
     let copy = Arc::new(RecordLog::open_to_read(&to.join("records.log"))?);
+    read_blobs(from, &source)?;
+    read_blobs(to, &copy)?;
     let mut copies = copy.iter();
     let (mut old, mut new) = (Values::new(&source), Values::new(&copy));
     let mut back = Moved::new();
@@ -466,7 +525,16 @@ fn link_all(from: &Path, to: &Path) -> Result<()> {
         let target = to.join(entry.file_name());
         if entry.path().is_dir() {
             link_all(&entry.path(), &target)?;
-        } else if !target.exists() && fs::hard_link(entry.path(), &target).is_err() {
+            continue;
+        }
+        if target.exists() {
+            if is_same_file(entry.path(), &target)? {
+                continue;
+            }
+            // From a run that stopped. The store may have had a damaged one then.
+            fs::remove_file(&target)?;
+        }
+        if fs::hard_link(entry.path(), &target).is_err() {
             // Half a file, as a kill leaves it, must not pass for the blob.
             let part = target.with_extension("part");
             copy_synced(&entry.path(), &part)?;

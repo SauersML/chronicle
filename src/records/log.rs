@@ -2,8 +2,9 @@
 
 use super::backward::{self, BackwardWalk};
 use super::RecordIndex;
+use crate::blobs::BlobStorage;
 use crate::error::{Result, StoreError};
-use crate::types::{BranchId, PayloadEncoding, Record, RecordId, RecordInput, Sequence, Timestamp};
+use crate::types::{BranchId, Hash, PayloadEncoding, Record, RecordId, RecordInput, Sequence, Timestamp};
 use parking_lot::{Mutex, RwLock};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -101,6 +102,9 @@ pub struct RecordLog {
     next_id: RwLock<u64>,
 
     find: OnceLock<Find>,
+
+    /// The blobs that patches in this log name.
+    blobs: OnceLock<Arc<BlobStorage>>,
 
     /// Current file size (for appending).
     file_size: RwLock<u64>,
@@ -258,6 +262,25 @@ impl RecordLog {
         assert!(self.find.set(Box::new(find)).is_ok(), "a log finds its records in one way");
     }
 
+    /// Say once which blobs `read_blob` reads.
+    pub(crate) fn read_blobs_from(&self, blobs: Arc<BlobStorage>) {
+        assert!(self.blobs.set(blobs).is_ok(), "a log has one place for its blobs");
+    }
+
+    /// What the blob `hash` holds, `None` if it isn't stored. That is every one
+    /// where `read_blobs_from` wasn't called, and patches are read from such a
+    /// log only when a store without `blobs/` is converted.
+    pub(crate) fn read_blob(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        let Some(blobs) = self.blobs.get() else { return Ok(None) };
+        Ok(blobs.get_from_disk(hash)?.map(|blob| blob.content))
+    }
+
+    /// Whether a record may name the blob `hash`, which is stored: a power cut
+    /// that leaves the record has to leave the blob.
+    pub(crate) fn may_name(&self, hash: &Hash) -> bool {
+        self.blobs.get().is_some_and(|blobs| blobs.sync_owed_for(hash).is_ok())
+    }
+
     /// Where the record `id` is, `None` if the log holds none.
     pub(crate) fn place_of(&self, id: RecordId) -> Result<Option<u64>> {
         self.find.get().ok_or(StoreError::NotInitialized)?(id)
@@ -396,6 +419,7 @@ impl RecordLog {
             file: RwLock::new(file),
             next_id: RwLock::new(1),
             find: OnceLock::new(),
+            blobs: OnceLock::new(),
             file_size: RwLock::new(valid_len),
             longest: RwLock::new(valid_len),
             sealed_from: AtomicU64::new(u64::MAX),
