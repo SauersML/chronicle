@@ -440,3 +440,20 @@ fn sync_cost_on_a_large_slot() {
          append+sync {append:.2} ms"
     );
 }
+
+/// Past 1 MiB of checkpoints too: the record index doesn't wait for them.
+#[test]
+fn a_sync_that_leaves_the_state_files_still_saves_the_record_index() {
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir, 100);
+    add_long_names(&store, 1100);
+    store.sync().unwrap();
+    let saved = || store.stats().unwrap().index_size_bytes;
+    let (before, encodes) = (saved(), store.checkpoint_encode_count());
+    for _ in 0..8_200 {
+        store.append(RecordInput::raw("event", vec![7])).unwrap();
+    }
+    store.sync().unwrap();
+    assert_eq!(store.checkpoint_encode_count(), encodes);
+    assert!(saved() > before);
+}

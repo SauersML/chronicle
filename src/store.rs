@@ -548,7 +548,7 @@ impl Store {
         // Fail loudly if state metadata points past the (possibly truncated)
         // valid log — its offsets would otherwise dereference to garbage.
         state.validate_offsets(log.size())?;
-        branches.validate_unsaved_update(log.max_sequences())?;
+        branches.validate_unsaved_update(&index.max_sequences())?;
 
         // Surface any torn-tail recovery the log performed on open.
         if let Some(rec) = log.recovery() {
@@ -3510,6 +3510,7 @@ impl Store {
             self.sync_locked(&mut write)?;
         } else {
             self.log.sync()?;
+            self.index.save(RecordIndex::BLOCK_LOG_BYTES);
             self.branches.save()?;
         }
         let in_sync = |error: std::io::Error| std::io::Error::new(error.kind(), format!("sync: {error}"));
