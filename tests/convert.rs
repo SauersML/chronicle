@@ -383,16 +383,24 @@ fn a_copy_that_differs_never_becomes_a_store() {
     assert!(open(&patches).is_err());
 }
 
+/// A kill leaves part of the last record, and a power cut may bring back the
+/// rest of it as zeros. Beside a program it can be one that is being written.
 #[test]
-fn a_last_record_that_lost_its_payload_is_not_copied() {
+fn a_last_record_that_is_not_whole_is_left_to_the_open() {
     let dir = TempDir::new().unwrap();
     let [first, from] = ["first", "from"].map(|name| dir.path().join(name));
     fill(&open(&first).unwrap());
     // As a release before patches wrote it.
     convert(&first, &from, Form::Whole).unwrap();
     let moments = every_moment(&from);
+    let forms = [("patches", PATCHES), ("whole", Form::Whole)];
+    let copy = |name: String, form: Form| {
+        let to = dir.path().join(name);
+        copy_records(&from, &to, form).unwrap();
+        fs::read(to.join("records.log")).unwrap()
+    };
+    let wholes = forms.map(|(name, form)| copy(format!("{name} before"), form));
     open(&from).unwrap().append(RecordInput::json("note", &[1, 2]).unwrap()).unwrap();
-    // A power cut brought it back as zeros, from one of these places on.
     let path = from.join("records.log");
     let log = fs::read(&path).unwrap();
     let at = log.windows(4).rposition(|bytes| bytes == b"REC\0").unwrap();
@@ -403,31 +411,43 @@ fn a_last_record_that_lost_its_payload_is_not_copied() {
     let mut raw = front(encoding + 1);
     raw[at + 5] = 1;
     raw[encoding] = 2;
-    let ends = [("version", at + 5), ("number", at + 20), ("type", encoding - 2), ("json", encoding + 1)];
-
-    for (kind, log) in ends.map(|(kind, end)| (kind, front(end))).into_iter().chain([("raw", raw)]) {
-        let mut copies = vec![(dir.path().join(kind), PATCHES)];
-        for zeros in [30, 0] {
-            fs::write(&path, [&log[..], &[0; 30][..zeros]].concat()).unwrap();
-            let before = bytes(&from);
-            for (name, form) in [("patches", PATCHES), ("whole", Form::Whole)] {
-                let to = dir.path().join(format!("{kind} {zeros} {name}"));
-                let error = convert(&from, &to, form).unwrap_err().to_string();
-                assert!(error.contains("open the store, which cuts it off"), "{kind}, {zeros}: {error}");
-                assert!(open(&to).is_err(), "a copy that stopped isn't a store");
-                copies.push((to, form));
-            }
-            assert!(before == bytes(&from), "the store is only read");
+    // Zeros from the version, the number, the type or the payload's length on.
+    let fronts = [at + 5, at + 20, encoding - 2, encoding + 1].map(front).into_iter().chain([raw]);
+    let zeroed = fronts.flat_map(|front| [[&front[..], &[0; 30]].concat(), front]);
+    let cut = [at + 2, at + 30, encoding + 3, log.len() - 1].map(|end| log[..end].to_vec());
+    for (n, log) in zeroed.chain(cut).enumerate() {
+        fs::write(&path, log).unwrap();
+        let before = bytes(&from);
+        for ((name, form), whole) in forms.iter().zip(&wholes) {
+            let to = dir.path().join(format!("{name} {n}"));
+            let error = convert(&from, &to, *form).unwrap_err().to_string();
+            assert!(error.contains("open the store, which cuts it off"), "{name} {n}: {error}");
+            assert!(copy(format!("{name} {n}"), *form) == *whole, "{name} {n}");
+            assert!(open(&to).is_err(), "a copy that stopped isn't a store");
         }
+        assert!(before == bytes(&from), "the store is only read");
+    }
 
-        assert!(open(&from).unwrap().recovery().is_some());
-        assert!(moments == every_moment(&from));
-        // Those that stopped go on.
-        for (copy, form) in &copies {
-            convert(&from, copy, *form).unwrap();
-            assert!(open(copy).unwrap().recovery().is_none());
-            assert!(moments == every_moment(copy), "{}", copy.display());
-        }
+    assert!(open(&from).unwrap().recovery().is_some());
+    assert!(moments == every_moment(&from));
+    // One that stopped goes on.
+    for (name, form) in forms {
+        let to = dir.path().join(format!("{name} 0"));
+        convert(&from, &to, form).unwrap();
+        assert!(open(&to).unwrap().recovery().is_none());
+        assert!(moments == every_moment(&to), "{name}");
+    }
+
+    // One that `state.bin` names.
+    let store = open(&from).unwrap();
+    store.update_state("small", StateOperation::Set(b"1".to_vec())).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let log = fs::read(&path).unwrap();
+    fs::write(&path, &log[..log.len() - 10]).unwrap();
+    for (name, form) in forms {
+        let error = convert(&from, &dir.path().join(format!("{name} without it")), form).unwrap_err().to_string();
+        assert!(error.contains("open the store, which cuts it off"), "{name}: {error}");
     }
 }
 

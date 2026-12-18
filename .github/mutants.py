@@ -19,7 +19,7 @@ FRONTS = ("the_front_of_a_sealed_record_goes_at_the_end_and_refuses_the_open_bef
 OLD_STORE = ("an_old_store_reads_as_before_and_seals_what_comes_after_the_feature", SEALS)
 LOST_MARK = ("a_manifest_that_lost_its_features_names_sealed_records_again", SEALS)
 STOPPED = ("a_copy_that_stopped_goes_on_in_its_own_form_alone", "convert")
-ZEROED_COPY = ("a_last_record_that_lost_its_payload_is_not_copied", "convert")
+READ_END = ("records::log::tests::a_log_for_reads_ends_where_an_open_cuts_it", "lib")
 MUTANTS = [
     ("an open counts what it found as synced, and didn't sync it", LOG,
      AT_OPEN, "        let log = Self {", *COVERS),
@@ -62,14 +62,15 @@ MUTANTS = [
      "the_manifest_is_on_the_disk_before_the_first_sealed_record", SEALS),
     ("a copy goes on in the other form", "src/convert.rs",
      "copy.size() > 0 && copy.is_sealed(copy.size()) != sealed", "false", *STOPPED),
-    ("the front of a last record is copied", "src/convert.rs",
-     "&& !matches!(reads.peek(), Some(Ok(_)))", "&& false", *ZEROED_COPY),
-    ("the front of a last record is copied where zeros follow", "src/convert.rs",
-     "!matches!(reads.peek(), Some(Ok(_)))", "reads.peek().is_none()", *ZEROED_COPY),
+    ("a copy leaves out the front of a last record and says nothing", "src/convert.rs",
+     "RecordLog::open_to_read(&log)?.size() < fs::metadata(&log)?.len()", "false",
+     "a_last_record_that_is_not_whole_is_left_to_the_open", "convert"),
+    ("a log for reads ends with the front of a record", LOG, "for at in [last, next] {", "for at in [next] {", *READ_END),
+    ("a log for reads ends before damage that a record follows", LOG,
+     "if followed { size } else { at }", "at", *READ_END),
+    ("a log for reads holds a record that is still being written", LOG, "if log.read > file_size {", "if false {", *READ_END),
     ("a copy ahead of its store reads past the store's end", "src/convert.rs", "next == source.size()", "false",
      "a_copy_that_is_ahead_of_its_store_says_so", "convert"),
-    ("the front of a last raw record is copied", "src/convert.rs",
-     "&& source.is_front(offset)?", "&& record.encoding != PayloadEncoding::Raw", *ZEROED_COPY),
     ("a store that lost saved records is copied", "src/convert.rs", "held.newest > newest", "false",
      "a_store_that_lost_saved_records_is_opened_before_it_is_copied", "convert"),
 ]

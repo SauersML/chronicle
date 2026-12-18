@@ -406,12 +406,57 @@ impl RecordLog {
         Ok((log, index))
     }
 
-    /// The log at `path` for reads alone: nothing is checked, cut or synced,
-    /// so a process may go on writing it.
+    /// The log at `path` for reads alone, up to where an open would cut it.
+    /// Nothing is cut or synced, so a process may go on writing it. The record
+    /// that it's in the middle of isn't there yet.
     pub(crate) fn open_to_read(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        Ok(Self::over(file, len))
+        let log = Self::over(file, len);
+        let end = log.whole_end()?;
+        Ok(Self::over(log.file.into_inner(), end))
+    }
+
+    /// Where the records end that an open keeps. A log that it would refuse
+    /// ends with the file, and a read of it comes to the damage.
+    fn whole_end(&self) -> Result<u64> {
+        let size = self.size();
+        let (mut last, mut next, mut newest) = (0, 0, 0);
+        while next < size {
+            // What is wrong with it is found below.
+            let Ok((head, end)) = self.head_at(next) else { break };
+            newest = newest.max(u64::from_le_bytes(head[6..14].try_into().expect("eight bytes")));
+            (last, next) = (next, end);
+        }
+        let mut file = self.file.write();
+        // Where zeros follow the front of a record, its head looks whole.
+        for at in [last, next] {
+            if at < size && Self::is_torn(&mut file, at, size)? {
+                let followed = Self::has_valid_record_after(&mut file, at, size, newest)?;
+                return Ok(if followed { size } else { at });
+            }
+        }
+        Ok(size)
+    }
+
+    fn is_torn(file: &mut File, offset: u64, size: u64) -> Result<bool> {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut reader = Counted { inner: BufReader::new(&mut *file), read: offset };
+        match Self::check_record(&mut reader, size, false) {
+            Ok(_) => Ok(false),
+            Err(error) if Self::may_be_torn(&error) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether `error` is one that the front of a record gives. A failure of
+    /// the disk isn't.
+    fn may_be_torn(error: &StoreError) -> bool {
+        match error {
+            StoreError::InvalidFormat(_) | StoreError::ChecksumMismatch { .. } => true,
+            StoreError::Io(io) => io.kind() == ErrorKind::UnexpectedEof,
+            _ => false,
+        }
     }
 
     fn over(file: File, valid_len: u64) -> Self {
@@ -849,20 +894,6 @@ impl RecordLog {
         Ok((record, file.stream_position()?))
     }
 
-    /// Whether an open would cut off the record at `offset`, which no other
-    /// follows, as the front of one (`check_record`).
-    pub(crate) fn is_front(&self, offset: u64) -> Result<bool> {
-        let file_size = self.size();
-        let mut file = self.file.write();
-        file.seek(SeekFrom::Start(offset))?;
-        let mut reader = Counted { inner: BufReader::new(&mut *file), read: offset };
-        match Self::check_record(&mut reader, file_size, self.is_sealed(offset)) {
-            Ok(_) => Ok(false),
-            Err(StoreError::InvalidFormat(_)) => Ok(true),
-            Err(error) => Err(error),
-        }
-    }
-
     /// The start of the record at `offset`, which holds its ID, sequence,
     /// branch and time, and where the record ends. Its payload isn't read.
     pub(crate) fn head_at(&self, offset: u64) -> Result<([u8; 38], u64)> {
@@ -1001,6 +1032,10 @@ impl RecordLog {
         let remaining = file_size - log.read;
         let Decoded { record, payload_len, flags, sealed } =
             Self::read_record_inner(log, Some(remaining), false, after_sealed)?;
+        // Where a reader took the size, a writer may have gone on since.
+        if log.read > file_size {
+            return Err(StoreError::InvalidFormat("the record goes on past the end of the log".into()));
+        }
         let can_be_empty = record.encoding == PayloadEncoding::Raw && flags != SEALED;
         if !sealed
             && !can_be_empty
@@ -1188,12 +1223,7 @@ impl RecordLog {
                     // Only framing/checksum/EOF failures are torn-tail
                     // candidates. A genuine I/O error (EIO, network-FS hiccup)
                     // must NOT be absolved into a truncation of valid data.
-                    let torn_candidate = matches!(
-                        &e,
-                        StoreError::InvalidFormat(_) | StoreError::ChecksumMismatch { .. }
-                    ) || matches!(&e, StoreError::Io(io) if io.kind() == ErrorKind::UnexpectedEof);
-
-                    if !torn_candidate {
+                    if !Self::may_be_torn(&e) {
                         return Err(e);
                     }
 
@@ -1271,15 +1301,7 @@ impl RecordLog {
                                 // be absolved into "no valid record here", which
                                 // could flip a mid-log corruption verdict into a
                                 // torn-tail truncation of possibly-valid data.
-                                let torn_candidate = matches!(
-                                    &e,
-                                    StoreError::InvalidFormat(_)
-                                        | StoreError::ChecksumMismatch { .. }
-                                ) || matches!(
-                                    &e,
-                                    StoreError::Io(io) if io.kind() == ErrorKind::UnexpectedEof
-                                );
-                                if !torn_candidate {
+                                if !Self::may_be_torn(&e) {
                                     return Err(e);
                                 }
                             }
@@ -1741,6 +1763,50 @@ mod tests {
         };
         assert!(matches!(err, StoreError::Corruption(_)), "{err:?}");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+    }
+
+    /// Whatever a kill or a power cut leaves of the last record, a log for
+    /// reads ends where an open cuts it.
+    #[test]
+    fn a_log_for_reads_ends_where_an_open_cuts_it() {
+        let dir = TempDir::new().unwrap();
+        let left = dir.path().join("left.bin");
+        let check = |bytes: &[u8], what: String| {
+            std::fs::write(&left, bytes).unwrap();
+            let read = RecordLog::open_to_read(&left).unwrap().size();
+            // One that an open refuses stays as it is.
+            let kept = RecordLog::open(&left).map_or(bytes.len() as u64, |log| log.size());
+            assert_eq!(read, kept, "{what}");
+        };
+        for sealed in [false, true] {
+            let path = dir.path().join(format!("{sealed}.bin"));
+            let log = RecordLog::open(&path).unwrap();
+            let append = |n: u64| {
+                let links = RecordInput { caused_by: vec![RecordId(1)], linked_to: vec![RecordId(1)], ..RecordInput::json("test", &[n, 2]).unwrap() };
+                log.append(links, BranchId(1), Sequence(n)).unwrap().1
+            };
+            append(1);
+            if sealed {
+                log.seal();
+            }
+            let [before, last] = [2, 3].map(|n| append(n) as usize);
+            log.sync().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            for end in last..=bytes.len() {
+                for zeros in [0, bytes.len() - end, bytes.len() - end + 30] {
+                    check(&[&bytes[..end], &vec![0; zeros]].concat(), format!("{sealed}, {zeros} zeros from {end} on"));
+                }
+                // The writer went on after the size was read.
+                let growing = RecordLog::over(File::open(&path).unwrap(), end as u64);
+                let whole = if end == bytes.len() { end } else { last };
+                assert_eq!(growing.whole_end().unwrap(), whole as u64, "{sealed}, {end}");
+            }
+            for at in before..last {
+                let mut damaged = bytes.clone();
+                damaged[at] ^= 1;
+                check(&damaged, format!("{sealed}, damage at {at}"));
+            }
+        }
     }
 
     /// No byte of a sealed record can change unnoticed, and a reader without

@@ -69,7 +69,7 @@ pub struct Converted {
 /// Where the copy holds the record at each offset of the store's log.
 type Moved = HashMap<u64, u64>;
 
-/// Copy the records that `from`'s log holds now to the directory `to`, for
+/// Copy the whole records that `from`'s log holds now to the directory `to`, for
 /// `convert` to go on with. It takes no lock, so a process may go on writing
 /// `from`, and `convert` then copies only what it wrote since.
 pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
@@ -83,8 +83,9 @@ pub fn copy_records(from: &Path, to: &Path, form: Form) -> Result<Converted> {
 /// have open. Files under `blobs/` are linked where they can be. `to` has no
 /// MANIFEST until it is complete and every record in it was compared with the
 /// one it was made from, so nothing opens it before. A run that stopped goes
-/// on where it was. Where the log lacks records that a sync had saved, it stops,
-/// as only an open of `from` says what they were.
+/// on where it was. Where the log ends in the middle of a record, or lacks
+/// records that a sync had saved, it stops: an open of `from` cuts off the one,
+/// and says what the others were.
 pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     let _from = lock(from)?;
     let features = known_features(from)?;
@@ -92,6 +93,14 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
     for file in ["records.log", "state.bin", "branches.bin"].map(|name| from.join(name)) {
         fs::metadata(&file)
             .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", file.display())))?;
+    }
+    let log = from.join("records.log");
+    if RecordLog::open_to_read(&log)?.size() < fs::metadata(&log)?.len() {
+        return Err(StoreError::InvalidFormat(format!(
+            "{} ends in the middle of a record, as a kill or a power cut leaves it: open the store, which cuts it \
+             off, and copy it then",
+            log.display()
+        )));
     }
     let branches = BranchManager::load(from.join("branches.bin"))?;
     let kept = StateManager::load(from.join("state.bin"))?;
@@ -103,7 +112,7 @@ pub fn convert(from: &Path, to: &Path, form: Form) -> Result<Converted> {
         return Err(StoreError::Corruption(format!(
             "{} ends with record {newest}, but a sync had saved it as far as record {}: open the store, which says \
              what is missing, and copy it then",
-            from.join("records.log").display(),
+            log.display(),
             held.newest
         )));
     }
@@ -235,18 +244,8 @@ fn copy_log(from: &Path, to: &Path, form: Form, states: &StateManager) -> Result
                 StateOperation::Set(_) | StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_)
             )
     };
-    let mut reads = source.iter_from(next).peekable();
-    while let Some(read) = reads.next() {
+    for read in source.iter_from(next) {
         let (offset, mut record) = read?;
-        // The copy would give it a checksum that fits. Zeros behind it read as
-        // a damaged record.
-        if record.payload.is_empty() && !matches!(reads.peek(), Some(Ok(_))) && source.is_front(offset)? {
-            return Err(StoreError::InvalidFormat(format!(
-                "the last record of {} is the front of one, as a power cut leaves it: open the store, which cuts it \
-                 off, and copy it then",
-                from.display()
-            )));
-        }
         done.records += 1;
         if let Some(mut update) = update_of(&record) {
             // Releases before 0.5 let a caller append a record of this type
