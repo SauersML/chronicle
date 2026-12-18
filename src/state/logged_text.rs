@@ -203,6 +203,8 @@ mod tests {
     use super::*;
     use crate::types::{BranchId, RecordInput, Sequence};
     use proptest::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     /// Two of `texts` in each record, the first record being 10.
     fn entries(texts: &[&[u8]]) -> Entries<'static> {
@@ -313,6 +315,27 @@ mod tests {
         let stored = PatchStep::Insert(texts[..2].concat());
         assert_eq!(patch(&right).steps, [copy, stored, from(3, &texts[2]), from(4, &texts[3])]);
         assert!(patch(&right).patch_sum + texts[2].len() as u64 + texts[3].len() as u64 == patch(&wrong).patch_sum + 2 * 40);
+    }
+
+    #[test]
+    fn a_record_is_read_once_for_a_value() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = RecordLog::open(dir.path().join("records.log")).unwrap();
+        let texts = [words(0, 40), words(500, 40)];
+        let input = |text: &Vec<u8>| RecordInput::raw("message", text.clone());
+        let places = texts.each_ref().map(|text| log.append(input(text), BranchId(1), Sequence(1)).unwrap().1);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        log.find_with(move |id| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(places.get(id.0 as usize - 1).copied())
+        });
+        // Its pieces stand in the two by turns.
+        let steps = (0..20).map(|n| PatchStep::From { record: RecordId(n % 2 + 1), item: 0, at: 10 * n, len: 10 }).collect();
+        let patch = Patch { len: 200, crc32: 0, patch_sum: 0, patches: 1, item_count: None, steps };
+        let pieces: Vec<_> = (0..20).map(|n| PatchStep::Insert(texts[n % 2][10 * n..10 * n + 10].to_vec())).collect();
+        assert_eq!(with_text(&log, RecordId(3), patch).unwrap().steps, pieces);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
     #[test]

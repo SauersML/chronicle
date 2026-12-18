@@ -1,4 +1,4 @@
-use super::patch::{self, Texts};
+use super::patch;
 use crate::error::Result;
 use crate::records::RecordLog;
 use crate::types::{Record, RecordId, Sequence, StateOperation, StateUpdateRecord};
@@ -97,8 +97,7 @@ impl<F: FnMut(&Record, u64, bool) -> Result<Step<StateOperation>>> ChainWalk<'_,
         let mut operations = self.by_ref().collect::<Result<Vec<_>>>()?;
         operations.reverse();
         let Some((_, own)) = self.first else { return Ok(operations) };
-        let mut texts = Texts::new(self.log, own);
-        patch::resolve(operations, |step| texts.read(step))
+        patch::resolve(operations, |steps| patch::read_named(self.log, own, steps).map(|(texts, _)| texts))
     }
 }
 
